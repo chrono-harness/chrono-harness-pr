@@ -258,16 +258,34 @@ fn gh_output_keeps_previous_bytes_and_only_the_accepted_prefix() {
 
 
 #[cfg(verus_keep_ghost)]
+fn watch_binds_the_observed_trigger(url: &str, head: &str, trigger: &str, other: &str)
+    requires policy::sha_format(head.spec_bytes()), trigger@.len() > 0, trigger@ != other@,
+{
+    use policy::{RunNotice, run_notice_matches, same_workflow_attempt};
+    use policy::client::run_watch::valid_run_header;
+    proof { reveal_strlit(""); }
+    let ok = valid_run_header(3,3,9,1,url,url,trigger,true,head);
+    let empty = valid_run_header(3,3,9,1,url,url,"",true,head);
+    assert(ok && !empty);
+    let event = run_notice_matches(url,url,3,3,head,head,trigger,Some(2),1,"completed",RunNotice::Run { event: trigger });
+    let wrong = run_notice_matches(url,url,3,3,head,head,trigger,Some(2),1,"completed",RunNotice::Run { event: other });
+    assert(event && !wrong);
+    let drift = same_workflow_attempt(9,9,trigger,other,head,head,"dev","dev",1,2);
+    assert(!drift);
+}
+
+#[cfg(verus_keep_ghost)]
 fn readback_checks_identity_and_the_full_job_list(
     url: &str, head: &str, jobs: &[policy::client::run_watch::Job], id: u64,
 )
     requires policy::sha_format(head.spec_bytes()),
 {
-    use policy::client::run_watch::{valid_push_header, valid_job_ids};
-    let ok = valid_push_header(id,id,1,1,url,url,"push",true,head);
-    let missing_attempt = valid_push_header(id,id,1,0,url,url,"push",true,head);
-    let missing_workflow = valid_push_header(id,id,0,1,url,url,"push",true,head);
-    let bad_branch = valid_push_header(id,id,1,1,url,url,"push",false,head);
+    use policy::client::run_watch::{valid_run_header, valid_job_ids};
+    proof { reveal_strlit("push"); assert("push"@.len() == 4); }
+    let ok = valid_run_header(id,id,1,1,url,url,"push",true,head);
+    let missing_attempt = valid_run_header(id,id,1,0,url,url,"push",true,head);
+    let missing_workflow = valid_run_header(id,id,0,1,url,url,"push",true,head);
+    let bad_branch = valid_run_header(id,id,1,1,url,url,"push",false,head);
     assert(ok && !missing_attempt && !missing_workflow && !bad_branch);
     let accepted = valid_job_ids(jobs);
     assert forall|i: int| 0 < i < jobs.len() && accepted implies
@@ -325,11 +343,11 @@ fn gh_completion_retains_errors_and_selects_only_successful_replies() {
 fn push_notifications_preserve_run_and_job_boundaries(
     repo: &str, head: &str, action: &str, old: u64, next: u64,
 ) {
-    use policy::{PushNotice, push_notice_matches};
-    let missing_run = push_notice_matches(repo,repo,8,8,head,head,None,old,action,PushNotice::Run { event: "push" });
-    let zero_job = push_notice_matches(repo,repo,8,8,head,head,None,old,action,PushNotice::Job { id: 0 });
-    let job = push_notice_matches(repo,repo,8,8,head,head,Some(next),old,action,PushNotice::Job { id: 12 });
-    let missing_job = push_notice_matches(repo,repo,8,8,head,head,None,old,action,PushNotice::Job { id: 12 });
+    use policy::{RunNotice, run_notice_matches};
+    let missing_run = run_notice_matches(repo,repo,8,8,head,head,"push",None,old,action,RunNotice::Run { event: "push" });
+    let zero_job = run_notice_matches(repo,repo,8,8,head,head,"push",None,old,action,RunNotice::Job { id: 0 });
+    let job = run_notice_matches(repo,repo,8,8,head,head,"push",Some(next),old,action,RunNotice::Job { id: 12 });
+    let missing_job = run_notice_matches(repo,repo,8,8,head,head,"push",None,old,action,RunNotice::Job { id: 12 });
     assert(!missing_run && !zero_job);
     if next < old { assert(!job); } else { assert(job == missing_job); }
     proof {
@@ -390,11 +408,11 @@ fn malformed_after_never_wakes_a_pr(
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn push_run_change_and_terminal_priorities() {
-    expect_snapshot_true(same_run_label(policy::push_watch_outcome(true,true,true,true), "stale"));
-    expect_snapshot_true(same_run_label(policy::push_watch_outcome(false,true,true,true), "passed"));
-    expect_snapshot_true(same_run_label(policy::push_watch_outcome(false,true,false,true), "failed"));
-    expect_snapshot_true(same_run_label(policy::push_watch_outcome(false,false,false,true), "changed"));
-    expect_snapshot_true(same_run_label(policy::push_watch_outcome(false,false,false,false), "pending"));
+    expect_snapshot_true(same_run_label(policy::run_watch_outcome(true,true,true,true), "stale"));
+    expect_snapshot_true(same_run_label(policy::run_watch_outcome(false,true,true,true), "passed"));
+    expect_snapshot_true(same_run_label(policy::run_watch_outcome(false,true,false,true), "failed"));
+    expect_snapshot_true(same_run_label(policy::run_watch_outcome(false,false,false,true), "changed"));
+    expect_snapshot_true(same_run_label(policy::run_watch_outcome(false,false,false,false), "pending"));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -480,10 +498,10 @@ fn open_readback_checks_identity_before_preserving_a_stale_snapshot() {
 /// The same fixed workflow accepts progress in its own attempt or a later one.
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn reobserved_attempt_boundaries() {
-    expect_snapshot_true(policy::same_workflow_attempt(7, 7, "h", "h", "dev", "dev", 2, 2));
-    expect_snapshot_true(policy::same_workflow_attempt(7, 7, "h", "h", "dev", "dev", 2, 3));
-    expect_snapshot_true(!policy::same_workflow_attempt(7, 7, "h", "h", "dev", "dev", 2, 1));
-    expect_snapshot_true(!policy::same_workflow_attempt(7, 8, "h", "h", "dev", "dev", 2, 2));
+    expect_snapshot_true(policy::same_workflow_attempt(7, 7, "push", "push", "h", "h", "dev", "dev", 2, 2));
+    expect_snapshot_true(policy::same_workflow_attempt(7, 7, "push", "push", "h", "h", "dev", "dev", 2, 3));
+    expect_snapshot_true(!policy::same_workflow_attempt(7, 7, "push", "push", "h", "h", "dev", "dev", 2, 1));
+    expect_snapshot_true(!policy::same_workflow_attempt(7, 8, "push", "push", "h", "h", "dev", "dev", 2, 2));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

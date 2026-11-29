@@ -1367,6 +1367,46 @@ fn push_run_returns_verified_progress_and_ignores_unrelated_or_duplicate_events(
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn workflow_notifications_bind_to_the_original_trigger() {
+    for trigger in [
+        "pull_request",
+        "workflow_dispatch",
+        "workflow_run",
+        "schedule",
+    ] {
+        let mut running = push_run();
+        running["event"] = json!(trigger);
+        let mut done = running.clone();
+        done["status"] = json!("completed");
+        done["conclusion"] = json!("success");
+        let notice = |event: &str| {
+            json!({"action":"completed","repository":{"full_name":"example/host"},
+            "workflow_run":{"event":event,"id":857,"run_attempt":1,"head_sha":running["headSha"]}})
+        };
+        let job = json!({"action":"completed","repository":{"full_name":"example/host"},
+            "workflow_job":{"run_id":857,"id":912,"head_sha":running["headSha"]}});
+        for wakeup in [notice(trigger), job] {
+            let host = Host::new(vec![run_view(&running), run_view(&done)]);
+            let frames = format!("{}\n{wakeup}\n", notice("push"));
+            let (exit, result) =
+                host.run_with_input(&["run-watch", "--run", "857"], frames.as_bytes(), false);
+            assert_eq!(exit, 0, "{result}");
+            assert_eq!(result["event_queries"], 1);
+            assert_eq!(
+                result["notification"]["event"],
+                if wakeup.get("workflow_job").is_some() {
+                    "workflow_job.completed"
+                } else {
+                    "workflow_run.completed"
+                }
+            );
+            assert_eq!(result["run"]["event"], trigger);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn push_run_checks_terminal_outcomes_commit_attempt_and_channel() {
     let initial = push_run();
     for (conclusion, exit) in [
@@ -1409,6 +1449,7 @@ fn push_run_checks_terminal_outcomes_commit_attempt_and_channel() {
     // A new notification cannot replace the original workflow or move its attempt backwards.
     for (field, value) in [
         ("workflowDatabaseId", json!(9999)),
+        ("event", json!("workflow_dispatch")),
         ("headBranch", json!("other")),
         ("headSha", json!("2222222222222222222222222222222222222222")),
         ("attempt", json!(1)),
@@ -1443,7 +1484,7 @@ fn push_run_checks_terminal_outcomes_commit_attempt_and_channel() {
     assert_eq!(exit, 2, "{result}");
     assert_eq!(result["outcome"], "unknown");
     for (key, wrong) in [
-        ("event", json!("pull_request")),
+        ("event", json!("")),
         ("databaseId", json!(3)),
         (
             "url",
@@ -1480,7 +1521,7 @@ fn push_run_readback_rejects_invalid_headers_before_jobs_and_orders_valid_jobs()
             ("workflowDatabaseId", json!(0)),
             ("attempt", json!(0)),
             ("url", json!("other")),
-            ("event", json!("workflow_dispatch")),
+            ("event", json!("")),
             ("headBranch", json!("invalid..ref")),
             ("headSha", json!("invalid")),
         ] {
@@ -1491,7 +1532,7 @@ fn push_run_readback_rejects_invalid_headers_before_jobs_and_orders_valid_jobs()
             assert_eq!(exit, 2);
             assert_eq!(
                 result["error"],
-                "GitHub returned a different or invalid push run"
+                "GitHub returned a different or invalid workflow run"
             );
             assert_eq!(host.calls().len(), 1);
         }
