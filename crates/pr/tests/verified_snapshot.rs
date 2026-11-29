@@ -281,6 +281,7 @@ fn readback_checks_identity_and_the_full_job_list(
     requires policy::sha_format(head.spec_bytes()),
 {
     use policy::client::run_watch::{valid_run_header, valid_job_ids};
+    proof { reveal_strlit("push"); assert("push"@.len() == 4); }
     let ok = valid_run_header(id,id,1,1,url,url,"push",true,head);
     let missing_attempt = valid_run_header(id,id,1,0,url,url,"push",true,head);
     let missing_workflow = valid_run_header(id,id,0,1,url,url,"push",true,head);
