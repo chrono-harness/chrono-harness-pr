@@ -1,4 +1,4 @@
-//! A notification wakes a read of the original push run. Only GitHub's current
+//! A notification wakes a read of the original workflow run. Only GitHub's current
 //! run and job observations can settle the call.
 #[cfg(verus_keep_ghost)]
 use super::super::{same_text, sha_format, valid_sha_text};
@@ -46,15 +46,15 @@ impl Job {
 }
 
 /// The native adapter supplies the existing Git branch parser's verdict.
-pub(crate) fn valid_push_header(
+pub(crate) fn valid_run_header(
     requested: u64, observed: u64, workflow: u64, attempt: u64, url: &str,
     expected_url: &str, event: &str, valid_branch: bool, head: &str,
 ) -> (valid: bool)
     ensures valid == (requested == observed && workflow != 0 && attempt != 0
-        && url@ == expected_url@ && event@ == "push"@ && valid_branch && sha_format(head.spec_bytes())),
+        && url@ == expected_url@ && event@.len() != 0 && valid_branch && sha_format(head.spec_bytes())),
 {
     requested == observed && workflow != 0 && attempt != 0
-        && same_text(url, expected_url) && same_text(event, "push")
+        && same_text(url, expected_url) && !event.is_empty()
         && valid_branch && valid_sha_text(head)
 }
 
@@ -119,7 +119,7 @@ fn read(client: &mut Client, id: u64) -> Result<Run, String> {
         "https://github.com/{}/actions/runs/{id}",
         client.config.repository
     );
-    if !valid_push_header(
+    if !valid_run_header(
         id,
         run.database_id,
         run.workflow_database_id,
@@ -130,7 +130,7 @@ fn read(client: &mut Client, id: u64) -> Result<Run, String> {
         branch(&run.head_branch),
         &run.head_sha,
     ) {
-        return Err("GitHub returned a different or invalid push run".into());
+        return Err("GitHub returned a different or invalid workflow run".into());
     }
     run.jobs.sort_by_key(|job| job.database_id);
     if !valid_job_ids(&run.jobs) {
@@ -141,7 +141,7 @@ fn read(client: &mut Client, id: u64) -> Result<Run, String> {
 
 #[cfg(not(verus_keep_ghost))]
 fn notification(repo: &str, run: &Run, body: &Value) -> Option<Value> {
-    use verified_snapshot::{PushNotice, push_notice_matches};
+    use verified_snapshot::{RunNotice, run_notice_matches};
 
     let repository = body.pointer("/repository/full_name")?.as_str()?;
     let action = body.get("action")?.as_str()?;
@@ -149,7 +149,7 @@ fn notification(repo: &str, run: &Run, body: &Value) -> Option<Value> {
         (
             item,
             item["id"].as_u64()?,
-            PushNotice::Run {
+            RunNotice::Run {
                 event: item["event"].as_str()?,
             },
             None,
@@ -160,7 +160,7 @@ fn notification(repo: &str, run: &Run, body: &Value) -> Option<Value> {
         (
             job,
             job["run_id"].as_u64()?,
-            PushNotice::Job { id },
+            RunNotice::Job { id },
             Some(id),
         )
     };
@@ -168,13 +168,14 @@ fn notification(repo: &str, run: &Run, body: &Value) -> Option<Value> {
         Some(value) => Some(value.as_u64()?),
         None => None,
     };
-    if !push_notice_matches(
+    if !run_notice_matches(
         repository,
         repo,
         run_id,
         run.database_id,
         record["head_sha"].as_str()?,
         &run.head_sha,
+        &run.event,
         attempt,
         run.attempt,
         action,
@@ -232,6 +233,8 @@ pub(crate) fn watch(client: &mut Client, id: u64, expected: Option<&str>) -> Res
         if !verified_snapshot::same_workflow_attempt(
             first.workflow_database_id,
             now.workflow_database_id,
+            &first.event,
+            &now.event,
             &first.head_sha,
             &now.head_sha,
             &first.head_branch,
