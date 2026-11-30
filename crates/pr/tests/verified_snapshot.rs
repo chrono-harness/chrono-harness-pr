@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(verus_keep_ghost)]
+#[path = "support/gh.rs"]
+mod gh_fixture;
+
+#[cfg(verus_keep_ghost)]
 #[path = "workflow_actions.rs"]
 mod workflow_actions;
 
