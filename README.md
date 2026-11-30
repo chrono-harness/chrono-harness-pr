@@ -26,12 +26,15 @@
 ```sh
 chrono-pr pr-reminders
 chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --body-file body.md
+chrono-pr pr-open --head my-branch --resolve-head --message-file message.md
 chrono-pr pr-status --pr 42 --head-sha "$head_sha"
 chrono-pr pr-status --pr 42 --head-sha "$head_sha" --base integration/topic
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.jsonl
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev < completion.jsonl
 ```
+
+`pr-open --message-file FILE` 读取首行作为标题，允许标题后用一个空行分隔正文。正文中后续空行和行尾按原字节提交。与 `--resolve-head` 搭配时，用远端分支首次回读的提交绑定本次操作。
 
 `pr-status --base BRANCH` 将本次查询绑定到指定目标分支，继续使用配置中的必需检查列表。用于其他分支时，先确认这组检查适用于该分支。分支不符返回 unknown（2），head 变化返回 stale（4）。不传此参数时使用配置的 base。
 

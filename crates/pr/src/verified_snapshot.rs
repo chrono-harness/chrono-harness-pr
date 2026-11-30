@@ -636,6 +636,12 @@ pub open spec fn snapshot_outcome_spec(
     }
 }
 
+pub fn open_expected_head<'a>(requested: Option<&'a str>, remote: &'a str) -> (head: &'a str)
+    ensures match requested { Some(sha) => head@ == sha@, None => head@ == remote@ },
+{
+    match requested { Some(sha) => sha, None => remote }
+}
+
 pub fn observed_head_is_stale(observed: &str, expected: &str) -> (stale: bool)
     ensures stale == (observed@ != expected@),
 { !same_text(observed, expected) }
