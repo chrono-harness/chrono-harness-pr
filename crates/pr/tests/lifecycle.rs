@@ -903,6 +903,51 @@ fn open_args() -> Vec<&'static str> {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
+    let mut args = open_args();
+    args[2] = "contributor:integration/change";
+    let resolved = api(
+        json!({"data":{"repository":{"nameWithOwner":"contributor/host","ref":{"target":{"oid":HEAD}}}}}),
+    );
+    let mut readback = snapshot();
+    readback["data"]["repository"]["pullRequest"]["headRepository"]["nameWithOwner"] =
+        json!("contributor/host");
+    let unrelated = json!({"number":43,"headRepositoryOwner":{"login":"other"},"headRefName":"integration/change"});
+    let matching = json!({"number":42,"headRepositoryOwner":{"login":"contributor"},"headRefName":"integration/change"});
+    for reuse in [false, true] {
+        let mut candidates = vec![unrelated.clone()];
+        if reuse {
+            candidates.push(matching.clone());
+        }
+        let mut replies = vec![resolved.clone(), list(json!(candidates))];
+        if !reuse {
+            replies.push(json!({"prefix":["pr","create"],"stdout":"https://github.com/example/host/pull/42\n"}));
+        }
+        replies.push(api(readback.clone()));
+        let h = Host::new(replies);
+        let (code, result) = h.run(&args);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], if reuse { "existing" } else { "opened" });
+        let calls = h.calls();
+        assert!(
+            calls[0]["args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("owner=contributor"))
+        );
+        if !reuse {
+            assert!(
+                calls[2]["args"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("contributor:integration/change"))
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn opens_once_with_literal_text_and_verifies_the_created_pr() {
     let h = Host::new(vec![
         resolve(),
