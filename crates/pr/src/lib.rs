@@ -523,7 +523,7 @@ impl Client {
             let (line, rest) = text.split_once('\n').unwrap_or((&text, ""));
             (
                 line.strip_suffix('\r').unwrap_or(line).to_owned(),
-                rest.to_owned(),
+                rest.strip_prefix('\n').unwrap_or(rest).to_owned(),
             )
         } else {
             (args.get("--title")?.to_owned(), text)

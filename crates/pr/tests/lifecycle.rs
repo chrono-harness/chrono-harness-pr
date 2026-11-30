@@ -1033,12 +1033,12 @@ fn opens_from_one_message_and_binds_its_first_remote_observation() {
     let h = Host::new(vec![
         resolve(),
         list(json!([])),
-        json!({"prefix":["pr","create"], "stdin":"正文\r\n\n", "stdout":"https://github.com/example/host/pull/42\n"}),
+        json!({"prefix":["pr","create"], "stdin":"\n正文\r\n\n", "stdout":"https://github.com/example/host/pull/42\n"}),
         api(snapshot()),
     ]);
     fs::write(
         h.root.path().join("message.md"),
-        "literal `title`\r\n正文\r\n\n",
+        "literal `title`\r\n\n\n正文\r\n\n",
     )
     .unwrap();
     let args = [

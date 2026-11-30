@@ -33,6 +33,8 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.jsonl
 ```
 
+`pr-open --message-file FILE` 读取首行作为标题，允许标题后用一个空行分隔正文。正文中后续空行和行尾按原字节提交。与 `--resolve-head` 搭配时，用远端分支首次回读的提交绑定本次操作。
+
 `pr-status --base BRANCH` 将本次查询绑定到指定目标分支，继续使用配置中的必需检查列表。用于其他分支时，先确认这组检查适用于该分支。分支不符返回 unknown（2），head 变化返回 stale（4）。不传此参数时使用配置的 base。
 
 `pr-open` 支持 `--draft`，复用已有匹配的 PR。显式传入 `--auto-merge` 时，CLI 在核对打开的 PR 及 head 后，对非草稿调用 GitHub 的自动合并接口并绑定该提交。成功请求写入 `auto_merge_requested: true`；实际合并从 GitHub 回读。通过 `--head OWNER:BRANCH` 指定同名仓库的 fork，按该来源仓解析分支与提交，并在目标仓查找、创建与回读 PR。创建得到有效编号后即保存提醒，回读失败也可按编号重新查询。远端命令的标准输出为 `chrono-pr-result/v3` JSON，含提交、检查、合并身份及实际子进程的 argv、退出状态和有界输出字节。收到信号时，进程回执的 `exit_signal` 记录实际信号，`exit_code` 为 `null`。命令退出码分别为 0（成功）、1（检查失败或关闭）、2（错误或未知）、3（待定）、4（提交已变化）。如出现 `reminder_error`，远端结果仍可使用，本次本地提醒更新失败。
