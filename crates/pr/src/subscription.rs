@@ -17,6 +17,13 @@ pub fn created_subscription(name: &str, actual: &str, expected: &str, id: u64) -
 {
     id > 0 && same_text(name, "cli") && same_text(actual, expected)
 }
+
+pub fn already_removed_hook(deleting: bool, clean: bool, code: Option<u32>, http: Option<u16>) -> (absent: bool)
+    ensures absent == (deleting && clean && code == Some(1u32) && http == Some(404u16)),
+{
+    deleting && clean && matches!(code, Some(1)) && matches!(http, Some(404))
+}
+
 }
 #[cfg(verus_keep_ghost)]
 use super::same_text;
@@ -147,6 +154,14 @@ mod native {
             let status = serde_json::from_slice::<Value>(&data.stdout)
                 .ok()
                 .and_then(|r| r["status"].as_str()?.parse::<u16>().ok());
+            if super::already_removed_hook(
+                operation == "DELETE",
+                data.failure.is_none() && data.signal.is_none(),
+                data.exit_code,
+                status,
+            ) {
+                return Ok(Vec::new());
+            }
             return Err(format!(
                 "subscription {operation} unavailable (HTTP {status:?})"
             ));
