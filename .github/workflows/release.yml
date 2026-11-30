@@ -184,7 +184,7 @@ jobs:
           done
           (
             cd "$directory"
-            sha256sum --check --status <<'DIGESTS'
+            sha256sum -c <<'DIGESTS'
           b468f46da04d12047e8b65e9f935e8de39fbc813f010ad8100beae92eaad4169  adopt_component.py
           b505946e6346ef18605540c069b6ca95682dd6e9e5706016120ad31cfd7dd054  component_update.py
           DIGESTS
