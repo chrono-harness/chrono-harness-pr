@@ -783,7 +783,7 @@ impl Client {
             timeout.min(self.budget.saturating_sub(self.started.elapsed()))
         };
         if bound.is_zero() {
-            return Err("subscription API deadline reached".into());
+            return Err("deadline".into());
         }
         let call = gh_process::run(
             &self.root,
@@ -794,9 +794,20 @@ impl Client {
             bound,
             self.config.output_limit_bytes,
         )
-        .map_err(|_| "cannot execute subscription API request")?;
+        .map_err(|_| "spawn")?;
         if call.exit_code != Some(0) || call.failure.is_some() || call.signal.is_some() {
-            return Err("subscription API request unavailable".into());
+            // Status only. The API, relay URL and gh diagnostics can contain credentials.
+            if call.timed_out {
+                return Err("deadline".into());
+            }
+            if let Some(status) = serde_json::from_slice::<Value>(&call.stdout)
+                .ok()
+                .and_then(|reply| reply["status"].as_str().and_then(|s| s.parse::<u16>().ok()))
+                .filter(|s| (400..600).contains(s))
+            {
+                return Err(format!("http-{status}"));
+            }
+            return Err("command".into());
         }
         Ok(call.stdout)
     }
@@ -827,9 +838,18 @@ impl Client {
                 create.to_string().as_bytes(),
                 false,
             )
-            .and_then(|bytes| snapshot::response(&bytes));
-        let Ok(created) = created else {
-            return unavailable("subscription-register");
+            .and_then(|bytes| {
+                snapshot::response(&bytes).map_err(|_| "invalid-response".to_owned())
+            });
+        let created = match created {
+            Ok(created) => created,
+            Err(reason) => {
+                return protected_receipt(
+                    args,
+                    "query-unavailable",
+                    &format!(" step=subscription-register attempts=1 reason={reason}"),
+                );
+            }
         };
         let Some(id) = verified_snapshot::positive_id(created["id"].as_u64()) else {
             return unavailable("subscription-register");
