@@ -641,6 +641,9 @@ impl Client {
                     "--body-file".into(),
                     "-".into(),
                 ];
+                if !head_repository.eq_ignore_ascii_case(&self.config.repository) {
+                    argv.push("--no-maintainer-edit".into());
+                }
                 if args.draft {
                     argv.push("--draft".into());
                 }
