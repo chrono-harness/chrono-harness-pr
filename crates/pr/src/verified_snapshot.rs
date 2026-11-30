@@ -643,6 +643,12 @@ pub open spec fn snapshot_outcome_spec(
     }
 }
 
+pub fn refresh_app_token(creating: bool, has_repository_token: bool) -> (refresh: bool)
+    ensures refresh == (creating || has_repository_token),
+{
+    creating || has_repository_token
+}
+
 pub fn opened_or_existing(outcome: &str) -> (accepted: bool)
     ensures accepted == (outcome@ == "opened"@ || outcome@ == "existing"@),
 {
