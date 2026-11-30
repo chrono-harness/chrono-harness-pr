@@ -948,6 +948,60 @@ fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn open_auto_merge_binds_head_and_skips_drafts_and_stale_heads() {
+    for (requested_draft, actual_draft, live_head, pr_head, state, expected_code, enable) in [
+        (false, false, HEAD, HEAD, "OPEN", 0, true),
+        (true, true, HEAD, HEAD, "OPEN", 0, false),
+        (false, true, HEAD, HEAD, "OPEN", 0, false),
+        (false, false, OTHER, HEAD, "OPEN", 4, false),
+        (false, false, HEAD, OTHER, "OPEN", 4, false),
+        (false, false, HEAD, HEAD, "CLOSED", 1, false),
+    ] {
+        let mut observed = snapshot();
+        let pr = &mut observed["data"]["repository"]["pullRequest"];
+        pr["isDraft"] = json!(actual_draft);
+        pr["headRefOid"] = json!(pr_head);
+        pr["headRef"]["target"]["oid"] = json!(live_head);
+        pr["state"] = json!(state);
+        let mut steps = vec![resolve(), list(json!([{"number":42}])), api(observed)];
+        if enable {
+            steps.push(json!({"prefix":["pr","merge"], "stdout":"auto-merge enabled"}));
+        }
+        let host = Host::new(steps);
+        let mut args = open_args();
+        args.push("--auto-merge");
+        if requested_draft {
+            args.push("--draft");
+        }
+        let (code, result) = host.run(&args);
+        assert_eq!(code, expected_code, "{result}");
+        assert_eq!(
+            result["auto_merge_requested"].as_bool().unwrap_or(false),
+            enable
+        );
+        let calls = host.calls();
+        assert_eq!(calls.len(), if enable { 4 } else { 3 });
+        if enable {
+            assert_eq!(
+                calls[3]["args"],
+                json!([
+                    "pr",
+                    "merge",
+                    "42",
+                    "--repo",
+                    "example/host",
+                    "--auto",
+                    "--merge",
+                    "--match-head-commit",
+                    HEAD
+                ])
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn opens_once_with_literal_text_and_verifies_the_created_pr() {
     let h = Host::new(vec![
         resolve(),
