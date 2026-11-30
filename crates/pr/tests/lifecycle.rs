@@ -368,6 +368,8 @@ fn subscriptions_preserve_the_original_hook_identity_on_unavailable_results() {
         json!({"exit":1,"stderr":"denied"}),
         json!({"exit":1,"stdout":r#"{"id":88}"#}),
         json!({"stdout":"{}"}),
+        json!({"stdout":r#"{"name":"web","active":false,"id":888}"#}),
+        json!({"stdout":r#"{"name":"cli","active":true,"id":999}"#}),
     ] {
         let mut step = registration;
         step["prefix"] = json!(create);

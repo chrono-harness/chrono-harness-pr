@@ -50,7 +50,7 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 `--protected-receipt` 从指定受保护分支读取必需检查，持续消费通知，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查或通知输入关闭返回 69，已观察到待定检查后到达通知截止时间返回 124。
 
-无人值守调用可在 `pr-watch --protected-receipt` 或 `pr-open --watch-receipt` 后加 `--subscribe`。命令用当前 GitHub CLI 凭据在目标仓创建临时 webhook，连接 GitHub 自有的 WebSocket 转发服务，再激活该 hook 并查询受保护分支和固定 head。GitHub 凭据需要目标仓的 webhook 写权限。每次调用使用独立随机密钥验证推送签名，并在退出时删除 GitHub 为该调用返回的 hook ID。注册被拒绝、凭据缺失或连接中断时返回 69。清理失败时回执包含需核对的 hook ID。等待上限来自 `--timeout-seconds`，清理另有一次 `--api-timeout-seconds` 的预算。草稿 PR 只输出编号。
+无人值守调用可在 `pr-watch --protected-receipt` 或 `pr-open --watch-receipt` 后加 `--subscribe`。命令用当前 GitHub CLI 凭据在目标仓创建临时 webhook，连接 GitHub 自有的 WebSocket 转发服务，再激活该 hook 并查询受保护分支和固定 head。GitHub 凭据需要目标仓的 webhook 写权限。每次调用使用独立随机密钥验证推送签名，并在命令返回结果前删除 GitHub 为该调用返回的 hook ID。进程若被操作系统信号终止，客户端可能来不及完成删除。注册被拒绝、凭据缺失或连接中断时返回 69。清理失败时回执包含需核对的 hook ID。等待上限来自 `--timeout-seconds`，清理另有一次 `--api-timeout-seconds` 的预算。草稿 PR 只输出编号。
 
 
 

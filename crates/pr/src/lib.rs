@@ -834,13 +834,13 @@ impl Client {
         let Some(id) = verified_snapshot::positive_id(created["id"].as_u64()) else {
             return unavailable("subscription-register");
         };
+        if created["name"] != "cli" || created["active"] != false {
+            return unavailable("subscription-register");
+        }
         let path = format!("{path}/{id}");
         let mut owned_relay = None;
         let result = (|| {
             let url = created["ws_url"].as_str().ok_or("subscription-register")?;
-            if created["name"] != "cli" || created["active"] != false {
-                return Err("subscription-register");
-            }
             let auth = ["auth", "token", "--hostname", "github.com"].map(str::to_owned);
             let credential = self
                 .subscription_call(&auth, &[], false)
