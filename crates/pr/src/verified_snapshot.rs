@@ -1097,6 +1097,14 @@ pub fn finish_pr_wait(outcome: &str, checks_changed: bool, before: &str, after: 
     !wait_for_pr(outcome) || checks_changed || !same_text(before, after)
 }
 
+/// Progress subscribers may return on a new observation. Terminal subscribers
+/// retain the same reader and deadline for all pending observations.
+pub fn finish_watch_mode(until_terminal: bool, outcome: &str, base_changed: bool, progress: bool) -> (done: bool)
+    ensures done == (if until_terminal { outcome@ != "pending"@ } else { base_changed || progress }),
+{
+    if until_terminal { !wait_for_pr(outcome) } else { base_changed || progress }
+}
+
 pub fn remember_pr_event(seen: &mut Vec<String>, key: String) -> (fresh: bool)
     ensures
         fresh == !(exists|i: int| 0 <= i < old(seen)@.len() && (#[trigger] old(seen)@[i])@ == key@),

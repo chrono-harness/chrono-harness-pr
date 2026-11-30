@@ -189,6 +189,10 @@ fn only_fresh_events_trigger_readback_and_verified_progress_ends_wait() {
     expect_snapshot_true(policy::finish_pr_wait("pending", false, "UNKNOWN", "MERGEABLE"));
     expect_snapshot_true(policy::finish_pr_wait("pending", true, "UNKNOWN", "UNKNOWN"));
     expect_snapshot_true(policy::finish_pr_wait("passed", false, "MERGEABLE", "MERGEABLE"));
+    expect_snapshot_true(!policy::finish_watch_mode(true, "pending", true, true));
+    expect_snapshot_true(policy::finish_watch_mode(false, "pending", true, false));
+    proof { reveal_strlit("failed"); reveal_strlit("pending"); }
+    expect_snapshot_true(policy::finish_watch_mode(true, "failed", false, false));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

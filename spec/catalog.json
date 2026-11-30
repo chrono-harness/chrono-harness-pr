@@ -99,7 +99,7 @@
         "显式 base 与 GitHub 返回的分支失配时为 unknown。目标分支匹配时仍按宿主登记的必需检查和调用方指定的 head 判定。",
         "stdout 的版本化 JSON 包含仓库、期望与实际提交、逐项检查和进程回执。能分别识别创建成功、检查通过与合并。"
       ],
-      "details": "pr-watch 先读取同一 PR 和提交，在 pending 时读取 stdin 的 GitHub 事件，仅在匹配事件到达后回读。等待通知到期时结果含 notification_deadline_reached=true。通道中断、查询失败或超时均返回 unknown 并保留相应诊断。创建或回读失败时保存回执，再次调用先查询已有 PR。工具使用现有 gh 凭据，推送、合并、落地核验属于调用方。",
+      "details": "pr-watch 先读取同一 PR 和提交，在 pending 时读取 stdin 的 GitHub 事件，仅在匹配事件到达后回读。可选 --until-terminal 在回读仍为 pending 时保留同一事件读取器与截止时间，继续等待终态。缺省模式报告检查或分支进展。等待通知到期时结果含 notification_deadline_reached=true。通道中断、查询失败或超时均返回 unknown 并保留相应诊断。创建或回读失败时保存回执，再次调用先查询已有 PR。工具使用现有 gh 凭据，推送、合并、落地核验属于调用方。",
       "requires": []
     },
     {

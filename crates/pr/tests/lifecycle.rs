@@ -655,6 +655,34 @@ fn one_matching_event_wakes_one_factual_readback() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn terminal_watch_consumes_buffered_events_until_the_bound_checks_settle() {
+    let mut queued = pending();
+    queued["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"][0]["status"] =
+        json!("QUEUED");
+    let event = completed_event();
+    let mut next = event.clone();
+    next["workflow_run"]["id"] = json!(858);
+    let input = format!("{event}\n{next}\n");
+    for terminal in [false, true] {
+        let host = Host::new(vec![api(queued.clone()), api(pending()), api(snapshot())]);
+        let mut args = vec!["pr-watch", "--pr", "42", "--head-sha", HEAD];
+        if terminal {
+            args.push("--until-terminal");
+        }
+        let (code, result) = host.run_with_input(&args, input.as_bytes(), false);
+        if terminal {
+            assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
+            assert_eq!(result["notification_readbacks"], 2);
+            assert_eq!(host.calls().len(), 3);
+        } else {
+            assert_eq!((code, result["outcome"].as_str()), (3, Some("pending")));
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn repeated_completion_is_ignored_but_a_new_attempt_wakes_the_pr() {
     let mut completed = completed_event();
     completed["workflow_run"]["run_attempt"] = json!(1);

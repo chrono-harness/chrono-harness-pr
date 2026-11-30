@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -99,6 +99,7 @@ struct Args {
     command: String,
     values: BTreeMap<String, String>,
     draft: bool,
+    until_terminal: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
@@ -115,10 +116,19 @@ impl Args {
             command: command.into(),
             values: BTreeMap::new(),
             draft: false,
+            until_terminal: false,
         };
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
+            if flag == "--until-terminal" && command == "pr-watch" {
+                if result.until_terminal {
+                    return Err("duplicate --until-terminal".into());
+                }
+                result.until_terminal = true;
+                index += 1;
+                continue;
+            }
             if flag == "--draft" && command == "pr-open" {
                 if result.draft {
                     return Err("duplicate --draft".into());
@@ -565,23 +575,29 @@ impl Client {
             readbacks += 1;
             self.result["notification_readbacks"] = json!(readbacks);
             let next = self.snapshot(number, head)?;
-            if verified_snapshot::report_base_change(
+            let base_changed = verified_snapshot::report_base_change(
                 &next.state,
                 &current.head,
                 &next.head,
                 &current.base_oid,
                 &next.base_oid,
                 next.outcome,
-            ) {
-                self.result["outcome"] = json!("changed");
-                return Ok(());
-            }
-            if verified_snapshot::finish_pr_wait(
+            );
+            let progress = verified_snapshot::finish_pr_wait(
                 next.outcome,
                 next.checks != current.checks,
                 &current.mergeable,
                 &next.mergeable,
+            );
+            if verified_snapshot::finish_watch_mode(
+                args.until_terminal,
+                next.outcome,
+                base_changed,
+                progress,
             ) {
+                if base_changed && !args.until_terminal {
+                    self.result["outcome"] = json!("changed");
+                }
                 return Ok(());
             }
             current = next;
