@@ -6,6 +6,10 @@
 mod gh_fixture;
 
 #[cfg(verus_keep_ghost)]
+#[path = "support/subscription.rs"]
+mod subscription_fixture;
+
+#[cfg(verus_keep_ghost)]
 #[path = "workflow_actions.rs"]
 mod workflow_actions;
 

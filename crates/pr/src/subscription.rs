@@ -181,6 +181,7 @@ mod native {
         url: &str,
         token: &str,
         end: Instant,
+        watch_end: Instant,
         limit: usize,
     ) -> Result<Socket, String> {
         let mut request = url
@@ -210,9 +211,13 @@ mod native {
         let config = WebSocketConfig::default()
             .max_message_size(Some(size))
             .max_frame_size(Some(size));
-        tungstenite::client_tls_with_config(request, tcp, Some(config), None)
-            .map(|(ws, _)| ws)
-            .map_err(|_| "notification TLS handshake failed".into())
+        let (mut socket, _) = tungstenite::client_tls_with_config(request, tcp, Some(config), None)
+            .map_err(|_| "notification TLS handshake failed")?;
+        match socket.get_mut() {
+            MaybeTlsStream::NativeTls(transport) => transport.get_mut().end = watch_end,
+            _ => return Err("expected TLS notification connection".into()),
+        }
+        Ok(socket)
     }
 
     pub(crate) struct Stream {
@@ -268,6 +273,14 @@ mod native {
 
     pub(crate) fn with_subscription<T>(
         client: &mut Client,
+        read: impl FnOnce(&mut Client, &mut Stream) -> Result<T, String>,
+    ) -> Result<T, String> {
+        with_connector(client, socket, read)
+    }
+
+    fn with_connector<T>(
+        client: &mut Client,
+        connect: impl FnOnce(&Client, &str, &str, Instant, Instant, usize) -> Result<Socket, String>,
         read: impl FnOnce(&mut Client, &mut Stream) -> Result<T, String>,
     ) -> Result<T, String> {
         let end = client.started + client.budget;
@@ -332,17 +345,14 @@ mod native {
             let url = created["ws_url"]
                 .as_str()
                 .ok_or("missing subscription connection")?;
-            let mut socket = socket(
+            let socket = connect(
                 client,
                 url,
                 token,
                 api_end,
+                end,
                 client.config.output_limit_bytes,
             )?;
-            match socket.get_mut() {
-                MaybeTlsStream::NativeTls(transport) => transport.get_mut().end = end,
-                _ => return Err("expected TLS notification connection".into()),
-            }
             let args = [
                 "api".into(),
                 "-X".into(),
@@ -369,5 +379,14 @@ mod native {
             return Err(format!("hook cleanup unavailable hook_id={id}: {error}"));
         }
         operation
+    }
+
+    #[cfg(all(test, feature = "test-gh"))]
+    mod tests {
+        use super::*;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/subscription.rs"
+        ));
     }
 }

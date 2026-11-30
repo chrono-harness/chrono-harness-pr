@@ -972,6 +972,27 @@
       }
     },
     {
+      "path": "crates/pr/tests/support/subscription.rs",
+      "owner": "pr-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:pr-tests"
+        }
+      ],
+      "verification": {
+        "role": "specification",
+        "roots": [
+          {
+            "path": "crates/pr/tests/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/pr/tests/verified_snapshot.rs",
       "owner": "pr-tests",
       "surface": "test",
