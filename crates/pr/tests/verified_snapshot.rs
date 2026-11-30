@@ -34,6 +34,30 @@ fn deployed_native_check() -> &'static str {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn protected_receipt_green_binds_head_and_all_required_states() {
+    proof {
+        reveal_strlit("passed"); reveal_strlit("head"); reveal_strlit("other");
+        reveal_strlit("SUCCESS"); reveal_strlit("SKIPPED"); reveal_strlit("green");
+        reveal_strlit("red"); reveal_strlit("stale"); reveal_strlit("closed");
+        reveal_strlit("query-unavailable"); reveal_strlit("timeout");
+        assert("head"@.len() == 4 && "other"@.len() == 5);
+        assert("SUCCESS"@[1] == 'U' && "SKIPPED"@[1] == 'K');
+        assert("green"@.len() == 5 && "red"@.len() == 3 && "closed"@.len() == 6);
+        assert("stale"@.len() == 5 && "query-unavailable"@.len() == 17 && "timeout"@.len() == 7);
+    }
+    let success = ["SUCCESS","SUCCESS"];
+    let skipped = ["SUCCESS","SKIPPED"];
+    proof { assert(skipped@[1]@ != "SUCCESS"@); }
+    expect_snapshot_true(policy::watch_green("passed","head","head",true,&success));
+    expect_snapshot_true(!policy::watch_green("passed","head","other",true,&success));
+    expect_snapshot_true(!policy::watch_green("passed","head","head",false,&success));
+    expect_snapshot_true(!policy::watch_green("passed","head","head",true,&skipped));
+    expect_snapshot_true(policy::watch_receipt_exit("closed") == 4);
+    expect_snapshot_true(policy::watch_receipt_exit("query-unavailable") == 69);
+    expect_snapshot_true(policy::watch_receipt_exit("timeout") == 124);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn snapshot_binding_and_check_pages_require_complete_facts() {
     expect_snapshot_true(policy::repository_envelope(true, false));
     expect_snapshot_true(!policy::repository_envelope(true, true));
