@@ -26,6 +26,7 @@
 ```sh
 chrono-pr pr-reminders
 chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --body-file body.md
+chrono-pr pr-open --head my-branch --resolve-head --message-file message.md
 chrono-pr pr-status --pr 42 --head-sha "$head_sha"
 chrono-pr pr-status --pr 42 --head-sha "$head_sha" --base integration/topic
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
