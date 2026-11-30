@@ -348,6 +348,31 @@ pub fn matching_head(owner: &str, requested_owner: &str, branch: &str, requested
     same_text(owner, requested_owner) && same_text(branch, requested_branch)
 }
 
+/// Caller has accepted the open PR readback for the requested source identity.
+pub enum AutoMerge {
+    Skip,
+    Stale,
+    Request,
+}
+
+pub fn open_auto_merge(requested: bool, requested_draft: bool, observed_draft: bool,
+    requested_head: &str, live_head: &str, pr_head: &str) -> (action: AutoMerge)
+    ensures
+        (action is Skip) == (!requested || requested_draft || observed_draft),
+        (action is Request) == (requested && !requested_draft && !observed_draft &&
+            requested_head@ == live_head@ && requested_head@ == pr_head@),
+        (action is Stale) == (requested && !requested_draft && !observed_draft &&
+            (requested_head@ != live_head@ || requested_head@ != pr_head@)),
+{
+    if !requested || requested_draft || observed_draft {
+        AutoMerge::Skip
+    } else if same_text(requested_head, live_head) && same_text(requested_head, pr_head) {
+        AutoMerge::Request
+    } else {
+        AutoMerge::Stale
+    }
+}
+
 /// True publishes opened/existing. False preserves the terminal or stale snapshot.
 pub fn accept_open_readback(branch: &str, requested_branch: &str, repo: &str, requested_repo: &str,
     outcome: &str, state: &str, requested_draft: bool, draft: bool)

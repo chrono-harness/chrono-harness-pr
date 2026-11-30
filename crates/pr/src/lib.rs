@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft] [--auto-merge]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -93,6 +93,7 @@ struct Args {
     command: String,
     values: BTreeMap<String, String>,
     draft: bool,
+    auto_merge: bool,
     until_terminal: bool,
 }
 #[cfg(not(verus_keep_ghost))]
@@ -110,6 +111,7 @@ impl Args {
             command: command.into(),
             values: BTreeMap::new(),
             draft: false,
+            auto_merge: false,
             until_terminal: false,
         };
         let mut index = 1;
@@ -123,11 +125,16 @@ impl Args {
                 index += 1;
                 continue;
             }
-            if flag == "--draft" && command == "pr-open" {
-                if result.draft {
-                    return Err("duplicate --draft".into());
+            if command == "pr-open" && matches!(flag, "--draft" | "--auto-merge") {
+                let option = if flag == "--draft" {
+                    &mut result.draft
+                } else {
+                    &mut result.auto_merge
+                };
+                if *option {
+                    return Err(format!("duplicate {flag}"));
                 }
-                result.draft = true;
+                *option = true;
                 index += 1;
                 continue;
             }
@@ -373,6 +380,8 @@ impl Client {
         )
         .map_err(|err| format!("gh process: {err}"))?;
         let creating = argv.get(1).map(String::as_str) == Some("create");
+        let merge = argv.first().map(String::as_str) == Some("pr")
+            && argv.get(1).map(String::as_str) == Some("merge");
         let argv = std::iter::once(&self.executable)
             .chain(argv.iter())
             .collect::<Vec<_>>();
@@ -404,6 +413,7 @@ impl Client {
                 )?;
                 Ok(json!(number))
             }
+            CommandReply::Json if merge => Ok(Value::Null),
             CommandReply::Json => snapshot::response(&process.stdout),
         }
     }
@@ -584,6 +594,37 @@ impl Client {
             args.draft,
             parsed.draft,
         )? {
+            match verified_snapshot::open_auto_merge(
+                args.auto_merge,
+                args.draft,
+                parsed.draft,
+                head,
+                &parsed.head,
+                &parsed.pr_head_oid,
+            ) {
+                verified_snapshot::AutoMerge::Skip => {}
+                verified_snapshot::AutoMerge::Stale => {
+                    self.result["outcome"] = json!("stale");
+                    return Ok(());
+                }
+                verified_snapshot::AutoMerge::Request => {
+                    self.call(
+                        vec![
+                            "pr".into(),
+                            "merge".into(),
+                            number.to_string(),
+                            "--repo".into(),
+                            self.config.repository.clone(),
+                            "--auto".into(),
+                            "--merge".into(),
+                            "--match-head-commit".into(),
+                            head.into(),
+                        ],
+                        &[],
+                    )?;
+                    self.result["auto_merge_requested"] = json!(true);
+                }
+            }
             self.result["outcome"] = json!(outcome);
         }
         Ok(())
