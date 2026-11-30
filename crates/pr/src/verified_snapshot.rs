@@ -340,6 +340,14 @@ pub fn open_candidate(count: usize, first_number: Option<u64>)
     }
 }
 
+/// A qualified source selects only its owner's requested branch from the base repository list.
+pub fn matching_head(owner: &str, requested_owner: &str, branch: &str, requested_branch: &str)
+    -> (same: bool)
+    ensures same == (owner@ == requested_owner@ && branch@ == requested_branch@),
+{
+    same_text(owner, requested_owner) && same_text(branch, requested_branch)
+}
+
 /// True publishes opened/existing. False preserves the terminal or stale snapshot.
 pub fn accept_open_readback(branch: &str, requested_branch: &str, repo: &str, requested_repo: &str,
     outcome: &str, state: &str, requested_draft: bool, draft: bool)

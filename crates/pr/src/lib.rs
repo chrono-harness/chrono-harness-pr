@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -57,13 +57,7 @@ impl Config {
         let parts = self.repository.split('/').collect::<Vec<_>>();
         if self.schema != "chrono-pr-config/v3"
             || parts.len() != 2
-            || parts.iter().any(|s| {
-                s.is_empty()
-                    || !s.as_bytes()[0].is_ascii_alphanumeric()
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-            })
+            || parts.iter().any(|s| !repository_part(s))
         {
             return Err("invalid config schema or owner/repository".into());
         }
@@ -172,8 +166,8 @@ impl Args {
             return Err("--head-sha must be 40 lowercase hex digits".into());
         }
         if command == "pr-open" {
-            if !branch(result.get("--head")?)
-                || result.get("--title")?.trim().is_empty()
+            open_head(result.get("--head")?)?;
+            if result.get("--title")?.trim().is_empty()
                 || result.get("--title")?.chars().any(char::is_control)
             {
                 return Err("invalid head branch or title".into());
@@ -204,6 +198,29 @@ impl Args {
         verified_snapshot::parse_pr_number(self.get("--pr")?.as_bytes(), 0)
             .ok_or_else(|| "invalid PR number".into())
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn repository_part(part: &str) -> bool {
+    part.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn open_head(value: &str) -> Result<(Option<&str>, &str), String> {
+    let (owner, name) = match value.split_once(':') {
+        Some((owner, name)) if repository_part(owner) => (Some(owner), name),
+        Some(_) => return Err("invalid head owner".into()),
+        None => (None, value),
+    };
+    if !branch(name) {
+        return Err("invalid head branch".into());
+    }
+    Ok((owner, name))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -398,7 +415,18 @@ impl Client {
     }
 
     fn graphql(&mut self, query: &str, variables: Vec<(&str, String)>) -> Result<Value, String> {
-        let (owner, name) = self.config.repository.split_once('/').unwrap();
+        self.graphql_in(&self.config.repository.clone(), query, variables)
+    }
+
+    fn graphql_in(
+        &mut self,
+        repository: &str,
+        query: &str,
+        variables: Vec<(&str, String)>,
+    ) -> Result<Value, String> {
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or("invalid query repository")?;
         let mut argv = vec![
             "api".into(),
             "graphql".into(),
@@ -456,15 +484,19 @@ impl Client {
     }
 
     fn open(&mut self, args: &Args) -> Result<(), String> {
-        let branch = args.get("--head")?;
+        let head_arg = args.get("--head")?;
+        let (owner, branch) = open_head(head_arg)?;
+        let (base_owner, name) = self.config.repository.split_once('/').unwrap();
+        let requested_owner = owner.unwrap_or(base_owner);
+        let head_repository = format!("{requested_owner}/{name}");
         let head = args.get("--head-sha")?;
         let body = read_bounded(
             &self.root.join(args.get("--body-file")?),
             self.config.output_limit_bytes,
         )?;
         std::str::from_utf8(&body).map_err(|_| "body must be UTF-8")?;
-        let raw=self.graphql("query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$ref){target{... on Commit{oid}}}}}",vec![("ref",format!("refs/heads/{branch}"))])?;
-        snapshot::repository(&raw, &self.config.repository)?;
+        let raw=self.graphql_in(&head_repository, "query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$ref){target{... on Commit{oid}}}}}",vec![("ref",format!("refs/heads/{branch}"))])?;
+        snapshot::repository(&raw, &head_repository)?;
         let observed = snapshot::field(&raw, "/data/repository/ref/target/oid")?;
         if !snapshot::sha(observed) {
             return Err("invalid remote branch SHA".into());
@@ -487,11 +519,31 @@ impl Client {
                 "--state".into(),
                 "open".into(),
                 "--json".into(),
-                "number".into(),
+                if owner.is_some() {
+                    "number,headRepositoryOwner,headRefName"
+                } else {
+                    "number"
+                }
+                .into(),
             ],
             &[],
         )?;
-        let items = list.as_array().ok_or("invalid PR list")?;
+        let mut items = Vec::new();
+        for item in list.as_array().ok_or("invalid PR list")? {
+            if let Some(requested_owner) = owner {
+                let actual_owner = snapshot::field(item, "/headRepositoryOwner/login")?;
+                let actual_branch = snapshot::field(item, "/headRefName")?;
+                if !verified_snapshot::matching_head(
+                    actual_owner,
+                    requested_owner,
+                    actual_branch,
+                    branch,
+                ) {
+                    continue;
+                }
+            }
+            items.push(item);
+        }
         let first_number = items.first().and_then(|item| item["number"].as_u64());
         let (number, outcome) = match verified_snapshot::open_candidate(items.len(), first_number)?
         {
@@ -504,7 +556,7 @@ impl Client {
                     "--base".into(),
                     self.config.base.clone(),
                     "--head".into(),
-                    branch.into(),
+                    head_arg.into(),
                     "--title".into(),
                     args.get("--title")?.into(),
                     "--body-file".into(),
@@ -526,7 +578,7 @@ impl Client {
             &parsed.branch,
             branch,
             &parsed.head_repository,
-            &self.config.repository,
+            &head_repository,
             &parsed.outcome,
             &parsed.state,
             args.draft,
