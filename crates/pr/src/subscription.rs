@@ -6,6 +6,12 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn report_pending_deadline(deadline: bool, cleanup_failed: Option<u64>) -> (report: bool)
+    ensures report == (deadline && cleanup_failed.is_none()),
+{
+    deadline && cleanup_failed.is_none()
+}
+
 pub fn created_subscription(name: &str, actual: &str, expected: &str, id: u64) -> (owned: bool)
     ensures owned == (name@ == "cli"@ && actual@ == expected@ && id > 0),
 {
@@ -18,7 +24,7 @@ use super::same_text;
 use crate::verified_snapshot::same_text;
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::with_subscription;
+pub(crate) use native::{resolve_service, with_subscription};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -27,8 +33,8 @@ mod native {
     use serde_json::{Value, json};
     use std::{
         fs::File,
-        io::{self, Read},
-        net::{TcpStream, ToSocketAddrs},
+        io::{self, Read, Write},
+        net::{SocketAddr, TcpStream, ToSocketAddrs},
         path::Path,
         time::{Duration, Instant},
     };
@@ -38,7 +44,74 @@ mod native {
     };
 
     const SERVICE: &str = "webhook-forwarder.github.com";
-    type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+    type Socket = WebSocket<MaybeTlsStream<DeadlineTcp>>;
+
+    struct DeadlineTcp {
+        tcp: TcpStream,
+        end: Instant,
+    }
+
+    impl DeadlineTcp {
+        fn remaining(&self) -> io::Result<Duration> {
+            self.end
+                .checked_duration_since(Instant::now())
+                .filter(|time| !time.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "notification deadline reached")
+                })
+        }
+    }
+    impl Read for DeadlineTcp {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.tcp.set_read_timeout(Some(self.remaining()?))?;
+            self.tcp.read(buf)
+        }
+    }
+    impl Write for DeadlineTcp {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.tcp.set_write_timeout(Some(self.remaining()?))?;
+            self.tcp.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.tcp.flush()
+        }
+    }
+
+    // System name resolution is synchronous and has no cancellable deadline on
+    // both supported platforms. Isolate this one fixed lookup in a joined child.
+    pub(crate) fn resolve_service() -> crate::CliOutput {
+        match (SERVICE, 443).to_socket_addrs() {
+            Ok(addrs) => crate::CliOutput {
+                exit_code: 0,
+                stdout: json!(addrs.collect::<Vec<_>>()).to_string(),
+                stderr: String::new(),
+            },
+            Err(_) => crate::CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "notification DNS failed\n".into(),
+            },
+        }
+    }
+
+    fn resolve_before(client: &Client, end: Instant) -> Result<Vec<SocketAddr>, String> {
+        let binary =
+            std::env::current_exe().map_err(|_| "cannot locate the notification resolver")?;
+        let result = gh_process::run(
+            &client.root,
+            &binary,
+            &["--internal-resolve-notification-service".into()],
+            &Default::default(),
+            &[],
+            remaining(end)?,
+            client.config.output_limit_bytes,
+        )
+        .map_err(|_| "cannot run the notification resolver")?;
+        if result.exit_code != Some(0) || result.failure.is_some() || result.signal.is_some() {
+            return Err("notification DNS unavailable".into());
+        }
+        serde_json::from_slice(&result.stdout).map_err(|_| "invalid notification DNS result".into())
+    }
 
     struct Owner<'a> {
         client: &'a Client,
@@ -103,7 +176,13 @@ mod native {
         }
     }
 
-    fn socket(url: &str, token: &str, end: Instant, limit: usize) -> Result<Socket, String> {
+    fn socket(
+        client: &Client,
+        url: &str,
+        token: &str,
+        end: Instant,
+        limit: usize,
+    ) -> Result<Socket, String> {
         let mut request = url
             .into_client_request()
             .map_err(|_| "invalid GitHub subscription URL")?;
@@ -119,20 +198,14 @@ mod native {
             .map_err(|_| "invalid GitHub notification credential")?;
         request.headers_mut().insert("Authorization", value);
         let mut stream = None;
-        for address in (SERVICE, 443)
-            .to_socket_addrs()
-            .map_err(|_| "notification service DNS failed")?
-        {
+        for address in resolve_before(client, end)? {
             if let Ok(connection) = TcpStream::connect_timeout(&address, remaining(end)?) {
                 stream = Some(connection);
                 break;
             }
         }
         let tcp = stream.ok_or("notification service connection failed")?;
-        let handshake_budget = remaining(end)?;
-        tcp.set_read_timeout(Some(handshake_budget))
-            .and_then(|_| tcp.set_write_timeout(Some(handshake_budget)))
-            .map_err(|_| "cannot bound notification handshake")?;
+        let tcp = DeadlineTcp { tcp, end };
         let size = limit.saturating_mul(2).saturating_add(65536);
         let config = WebSocketConfig::default()
             .max_message_size(Some(size))
@@ -156,13 +229,6 @@ mod native {
                     receipt["notification_deadline_reached"] = json!(true);
                     return Err("completion notification deadline reached".into());
                 }
-                let tcp = match self.socket.get_mut() {
-                    MaybeTlsStream::NativeTls(stream) => stream.get_mut(),
-                    _ => return Err("expected TLS notification connection".into()),
-                };
-                tcp.set_read_timeout(Some(time))
-                    .and_then(|_| tcp.set_write_timeout(Some(time)))
-                    .map_err(|_| "cannot bound notification read")?;
                 let message = match self.socket.read() {
                     Ok(Message::Text(text)) => text,
                     Ok(Message::Ping(_) | Message::Pong(_)) => continue,
@@ -266,7 +332,17 @@ mod native {
             let url = created["ws_url"]
                 .as_str()
                 .ok_or("missing subscription connection")?;
-            let socket = socket(url, token, api_end, client.config.output_limit_bytes)?;
+            let mut socket = socket(
+                client,
+                url,
+                token,
+                api_end,
+                client.config.output_limit_bytes,
+            )?;
+            match socket.get_mut() {
+                MaybeTlsStream::NativeTls(transport) => transport.get_mut().end = end,
+                _ => return Err("expected TLS notification connection".into()),
+            }
             let args = [
                 "api".into(),
                 "-X".into(),
@@ -286,7 +362,12 @@ mod native {
             })
         })()
         .and_then(|mut stream| read(client, &mut stream));
-        Owner { client, path, id }.cleanup()?;
+        if let Err(error) = (Owner { client, path, id }).cleanup() {
+            // A pending timeout only describes the input wait. It cannot
+            // acknowledge the remote DELETE or erase the owned handle.
+            client.result["subscription_cleanup_hook_id"] = json!(id);
+            return Err(format!("hook cleanup unavailable hook_id={id}: {error}"));
+        }
         operation
     }
 }
