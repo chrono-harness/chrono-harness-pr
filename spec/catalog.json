@@ -1,37 +1,17 @@
 {
-  "schema": 1,
+  "schema": 2,
   "repository": "chrono-harness/chrono-harness-pr",
   "requirements": [
     {
-      "id": "pr/section-7-4",
-      "title": "7.4 任务完成所有权与等待（目标合同）",
-      "requires": [],
-      "text": "### 7.4 任务完成所有权与等待（目标合同）\n\n每项任务的调用方负责保存实际任务身份、加入本任务及其自有子孙，并核对最终结果；宿主负责提供完成通知或真正阻塞的等待能力。启动前必须确认当前宿主实际可用的唯一完成通道及原结果的取得方式：有主动完成通知就优先等该通知，收到后一次收取原结果；没有通知则使用任务原生的真正阻塞等待。不得同时为同一任务另开完成通道；禁止短周期反复查询状态、进程或产物，不以反复空读会话、sleep 后查询或改名 wait/watch 的短周期循环代替等待。允许授权内对原任务作长周期核实，不因此另开同时运行的完成通道或新增确认门。\n\n真正阻塞的原生工具可以内部查询，但名称、默认间隔或包装器退出 0 均不证明符合等待要求或任务成功。缺少两种能力时，启动前报告能力缺口，不启动无法收取终态的工作；已存在的任务保留原句柄和未知状态。\n\n完成只由匹配该任务身份的原始终态结果及真实退出产生。任务生产者必须实际等待自己启动的子孙和后台工作结束，再发布其所负责操作的终态；调用方仍须加入自己另行启动的任务。启动器、包装器、父进程或一个参与者退出，不证明真实任务、存活子孙或其他消费者已经结束。runner 只控制自己启动的操作，不据此接管宿主、调用方或其他任务的进程。所需原 stdout／stderr、退出／signal 和结果身份按 §7.1、§7.2 保留、传递并核对，不能用包装器退出 0、静默或报告文件存在代替。\n\n等待超时、通知暂缺、通道丢失或结果不可取得不证明任务失败或终结；无法确认的结果保持 unknown。调用方保存原任务句柄、已取得结果和恢复所需身份，沿原宿主通道恢复收取或在授权内长周期核实原结果；尚不能确认原任务终结时不重复启动同一工作，不凭路径或命令名认领、终止他人进程。原失败的读取与恢复动作遵守 §7.2，保护和释放遵守 §10、§10.1；仅阻断依赖该未知结果的工作，独立已授权工作按 §1 继续。不为此另建任务控制层、守护进程或平行状态账本。\n\n",
-      "origin": [
-        788,
-        797
-      ]
-    },
-    {
-      "id": "pr/section-10-3",
-      "title": "10.3 AI 的 PR 操作",
-      "requires": [],
-      "text": "### 10.3 AI 的 PR 操作\n\n独立 Rust `chrono-pr` 为现有 AI 调用方提供 `pr-open`、`pr-status`、`pr-watch`。宿主在 `.chrono-harness/pr.json` 显式声明仓库、目标分支、必需检查、gh 程序及请求／等待／输出上限；生产和专属 Rust 测试项目、文件、依赖与操作分别登记。GitHub 认证沿用现有 gh，不另建凭据或后台控制层。格式和完整命令见 [PR 工具合同](docs/pr.md)。\n\n调用必须绑定期望 head SHA。打开前核远端同仓库分支，复用唯一同 head／base 的打开 PR，否则创建并回读身份。创建成功仅表示 PR 打开；创建或回读失败保留未知结果与原回执，再次调用先查现存 PR。工具不推送本地代码，不自动合并或清理。跨仓库 fork 和 GitHub Enterprise 不在首版范围内。\n\n查询一次获取 PR 身份及指定提交的检查。等待复用一个原生 `gh pr checks --watch` 通道，间隔至少 60 秒，结束后重新核同一 PR／SHA；不因本地等待程序退出 0 就认定检查通过。必须有完整且无歧义的必需检查集合，所有项均为 SUCCESS 才通过；缺失／运行中保持 pending，失败／取消／跳过不通过，head 变化为 stale，API／协议错误为 unknown。截断或未知状态不能当作通过。超时加入本工具启动的本地任务，保留远端身份，不宣称远端 CI 已结束。\n\nstdout 为版本化 JSON，绑定调用、仓库、期望／观察 SHA、检查、结论和原始进程回执，不输出子进程环境。打开成功与检查通过分开表达；合并后的检查成功也不证明落地提交或发布。源码／替身测试、真实远端调用和公开分发分别验收，不以局部测试宣称 §10 生命周期或完整 SPEC 完成。\n\n",
-      "origin": [
-        1035,
-        1044
-      ]
-    },
-    {
-      "id": "pr/scenario-076",
-      "title": "启动时通知／阻塞或两者皆无",
-      "requires": [
-        "pr/issue-11"
+      "id": "pr/completion-channel",
+      "title": "启动前选择可取得原结果的通道",
+      "behavior": "调用方在派发 GitHub 工作前确认宿主是否提供主动通知或真正阻塞的原生等待，并确定谁取得终态原件。",
+      "acceptance": [
+        "两种都可用时采用通知，只有原生阻塞能力时使用该入口。",
+        "两者皆缺时明确报告缺少的能力，保留尚未启动状态。"
       ],
-      "text": "| 启动任务前宿主有完成通知、只有原生阻塞等待，或两者均缺 | 只选实际可用的一个通道并明确原结果取得方式；两者均缺时报能力缺口，不启动无法收取终态的任务 |\n",
-      "origin": [
-        1191,
-        1191
+      "requires": [
+        "pr/remote-result-and-child-exit"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11",
@@ -41,149 +21,17 @@
       ]
     },
     {
-      "id": "pr/scenario-077",
-      "title": "无终态的超时／静默／丢通道",
+      "id": "pr/expired-reminder",
+      "title": "准确报告已到期的提醒",
+      "behavior": "清理本地提醒同时约束其索引、摘要及处置回执的留存。远端状态仍由 GitHub 当前查询给出。",
+      "acceptance": [
+        "再次查询已回收的本地记录时明确标明不可取得。",
+        "清理前后的远端 PR 与本地工作树均保持原身份和状态。"
+      ],
       "requires": [
-        "pr/issue-11"
-      ],
-      "text": "| 等待超时、静默或通道丢失，原任务尚无匹配终态 | 保留原句柄、已有结果及 unknown；恢复原任务收取，不重复启动；独立已授权工作继续 |\n",
-      "origin": [
-        1192,
-        1192
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7162124685",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921"
-      ]
-    },
-    {
-      "id": "pr/scenario-078",
-      "title": "launcher 退出而自有子进程活着，或终态错任务",
-      "requires": [
-        "pr/issue-11"
-      ],
-      "text": "| 启动器退出而自有子孙仍在运行，或收到另一任务的终态 | 不宣称本任务完成；实际加入自有工作并核对匹配身份、原退出和结果后才交接 |\n",
-      "origin": [
-        1193,
-        1193
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7164510407"
-      ]
-    },
-    {
-      "id": "pr/scenario-082",
-      "title": "工具返回后会话结束／机器重启",
-      "requires": [
-        "pr/issue-12",
-        "worktree/issue-16"
-      ],
-      "text": "| 任一工具返回后会话结束或机器重启 | 从本地持久状态恢复原操作、对象身份、已取得结果和恢复条件；不依赖终端输出或会话记忆，不重复派发未确认终结的工作 |\n",
-      "origin": [
-        1197,
-        1197
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7161948090",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12#issuecomment-7126490597",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7128535990"
-      ],
-      "scope": "Git/GitHub 现场重查与现行交接义务适用。原件交接、活动使用方与删除前身份核对仍按负责仓验收。"
-    },
-    {
-      "id": "pr/scenario-083",
-      "title": "worktree 创建／pr-open 成功，对象仍活跃",
-      "requires": [
-        "pr/issue-12",
-        "worktree/issue-16"
-      ],
-      "text": "| worktree 创建或 pr-open 已成功，负责对象仍活跃 | 分别保留命令终态与对象状态；PR 打开不等于合并，工作树创建不等于交接或可删除 |\n",
-      "origin": [
-        1198,
-        1198
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152"
-      ]
-    },
-    {
-      "id": "pr/scenario-084",
-      "title": "pr-watch 超时／中断／失败／身份不符",
-      "requires": [
-        "pr/issue-12"
-      ],
-      "text": "| pr-watch 超时、中断、查询失败或结果身份不符 | 保存原观察、句柄及失败，未确认的 PR 状态保持 unknown；沿原等待通道恢复，不伪造对象终态 |\n",
-      "origin": [
-        1199,
-        1199
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
-        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7161948090",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12#issuecomment-7126490597"
-      ],
-      "scope": "Git/GitHub 现场重查与现行交接义务适用。原件交接、活动使用方与删除前身份核对仍按负责仓验收。"
-    },
-    {
-      "id": "pr/scenario-085",
-      "title": "状态发布中断或副作用后发布失败",
-      "requires": [
-        "pr/issue-12",
-        "runner/issue-54",
-        "worktree/issue-16"
-      ],
-      "text": "| 状态发布中断，或外部副作用成功但本地结果发布失败 | 保留原 intent、部分写入及发布错误，沿原操作身份核实；不报完整成功，不重新创建同一对象 |\n",
-      "origin": [
-        1200,
-        1200
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
-        "https://github.com/chrono-harness/chrono-harness-runner/issues/54",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12#issuecomment-7163892505"
-      ],
-      "scope": "Git/GitHub 现场重查与现行交接义务适用。原件交接、活动使用方与删除前身份核对仍按负责仓验收。"
-    },
-    {
-      "id": "pr/scenario-086",
-      "title": "终态状态达到滚动清理条件",
-      "requires": [
-        "pr/issue-12",
-        "runner/issue-54",
-        "worktree/issue-16"
-      ],
-      "text": "| 已确认终态的状态超过保留期或数量／字节界限 | 只滚出消费者已释放且满足政策的记录；活跃、unknown、必要恢复状态仍保护，超限据实报告 |\n",
-      "origin": [
-        1201,
-        1201
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
-        "https://github.com/chrono-harness/chrono-harness-runner/issues/54",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-runner/issues/54#issuecomment-7164337559"
-      ]
-    },
-    {
-      "id": "pr/scenario-087",
-      "title": "清理终态状态后再次查询",
-      "requires": [
-        "pr/issue-12",
-        "runner/issue-54",
-        "worktree/issue-16"
-      ],
-      "text": "| 终态状态滚动清理，或清理后再次查询 | 记录、索引、摘要和清理回执均有限保留；已回收明确为不可取得，不反推成功、不额外删除工作树或远端对象 |\n",
-      "origin": [
-        1202,
-        1202
+        "pr/requery-and-reminder-size",
+        "runner/custody-integration",
+        "worktree/concurrent-host-acceptance"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
@@ -193,38 +41,196 @@
       ]
     },
     {
-      "id": "pr/issue-11",
-      "title": "按本次实时查询核对 GitHub 操作终态和自有子进程回收",
-      "requires": [
-        "pr/section-7-4"
+      "id": "pr/interrupted-wait",
+      "title": "恢复没有终态的等待",
+      "behavior": "等待超时、会话静默或通道失联时，保留远端任务身份、原句柄及已有回执，通过该任务原有通道继续取得结果。",
+      "acceptance": [
+        "中断后观察状态为 unknown，原任务没有被重新派发。",
+        "依赖该结果的动作等待，独立工作可以继续。"
       ],
-      "text": "按本次实时查询核对 GitHub 操作终态和自有子进程回收",
+      "requires": [
+        "pr/remote-result-and-child-exit"
+      ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11",
-        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916"
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7162124685",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921"
       ]
     },
     {
-      "id": "pr/issue-12",
-      "title": "验收 GitHub 重新查询和本地 PR 提醒过期后的磁盘占用",
-      "requires": [
-        "runner/section-7-5",
-        "pr/section-10-3"
+      "id": "pr/joined-task-result",
+      "title": "加入自有进程并匹配结果身份",
+      "behavior": "启动器退出后，负责该操作的进程仍须等待其自有子孙，调用方核对任务身份、原退出状态及输出。",
+      "acceptance": [
+        "启动器先退出而子进程仍运行时，不能报告本次任务完成。",
+        "另一任务的终态被识别为错配，匹配结果和真实退出可追溯到本次调用。"
       ],
-      "text": "验收 GitHub 重新查询和本地 PR 提醒过期后的磁盘占用",
+      "requires": [
+        "pr/remote-result-and-child-exit"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7164510407"
+      ]
+    },
+    {
+      "id": "pr/open-pr-lifetime",
+      "title": "区分打开 PR 与完成交付",
+      "behavior": "pr-open 回读成功只确认指定仓库、head 与 base 的 PR 已打开。后续检查、合并、落地和发布由各自的真实观察确认。",
+      "acceptance": [
+        "成功打开一个仍活跃的 PR 后，输出包含 PR 身份和打开结果。调用方仍能查询其未完成状态。"
+      ],
+      "requires": [
+        "pr/requery-and-reminder-size",
+        "worktree/concurrent-host-acceptance"
+      ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
-        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152"
+      ]
+    },
+    {
+      "id": "pr/pull-request-operations",
+      "title": "按期望提交打开和核对拉取请求",
+      "behavior": "宿主在 .chrono-harness/pr.json 登记仓库、目标分支、必需检查、gh 程序和请求、等待与输出上限。pr-open 核同仓库远端 head，复用唯一打开的同 head/base PR 或创建后回读。pr-status 和 pr-watch 以期望的完整 SHA 查询 GitHub。",
+      "acceptance": [
+        "指定 SHA 的全部必需检查无歧义且均为 SUCCESS 时才返回通过。缺项或运行中为 pending，失败、取消或跳过不能通过，head 变化为 stale，协议错误为 unknown。",
+        "stdout 的版本化 JSON 包含仓库、期望与实际提交、逐项检查和进程回执。能分别识别创建成功、检查通过与合并。"
+      ],
+      "details": "等待使用一个原生 gh pr checks --watch 通道，登记间隔至少 60 秒。结束后核对同一 PR 和提交。创建或回读失败时保存回执，再次调用先查询已有 PR。工具使用现有 gh 凭据，推送、合并、落地核验属于调用方。",
+      "requires": []
+    },
+    {
+      "id": "pr/recover-open-intent",
+      "title": "创建返回中断后核对现有 PR",
+      "behavior": "GitHub 创建请求可能已经生效而本地结果发布失败。调用方沿原仓库、head 与 base 核对现存 PR，并保留原 intent、部分写入与发布错误。",
+      "acceptance": [
+        "模拟创建成功后丢失回执，下一次打开操作回读已有对象。",
+        "查不到确定结果时输出 unknown，且可取得原发布错误。"
+      ],
+      "requires": [
+        "pr/requery-and-reminder-size",
+        "runner/custody-integration",
+        "worktree/concurrent-host-acceptance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
+        "https://github.com/chrono-harness/chrono-harness-runner/issues/54",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12#issuecomment-7163892505"
+      ]
+    },
+    {
+      "id": "pr/reminder-retention",
+      "title": "按保留策略回收已完成提醒",
+      "behavior": "本地提醒按登记期限、数量或字节限制滚动，只释放已确认终结且消费者已释放的记录，保留恢复仍需的身份与失败原件。",
+      "acceptance": [
+        "达到滚动界限时可释放的记录退出，活跃或仍有消费者的记录可读。",
+        "当受保护记录导致超限时，报告实际占用及原因。"
+      ],
+      "requires": [
+        "pr/requery-and-reminder-size",
+        "runner/custody-integration",
+        "worktree/concurrent-host-acceptance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
+        "https://github.com/chrono-harness/chrono-harness-runner/issues/54",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
+        "https://github.com/chrono-harness/chrono-harness-runner/issues/54#issuecomment-7164337559"
+      ]
+    },
+    {
+      "id": "pr/remote-result-and-child-exit",
+      "title": "核实 GitHub 终态与本地子进程",
+      "behavior": "PR 操作分别报告本次在线取得的 GitHub 对象状态和本工具启动的本地进程退出情况。",
+      "acceptance": [
+        "用相同 PR 与 SHA 比对本次输出和 GitHub 的实际结果。",
+        "让等待程序超时后，验证自有子进程已加入，远端处置以随后取得的原结果为准。"
+      ],
+      "requires": [
+        "pr/task-completion"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11"
+      ]
+    },
+    {
+      "id": "pr/requery-and-reminder-size",
+      "title": "核实远端重查和过期提醒占用",
+      "behavior": "调用方可重新查询 GitHub 取得最新状态。本地 PR 提醒设置有限保留以限制持久占用。",
+      "acceptance": [
+        "对已变更的 PR 重查，得到可与当次 GitHub 响应核对的结果。",
+        "让一批可回收提醒到期，实际测量提醒及其附属记录的磁盘占用，并核对仍活跃的提醒可见。"
+      ],
+      "requires": [
+        "runner/operation-object-state",
+        "pr/pull-request-operations"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12"
+      ]
+    },
+    {
+      "id": "pr/resume-pr-observation",
+      "title": "会话重启后重新核对远端 PR",
+      "behavior": "命令结束后调用方能依据仓库、PR 或运行身份向 GitHub 重新取得对象状态。仍有效的本地提醒及原错误支持接续已开始的操作。",
+      "acceptance": [
+        "会话终止或机器重启后重新查询同一远端对象，可分辨原命令结果和本次观察。",
+        "远端结果尚未确认时保留 unknown，再次调用不会创建重复 PR。"
+      ],
+      "requires": [
+        "pr/requery-and-reminder-size",
+        "worktree/concurrent-host-acceptance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12#issuecomment-7126490597",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7128535990"
       ]
     },
     {
       "id": "pr/run-watch",
-      "title": "读取固定 GitHub Actions 运行的实际事件和作业结果",
-      "text": "维护者为 run-watch 提供仓库、运行 ID 和期望提交。读取已完成的 workflow_run 时，命令返回该次运行、真实事件类型、attempt、提交与作业。原运行和作业全部成功时返回 passed，退出 0。v0.1.21 在原始 workflow_run 上返回 unknown、退出 2。v0.1.22 在 macOS arm64 上对同一输入返回 passed、退出 0。example 另在 Linux x86_64 和 macOS arm64 使用正式件验收 push 和 pull_request。",
+      "title": "读取固定 GitHub Actions 运行与作业结果",
+      "behavior": "run-watch 接受仓库、运行 ID 和期望提交，从 GitHub 读取该次运行的实际事件类型、attempt、提交以及所有作业的终态。",
+      "acceptance": [
+        "对 workflow_run 事件和匹配提交，原运行及作业全部成功时返回 passed 并退出 0。",
+        "使用真实 Linux x86_64 与 macOS arm64 发行件，按相同规则核对 push 与 pull_request 运行。"
+      ],
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/110",
         "https://github.com/chrono-harness/chrono-harness-main/issues/85#issuecomment-7282234294"
+      ]
+    },
+    {
+      "id": "pr/task-completion",
+      "title": "按任务身份收取完成结果",
+      "behavior": "调用方在启动前选择一个可用的宿主完成通知或原生阻塞等待，保存实际任务身份与结果取得方式。任务生产者等待自有子孙结束后发布终态，调用方加入自己另外启动的工作。",
+      "acceptance": [
+        "收到匹配通知后一次读取原 stdout、stderr、退出码或 signal。",
+        "超时、记录错配或通道丢失时，保留原句柄和已取得结果，将未确认的结果标为 unknown。"
+      ],
+      "details": "等待使用同一通道。其他独立操作可继续，禁止定时查询、空读会话、按进程名称认领任务或重复启动状态未知的工作。",
+      "requires": []
+    },
+    {
+      "id": "pr/watch-recovery",
+      "title": "中断后恢复对同一 PR 的观察",
+      "behavior": "pr-watch 超时、中断、查询失败或观察身份不匹配时，保存原等待回执、期望身份和具体失败，再从原 PR 或运行取得 GitHub 当前状态。",
+      "acceptance": [
+        "故障时输出足以恢复查询的原始身份与已取得结果。",
+        "仅成功读取匹配对象的结果才确认其远端状态。"
+      ],
+      "requires": [
+        "pr/requery-and-reminder-size"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/12#issuecomment-7126490597"
       ]
     }
   ],
