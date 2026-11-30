@@ -60,7 +60,11 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let result = chrono_pr::run(&args);
+    let result = chrono_pr::run_with_open_number(&args, |number| {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{number}")?;
+        stdout.flush()
+    });
     let stdout = io::stdout();
     let descriptor = stdout.as_fd().try_clone_to_owned().map(File::from);
     let bytes = result.stdout.as_bytes();
@@ -82,6 +86,9 @@ fn main() -> std::process::ExitCode {
             }
         }
     });
+    if !result.stderr.is_empty() {
+        let _ = io::stderr().lock().write_all(result.stderr.as_bytes());
+    }
     let exit = publication_exit(result.exit_code, publication.is_ok());
     if let Err(err) = publication {
         let event = serde_json::json!({"event":"pr.output_publication_failed",

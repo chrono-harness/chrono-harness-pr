@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -95,6 +95,7 @@ struct Args {
     draft: bool,
     auto_merge: bool,
     resolve_head: bool,
+    watch_receipt: bool,
     until_terminal: bool,
     protected_receipt: bool,
 }
@@ -115,6 +116,7 @@ impl Args {
             draft: false,
             auto_merge: false,
             resolve_head: false,
+            watch_receipt: false,
             until_terminal: false,
             protected_receipt: false,
         };
@@ -145,11 +147,13 @@ impl Args {
                 index += 1;
                 continue;
             }
-            if command == "pr-open" && matches!(flag, "--draft" | "--auto-merge") {
-                let option = if flag == "--draft" {
-                    &mut result.draft
-                } else {
-                    &mut result.auto_merge
+            if command == "pr-open"
+                && matches!(flag, "--draft" | "--auto-merge" | "--watch-receipt")
+            {
+                let option = match flag {
+                    "--draft" => &mut result.draft,
+                    "--auto-merge" => &mut result.auto_merge,
+                    _ => &mut result.watch_receipt,
                 };
                 if *option {
                     return Err(format!("duplicate {flag}"));
@@ -164,7 +168,16 @@ impl Args {
             } else if command == "pr-status" {
                 &["--pr", "--base"][..]
             } else if command == "pr-open" {
-                &["--head", "--title", "--body-file", "--message-file"][..]
+                &[
+                    "--head",
+                    "--title",
+                    "--body-file",
+                    "--message-file",
+                    "--base",
+                    "--repository",
+                    "--timeout-seconds",
+                    "--api-timeout-seconds",
+                ][..]
             } else {
                 &[
                     "--pr",
@@ -335,7 +348,7 @@ impl Client {
         let config_bytes = read_bounded(&path, 1048576)?;
         let mut config: Config =
             serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
-        if args.command == "pr-watch" {
+        if matches!(args.command.as_str(), "pr-open" | "pr-watch") {
             if let Some(repository) = args.values.get("--repository") {
                 config.repository = repository.clone();
             }
@@ -348,7 +361,7 @@ impl Client {
             }
         }
         config.validate()?;
-        if matches!(args.command.as_str(), "pr-status" | "pr-watch") {
+        if matches!(args.command.as_str(), "pr-open" | "pr-status" | "pr-watch") {
             let target = verified_snapshot::status_base(
                 &config.base,
                 args.values.get("--base").map(String::as_str),
@@ -915,6 +928,20 @@ impl Client {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn run(raw: &[OsString]) -> CliOutput {
+    let mut prefix = String::new();
+    let mut result = run_with_open_number(raw, |number| {
+        prefix = format!("{number}\n");
+        Ok(())
+    });
+    result.stdout.insert_str(0, &prefix);
+    result
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn run_with_open_number(
+    raw: &[OsString],
+    mut publish: impl FnMut(u64) -> std::io::Result<()>,
+) -> CliOutput {
     if raw.len() == 1 && (raw[0] == "--help" || raw[0] == "-h") {
         return CliOutput {
             exit_code: 0,
@@ -932,7 +959,7 @@ pub fn run(raw: &[OsString]) -> CliOutput {
     }
     match Args::parse(raw) {
         Err(error) => result["error"] = json!(error),
-        Ok(args) => {
+        Ok(mut args) => {
             result["expected_head"] = json!(args.values.get("--head-sha"));
             if let Ok(number) = args.number() {
                 result["pr"] = json!(number);
@@ -949,6 +976,36 @@ pub fn run(raw: &[OsString]) -> CliOutput {
                     if let Err(error) = client.execute(&args) {
                         client.result["outcome"] = json!("unknown");
                         client.result["error"] = json!(error);
+                    } else if args.watch_receipt
+                        && verified_snapshot::opened_or_existing(
+                            client.result["outcome"].as_str().unwrap_or("unknown"),
+                        )
+                    {
+                        let number = client.result["pr"].as_u64().expect("accepted PR number");
+                        if let Err(error) = publish(number) {
+                            return CliOutput {
+                                exit_code: 2,
+                                stdout: String::new(),
+                                stderr: format!("cannot publish opened PR number: {error}\n"),
+                            };
+                        }
+                        if args.draft || client.result["draft"] == true {
+                            return CliOutput {
+                                exit_code: 0,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                            };
+                        }
+                        let head = client.result["expected_head"]
+                            .as_str()
+                            .expect("accepted PR head");
+                        args.command = "pr-watch".into();
+                        args.protected_receipt = true;
+                        args.values.insert("--pr".into(), number.to_string());
+                        args.values.insert("--head-sha".into(), head.into());
+                        client.started = Instant::now();
+                        client.budget = Duration::from_secs(client.config.watch_timeout_seconds);
+                        return client.protected_watch(&args);
                     }
                     result = client.result;
                 }
