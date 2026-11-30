@@ -21,7 +21,7 @@ test = false
 bench = false
 
 [lib]
-test = false
+test = true
 doctest = false
 
 [[bin]]
