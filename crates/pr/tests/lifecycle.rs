@@ -596,6 +596,7 @@ fn failed_readback_and_missing_or_mismatched_notification_remain_unknown() {
     let (code, result) = host.run(&["pr-watch", "--pr", "42", "--head-sha", HEAD]);
     assert_eq!(code, 2, "{result}");
     assert_eq!(result["outcome"], "unknown");
+    assert!(result.get("notification_deadline_reached").is_none());
     assert_eq!(host.calls().len(), 1);
     for (pointer, value) in [
         ("/action", json!("requested")),
@@ -1132,10 +1133,12 @@ fn timeout_and_output_limits_preserve_the_original_local_receipt() {
         {
             assert_eq!(r["observed_head"], Value::Null, "{r}");
             assert_eq!(first["failure"], "process timed out");
+            assert!(r.get("notification_deadline_reached").is_none());
         } else {
             assert_eq!(r["observed_head"], HEAD);
             assert_eq!(first["exit_code"], 0);
             assert_eq!(r["error"], "completion notification deadline reached");
+            assert_eq!(r["notification_deadline_reached"], true);
         }
     }
     let h = Host::new(vec![

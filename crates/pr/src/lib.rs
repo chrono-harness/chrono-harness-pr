@@ -551,7 +551,7 @@ impl Client {
         let mut seen_events = Vec::new();
         let mut readbacks = 0u64;
         loop {
-            let body = frames.next()?;
+            let body = frames.next(&mut self.result)?;
             let Some(event) =
                 notification::pr_event(&body, &self.config.repository, &self.config.base, &current)
             else {

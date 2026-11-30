@@ -16,6 +16,22 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Zero monotonic time remaining is the only deadline observation. A poll timeout
+/// wakes the reader to check the clock again, including when the wait was capped.
+pub fn poll_timeout(remaining_ns: u128) -> (timeout: Option<i32>)
+    ensures
+        timeout.is_none() == (remaining_ns == 0),
+        match timeout {
+            Some(ms) => 0 < ms && (ms as int - 1) * 1_000_000 < remaining_ns
+                && (ms == i32::MAX || remaining_ns <= ms as int * 1_000_000),
+            None => true,
+        },
+{
+    if remaining_ns == 0 { return None; }
+    if remaining_ns >= i32::MAX as u128 * 1_000_000 { return Some(i32::MAX); }
+    Some(((remaining_ns - 1) / 1_000_000 + 1) as i32)
+}
+
 pub enum FramePart<'a> {
     EndOfStream,
     AboveLimit,
@@ -92,23 +108,20 @@ impl Frames {
         })
     }
 
-    pub(crate) fn next(&mut self) -> Result<Value, String> {
+    pub(crate) fn next(&mut self, receipt: &mut Value) -> Result<Value, String> {
         let mut frame = Vec::new();
         loop {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let Some(millis) = poll_timeout(remaining.as_nanos()) else {
+                receipt["notification_deadline_reached"] = Value::Bool(true);
                 return Err("completion notification deadline reached".into());
-            }
+            };
             if self.input.buffer().is_empty() {
                 let mut fd = libc::pollfd {
                     fd: self.input.get_ref().as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let millis = remaining
-                    .as_millis()
-                    .saturating_add(1)
-                    .min(i32::MAX as u128) as i32;
                 match unsafe { libc::poll(&mut fd, 1, millis) } {
                     -1 => {
                         let error = io::Error::last_os_error();
@@ -117,7 +130,7 @@ impl Frames {
                         }
                         return Err(error.to_string());
                     }
-                    0 => return Err("completion notification deadline reached".into()),
+                    0 => continue,
                     _ => {}
                 }
             }
