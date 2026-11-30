@@ -34,6 +34,8 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev < completion.jsonl
 ```
 
+配置可选的 `gh_app` 为凭据程序路径。建单前调用 `token --auto` 获取应用凭据。其他 GitHub 调用在已有 `GITHUB_TOKEN` 时刷新该凭据。启用此配置后优先使用新凭据，缺少可用结果时沿用 GitHub CLI 的仓库令牌或本机认证。凭据程序和 GitHub 调用共享命令时限。
+
 `pr-open --message-file FILE` 读取首行作为标题，允许标题后用一个空行分隔正文。正文中后续空行和行尾按原字节提交。与 `--resolve-head` 搭配时，用远端分支首次回读的提交绑定本次操作。
 
 `pr-status --base BRANCH` 将本次查询绑定到指定目标分支，继续使用配置中的必需检查列表。用于其他分支时，先确认这组检查适用于该分支。分支不符返回 unknown（2），head 变化返回 stale（4）。不传此参数时使用配置的 base。

@@ -44,6 +44,7 @@ struct Config {
     repository: String,
     base: String,
     gh: String,
+    gh_app: Option<String>,
     required_checks: Vec<String>,
     api_timeout_seconds: u64,
     watch_timeout_seconds: u64,
@@ -64,6 +65,10 @@ impl Config {
         if !branch(&self.base)
             || self.gh.is_empty()
             || self.gh.contains('\0')
+            || self
+                .gh_app
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.contains('\0'))
             || self.required_checks.is_empty()
             || self
                 .required_checks
@@ -409,23 +414,74 @@ impl Client {
         Ok(client)
     }
 
+    fn command_env(&self, creating: bool, deadline: Instant) -> BTreeMap<String, String> {
+        let mut env = self.env.clone();
+        let Some(helper) = &self.config.gh_app else {
+            return env;
+        };
+        env.remove("GH_TOKEN");
+        let has_token = env.get("GITHUB_TOKEN").is_some_and(|s| !s.is_empty());
+        if !verified_snapshot::refresh_app_token(creating, has_token) {
+            return env;
+        }
+        let Ok(executable) = which::which_in(helper, env.get("PATH"), &self.root) else {
+            return env;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return env;
+        }
+        // The helper's output is a credential. Its streams never enter a command receipt.
+        let Ok(secret) = gh_process::run(
+            &self.root,
+            &executable,
+            &["token".into(), "--auto".into()],
+            &env,
+            &[],
+            remaining,
+            16_384,
+        ) else {
+            return env;
+        };
+        if secret.exit_code != Some(0) || secret.failure.is_some() || secret.signal.is_some() {
+            return env;
+        }
+        if let Ok(text) = std::str::from_utf8(&secret.stdout) {
+            let token = text.trim_end_matches(['\n', '\r']);
+            if !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) {
+                env.insert(
+                    if creating { "GH_TOKEN" } else { "GITHUB_TOKEN" }.into(),
+                    token.into(),
+                );
+            }
+        }
+        env
+    }
+
     fn call(&mut self, argv: Vec<String>, input: &[u8]) -> Result<Value, String> {
         let remaining = self.budget.saturating_sub(self.started.elapsed());
         if remaining.is_zero() {
             return Err("operation deadline reached; remote result remains unverified".into());
         }
         let timeout = remaining.min(Duration::from_secs(self.config.api_timeout_seconds));
+        let creating =
+            argv.first().is_some_and(|s| s == "pr") && argv.get(1).is_some_and(|s| s == "create");
+        let deadline = Instant::now() + timeout;
+        let env = self.command_env(creating, deadline);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("GitHub command deadline reached".into());
+        }
         let process = gh_process::run(
             &self.root,
             Path::new(&self.executable),
             &argv,
-            &self.env,
+            &env,
             input,
-            timeout,
+            remaining,
             self.config.output_limit_bytes,
         )
         .map_err(|err| format!("gh process: {err}"))?;
-        let creating = argv.get(1).map(String::as_str) == Some("create");
         let merge = argv.first().map(String::as_str) == Some("pr")
             && argv.get(1).map(String::as_str) == Some("merge");
         let argv = std::iter::once(&self.executable)

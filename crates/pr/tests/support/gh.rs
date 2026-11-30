@@ -72,6 +72,22 @@ fn main() {
         args[0..2],
         serde_json::from_value::<Vec<String>>(step["prefix"].clone()).unwrap()
     );
+    if let Some(expected) = step["credential"].as_str() {
+        let app = std::env::var("GH_TOKEN").ok();
+        let repository = std::env::var("GITHUB_TOKEN").ok();
+        let matches = match expected {
+            "app" => app.as_deref() == Some("synthetic-helper-token"),
+            "repository" => {
+                app.is_none() && repository.as_deref() == Some("synthetic-helper-token")
+            }
+            "native" => app.is_none() && repository.is_none(),
+            "fallback" => {
+                app.is_none() && repository.as_deref() == Some("synthetic-repository-token")
+            }
+            _ => false,
+        };
+        assert!(matches, "unexpected credential source");
+    }
     if let Some(expected) = step["stdin"].as_str() {
         assert_eq!(input, expected);
     }

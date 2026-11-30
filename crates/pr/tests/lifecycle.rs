@@ -1202,6 +1202,73 @@ fn opens_from_one_message_and_binds_its_first_remote_observation() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn app_credentials_are_command_scoped_and_helper_output_is_private() {
+    let token = json!({"prefix":["token","--auto"], "stdout":"synthetic-helper-token\n", "stderr":"private-helper-diagnostics"});
+    let mut create =
+        json!({"prefix":["pr","create"], "stdout":"https://github.com/example/host/pull/42\n"});
+    let mut branch = resolve();
+    let mut listing = list(json!([]));
+    let mut readback = api(snapshot());
+    for repository_token in [false, true] {
+        for success in [true, false] {
+            let local = if !repository_token {
+                "native"
+            } else if success {
+                "repository"
+            } else {
+                "fallback"
+            };
+            let reply = if success {
+                token.clone()
+            } else {
+                json!({"prefix":["token","--auto"],"exit":1,"stdout":"discarded-helper-secret"})
+            };
+            branch["credential"] = json!(local);
+            listing["credential"] = json!(local);
+            readback["credential"] = json!(local);
+            create["credential"] = json!(if success { "app" } else { local });
+            let mut steps = Vec::new();
+            for command in [&branch, &listing, &create, &readback] {
+                if repository_token || command["prefix"] == json!(["pr", "create"]) {
+                    steps.push(reply.clone());
+                }
+                steps.push(command.clone());
+            }
+            let h = Host::new(steps);
+            let file = h.root.path().join(".chrono-harness/pr.json");
+            let mut config: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            config["gh_app"] = config["gh"].clone();
+            h.write_config(config);
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-pr"));
+            cmd.args(open_args())
+                .arg("--host-root")
+                .arg(h.root.path())
+                .env("GH_TOKEN", "synthetic-inherited-token")
+                .env_remove("GITHUB_TOKEN");
+            if repository_token {
+                cmd.env("GITHUB_TOKEN", "synthetic-repository-token");
+            }
+            let output = cmd.output().unwrap();
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(output.status.success(), "{result}");
+            assert!(output.stderr.is_empty());
+            assert_eq!(result["receipts"].as_array().unwrap().len(), 4);
+            let text = result.to_string();
+            for marker in [
+                "synthetic-helper-token",
+                "private-helper-diagnostics",
+                "discarded-helper-secret",
+                "synthetic-inherited-token",
+                "synthetic-repository-token",
+            ] {
+                assert!(!text.contains(marker));
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn rerunning_open_reuses_existing_pr_without_mutation() {
     let h = Host::new(vec![
         resolve(),
