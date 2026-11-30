@@ -39,6 +39,8 @@ fn snapshot_binding_and_check_pages_require_complete_facts() {
     expect_snapshot_true(!policy::repository_envelope(true, true));
     expect_snapshot_true(!policy::graphql_errors(false, Some(0)));
     expect_snapshot_true(policy::graphql_errors(false, None));
+    expect_snapshot_true(!policy::observed_head_is_stale(policy::status_base("dev", None), "dev"));
+    expect_snapshot_true(!policy::observed_head_is_stale(policy::status_base("dev", Some("topic")), "topic"));
     expect_snapshot_true(policy::matches_pr_number(Some(42), 42));
     expect_snapshot_true(!policy::matches_pr_number(Some(43), 42));
     expect_snapshot_true(!policy::matches_pr_number(None, 42));

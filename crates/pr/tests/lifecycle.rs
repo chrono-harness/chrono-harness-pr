@@ -235,6 +235,53 @@ fn status_passes_only_for_the_bound_head_and_required_success() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn status_can_bind_an_integration_base_with_the_registered_checks() {
+    let target = "integration/topic";
+    let args = [
+        "pr-status",
+        "--pr",
+        "42",
+        "--head-sha",
+        HEAD,
+        "--base",
+        target,
+    ];
+    let mut response = snapshot();
+    response["data"]["repository"]["pullRequest"]["baseRefName"] = json!(target);
+    let mut stale = response.clone();
+    let pull = &mut stale["data"]["repository"]["pullRequest"];
+    pull["headRefOid"] = json!(OTHER);
+    pull["headRef"]["target"]["oid"] = json!(OTHER);
+    let mut failed = response.clone();
+    failed["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] =
+        json!("FAILURE");
+    let mut missing = response.clone();
+    missing["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+    let host = Host::new(vec![
+        api(response.clone()),
+        api(response),
+        api(snapshot()),
+        api(stale),
+        api(failed),
+        api(missing),
+    ]);
+    let (code, result) = host.run(&args);
+    assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
+    assert_eq!(result["base"], target);
+    assert_eq!(result["checks"][0]["name"], "chrono / collection");
+    assert_eq!(host.status().0, 2);
+    assert_eq!(host.run(&args).0, 2);
+    for (code, outcome) in [(4, "stale"), (1, "failed"), (3, "pending")] {
+        let (actual_code, result) = host.run(&args);
+        assert_eq!(
+            (actual_code, result["outcome"].as_str()),
+            (code, Some(outcome))
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn failure_skipped_and_missing_checks_cannot_pass() {
     for state in [
         "FAILURE",
@@ -1013,6 +1060,24 @@ fn open_readback_preserves_closed_and_rejects_missing_requested_draft() {
 #[cfg(not(verus_keep_ghost))]
 fn invalid_arguments_and_config_do_no_remote_work() {
     for args in [
+        vec![
+            "pr-status",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--base",
+            "bad..base",
+        ],
+        vec![
+            "pr-watch",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--base",
+            "integration/topic",
+        ],
         vec!["pr-status", "--pr", "0", "--head-sha", HEAD],
         vec!["pr-status", "--pr", "42", "--head-sha", "bad"],
         vec!["pr-status", "--pr", "42", "--head-sha", HEAD, "--unknown"],

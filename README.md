@@ -27,8 +27,11 @@
 chrono-pr pr-reminders
 chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --body-file body.md
 chrono-pr pr-status --pr 42 --head-sha "$head_sha"
+chrono-pr pr-status --pr 42 --head-sha "$head_sha" --base integration/topic
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
 ```
+
+`pr-status --base BRANCH` 将本次查询绑定到指定目标分支，继续使用配置中的必需检查列表。用于其他分支时，先确认这组检查适用于该分支。分支不符返回 unknown（2），head 变化返回 stale（4）。不传此参数时使用配置的 base。
 
 `pr-open` 支持 `--draft`，复用已有匹配的 PR。创建得到有效编号后即保存提醒，回读失败也可按编号重新查询。远端命令的标准输出为 `chrono-pr-result/v3` JSON，含提交、检查、合并身份及实际子进程的 argv、退出状态和有界输出字节。收到信号时，进程回执的 `exit_signal` 记录实际信号，`exit_code` 为 `null`。命令退出码分别为 0（成功）、1（检查失败或关闭）、2（错误或未知）、3（待定）、4（提交已变化）。如出现 `reminder_error`，远端结果仍可使用，本次本地提醒更新失败。
 
