@@ -1079,6 +1079,36 @@ pub fn missing_check_state(observed: Option<&str>) -> (state: &str)
     match observed { Some(state) => state, None => "MISSING" }
 }
 
+pub fn watch_green(outcome: &str, expected: &str, observed: &str, complete: bool, states: &[&str])
+    -> (green: bool)
+    ensures green == (outcome@ == "passed"@ && expected@ == observed@ && complete
+        && states@.len() > 0 && forall|i: int| 0 <= i < states@.len() ==> (#[trigger] states@[i])@ == "SUCCESS"@),
+{
+    if !same_text(outcome, "passed") || !same_text(expected, observed) || !complete || states.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < states.len()
+        invariant i <= states.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] states@[j])@ == "SUCCESS"@,
+        decreases states.len() - i,
+    {
+        if !same_text(states[i], "SUCCESS") { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn watch_receipt_exit(outcome: &str) -> (code: u8)
+    ensures code == (if outcome@ == "green"@ { 0u8 } else if outcome@ == "red"@ { 1u8 }
+        else if outcome@ == "stale"@ || outcome@ == "closed"@ { 4u8 }
+        else if outcome@ == "timeout"@ { 124u8 } else { 69u8 }),
+{
+    if same_text(outcome, "green") { 0 } else if same_text(outcome, "red") { 1 }
+    else if same_text(outcome, "stale") || same_text(outcome, "closed") { 4 }
+    else if same_text(outcome, "timeout") { 124 } else { 69 }
+}
+
 pub fn fold_required_checks(states: &[&str]) -> (outcome: SnapshotOutcome)
     ensures outcome == snapshot_outcome_spec(false, false,
         exists|i: int| 0 <= i < states@.len() && check_class_spec((#[trigger] states@[i])@) == CheckClass::Failed,

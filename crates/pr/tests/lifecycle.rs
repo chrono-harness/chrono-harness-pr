@@ -218,6 +218,131 @@ impl Host {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn branch_protection(names: &[&str]) -> Value {
+    let branch = json!({"name":"dev","protected":true,"protection":{"required_status_checks":{
+        "contexts":names,"checks":names.iter().map(|name| json!({"context":name})).collect::<Vec<_>>()
+    }}});
+    json!({"prefix":["api","repos/example/host/branches/dev"],"stdout":branch.to_string()})
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn protected_case(steps: Vec<Value>, expected: &str, hold: bool) -> (i32, String) {
+    use std::process::Stdio;
+    let host = Host::new(steps);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args([
+            "pr-watch",
+            "--protected-receipt",
+            "--base",
+            "dev",
+            "--repository",
+            "example/host",
+            "--pr",
+            "42",
+            "--head-sha",
+            expected,
+            "--timeout-seconds",
+            if hold { "1" } else { "5" },
+        ])
+        .arg("--host-root")
+        .arg(host.root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let _keep = hold.then_some(input);
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
+    let name = "chrono / collection";
+    let protection = || branch_protection(&[name]);
+    let terminal = |steps: Vec<Value>, expected: &str, hold: bool, code: i32, detail: &str| {
+        let (got, line) = protected_case(steps, expected, hold);
+        assert_eq!(
+            (got, line),
+            (
+                code,
+                format!("PR_WATCH_RESULT pr=42 outcome={detail} head_sha={expected}\n")
+            )
+        );
+    };
+    terminal(
+        vec![protection(), api(snapshot()), protection()],
+        HEAD,
+        false,
+        0,
+        "green",
+    );
+    terminal(
+        vec![protection(), api(snapshot()), branch_protection(&["other"])],
+        HEAD,
+        false,
+        69,
+        "query-unavailable step=required-set attempts=1",
+    );
+    terminal(
+        vec![branch_protection(&[])],
+        HEAD,
+        false,
+        69,
+        "query-unavailable step=required-set attempts=1",
+    );
+    terminal(
+        vec![protection(), api(snapshot())],
+        OTHER,
+        false,
+        4,
+        &format!("stale observed_head={HEAD}"),
+    );
+    for state in ["FAILURE", "NEUTRAL", "SKIPPED"] {
+        let mut failed = snapshot();
+        failed["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] =
+            json!(state);
+        terminal(
+            vec![protection(), api(failed)],
+            HEAD,
+            false,
+            1,
+            &format!("red check={name} state={state}"),
+        );
+    }
+    let mut closed = snapshot();
+    closed["data"]["repository"]["pullRequest"]["state"] = json!("CLOSED");
+    terminal(vec![protection(), api(closed)], HEAD, false, 4, "closed");
+    let mut conflict = snapshot();
+    conflict["data"]["repository"]["pullRequest"]["mergeable"] = json!("CONFLICTING");
+    terminal(
+        vec![protection(), api(conflict)],
+        HEAD,
+        false,
+        1,
+        "red check=mergeability state=CONFLICTING",
+    );
+    terminal(
+        vec![protection(), api(pending())],
+        HEAD,
+        false,
+        69,
+        "query-unavailable step=snapshot attempts=1",
+    );
+    terminal(
+        vec![branch_protection(&["missing"]), api(snapshot())],
+        HEAD,
+        true,
+        124,
+        "timeout pending=0 missing=1",
+    );
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn status_passes_only_for_the_bound_head_and_required_success() {

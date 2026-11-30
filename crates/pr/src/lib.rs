@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft] [--auto-merge]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft] [--auto-merge]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -95,6 +95,7 @@ struct Args {
     draft: bool,
     auto_merge: bool,
     until_terminal: bool,
+    protected_receipt: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
@@ -113,10 +114,19 @@ impl Args {
             draft: false,
             auto_merge: false,
             until_terminal: false,
+            protected_receipt: false,
         };
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
+            if flag == "--protected-receipt" && command == "pr-watch" {
+                if result.protected_receipt {
+                    return Err("duplicate --protected-receipt".into());
+                }
+                result.protected_receipt = true;
+                index += 1;
+                continue;
+            }
             if flag == "--until-terminal" && command == "pr-watch" {
                 if result.until_terminal {
                     return Err("duplicate --until-terminal".into());
@@ -146,7 +156,13 @@ impl Args {
             } else if command == "pr-open" {
                 &["--head", "--title", "--body-file"][..]
             } else {
-                &["--pr"][..]
+                &[
+                    "--pr",
+                    "--base",
+                    "--repository",
+                    "--timeout-seconds",
+                    "--api-timeout-seconds",
+                ][..]
             };
             if !common.contains(&flag) && !specific.contains(&flag) {
                 return Err(format!("unknown option {flag}"));
@@ -301,8 +317,20 @@ impl Client {
         let config_bytes = read_bounded(&path, 1048576)?;
         let mut config: Config =
             serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
+        if args.command == "pr-watch" {
+            if let Some(repository) = args.values.get("--repository") {
+                config.repository = repository.clone();
+            }
+            if let Some(seconds) = args.values.get("--timeout-seconds") {
+                config.watch_timeout_seconds =
+                    seconds.parse().map_err(|_| "invalid watch timeout")?;
+            }
+            if let Some(seconds) = args.values.get("--api-timeout-seconds") {
+                config.api_timeout_seconds = seconds.parse().map_err(|_| "invalid API timeout")?;
+            }
+        }
         config.validate()?;
-        if args.command == "pr-status" {
+        if matches!(args.command.as_str(), "pr-status" | "pr-watch") {
             let target = verified_snapshot::status_base(
                 &config.base,
                 args.values.get("--base").map(String::as_str),
@@ -630,6 +658,152 @@ impl Client {
         Ok(())
     }
 
+    fn protected_checks(&mut self) -> Result<Vec<String>, String> {
+        let mut encoded_base = String::new();
+        for byte in self.config.base.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                encoded_base.push(char::from(byte));
+            } else {
+                use std::fmt::Write;
+                write!(encoded_base, "%{byte:02X}").unwrap();
+            }
+        }
+        let path = format!("repos/{}/branches/{encoded_base}", self.config.repository);
+        let raw = self.call(vec!["api".into(), path], &[])?;
+        if raw["name"].as_str() != Some(&self.config.base) || raw["protected"] != true {
+            return Err("branch protection not established".into());
+        }
+        let policy = &raw["protection"]["required_status_checks"];
+        let contexts = policy["contexts"]
+            .as_array()
+            .ok_or("missing protection contexts")?;
+        let checks = policy["checks"]
+            .as_array()
+            .ok_or("missing protected checks")?;
+        let mut names = std::collections::BTreeSet::new();
+        for name in contexts
+            .iter()
+            .chain(checks.iter().map(|check| &check["context"]))
+        {
+            let name = name.as_str().ok_or("invalid protected check name")?;
+            if name.trim().is_empty() || name.chars().any(char::is_control) {
+                return Err("invalid protected check name".into());
+            }
+            names.insert(name.to_owned());
+        }
+        if names.is_empty() {
+            return Err("empty protected check set".into());
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn protected_watch(&mut self, args: &Args) -> CliOutput {
+        let mut step = "required-set";
+        let verdict: Result<(&str, String), String> = (|| {
+            self.config.required_checks = self.protected_checks()?;
+            step = "snapshot";
+            let run = self.execute(args);
+            let deadline = self.result["notification_deadline_reached"] == true;
+            if !deadline {
+                run?;
+            }
+            let outcome = if deadline {
+                "timeout"
+            } else {
+                self.result["outcome"].as_str().unwrap_or("unknown")
+            }
+            .to_owned();
+            if outcome == "passed" {
+                step = "required-set";
+                let final_checks = self.protected_checks()?;
+                if final_checks != self.config.required_checks
+                    || self.started.elapsed() >= self.budget
+                {
+                    return Err("unconfirmed required check set at deadline".into());
+                }
+            }
+            let rows = self.result["checks"]
+                .as_array()
+                .ok_or("missing check observations")?;
+            let observed_names = rows
+                .iter()
+                .map(|row| snapshot::field(row, "/name"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let states = rows
+                .iter()
+                .map(|row| snapshot::field(row, "/state"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let required = self
+                .config
+                .required_checks
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let head = self.result["observed_head"]
+                .as_str()
+                .ok_or("missing observed head")?;
+            let expected = args.get("--head-sha")?;
+            let complete = observed_names == required && states.len() == required.len();
+            let detail =
+                if verified_snapshot::watch_green(&outcome, expected, head, complete, &states) {
+                    ("green", String::new())
+                } else if outcome == "stale" && head != expected {
+                    ("stale", format!(" observed_head={head}"))
+                } else if head != expected {
+                    return Err("head mismatch".into());
+                } else {
+                    match outcome.as_str() {
+                        "closed" => ("closed", String::new()),
+                        "conflict" => ("red", " check=mergeability state=CONFLICTING".into()),
+                        "failed" if complete => {
+                            let i = states
+                                .iter()
+                                .position(|s| {
+                                    matches!(
+                                        verified_snapshot::classify_check(s),
+                                        verified_snapshot::CheckClass::Failed
+                                    )
+                                })
+                                .ok_or("no failed context")?;
+                            (
+                                "red",
+                                format!(" check={} state={}", observed_names[i], states[i]),
+                            )
+                        }
+                        "timeout" if complete => {
+                            let missing = states.iter().filter(|s| **s == "MISSING").count();
+                            let unfinished = states
+                                .iter()
+                                .filter(|s| {
+                                    matches!(
+                                        verified_snapshot::classify_check(s),
+                                        verified_snapshot::CheckClass::Pending
+                                    )
+                                })
+                                .count();
+                            if unfinished == 0 {
+                                return Err("missing pending observation".into());
+                            }
+                            (
+                                "timeout",
+                                format!(" pending={} missing={missing}", unfinished - missing),
+                            )
+                        }
+                        _ => return Err("incomplete terminal evidence".into()),
+                    }
+                };
+            Ok(detail)
+        })();
+        match verdict {
+            Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),
+            Err(_) => protected_receipt(
+                args,
+                "query-unavailable",
+                &format!(" step={step} attempts=1"),
+            ),
+        }
+    }
+
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         if args.command == "run-watch" {
             return run_watch::watch(
@@ -683,12 +857,12 @@ impl Client {
                 &next.mergeable,
             );
             if verified_snapshot::finish_watch_mode(
-                args.until_terminal,
+                args.until_terminal || args.protected_receipt,
                 next.outcome,
                 base_changed,
                 progress,
             ) {
-                if base_changed && !args.until_terminal {
+                if base_changed && !(args.until_terminal || args.protected_receipt) {
                     self.result["outcome"] = json!("changed");
                 }
                 return Ok(());
@@ -723,8 +897,14 @@ pub fn run(raw: &[OsString]) -> CliOutput {
                 result["pr"] = json!(number);
             }
             match Client::new(&args, result.clone()) {
+                Err(_) if args.protected_receipt => {
+                    return protected_receipt(&args, "query-unavailable", " step=setup attempts=0");
+                }
                 Err(error) => result["error"] = json!(error),
                 Ok(mut client) => {
+                    if args.protected_receipt {
+                        return client.protected_watch(&args);
+                    }
                     if let Err(error) = client.execute(&args) {
                         client.result["outcome"] = json!("unknown");
                         client.result["error"] = json!(error);
@@ -739,6 +919,17 @@ pub fn run(raw: &[OsString]) -> CliOutput {
     CliOutput {
         exit_code,
         stdout: format!("{}\n", serde_json::to_string(&result).unwrap()),
+        stderr: String::new(),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn protected_receipt(args: &Args, outcome: &str, detail: &str) -> CliOutput {
+    let number = args.number().unwrap();
+    let head = args.get("--head-sha").unwrap();
+    CliOutput {
+        exit_code: verified_snapshot::watch_receipt_exit(outcome),
+        stdout: format!("PR_WATCH_RESULT pr={number} outcome={outcome}{detail} head_sha={head}\n"),
         stderr: String::new(),
     }
 }
