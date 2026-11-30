@@ -642,6 +642,12 @@ pub fn refresh_app_token(creating: bool, has_repository_token: bool) -> (refresh
     creating || has_repository_token
 }
 
+pub fn opened_or_existing(outcome: &str) -> (accepted: bool)
+    ensures accepted == (outcome@ == "opened"@ || outcome@ == "existing"@),
+{
+    same_text(outcome, "opened") || same_text(outcome, "existing")
+}
+
 pub fn open_expected_head<'a>(requested: Option<&'a str>, remote: &'a str) -> (head: &'a str)
     ensures match requested { Some(sha) => head@ == sha@, None => head@ == remote@ },
 {

@@ -95,6 +95,7 @@
       "title": "按期望提交打开和核对拉取请求",
       "behavior": "宿主在 .chrono-harness/pr.json 登记仓库、目标分支、必需检查、gh 程序和请求、等待与输出上限。pr-open 核同仓库远端 head，复用唯一打开的同 head/base PR 或创建后回读。pr-status 和 pr-watch 以期望的完整 SHA 查询 GitHub。pr-status 可用 --base 绑定本次查询期望的目标分支，省略时使用宿主配置中的分支。",
       "acceptance": [
+        "用 owner:branch 从 fork 创建 PR 时，按来源仓与分支解析提交并回读 PR，建单无需给目标仓维护者授予 fork 编辑权。",
         "指定 SHA 的全部必需检查无歧义且均为 SUCCESS 时才返回通过。缺项或运行中为 pending，失败、取消或跳过不能通过，head 变化为 stale，协议错误为 unknown。",
         "显式 base 与 GitHub 返回的分支失配时为 unknown。目标分支匹配时仍按宿主登记的必需检查和调用方指定的 head 判定。",
         "stdout 的版本化 JSON 包含仓库、期望与实际提交、逐项检查和进程回执。能分别识别创建成功、检查通过与合并。"

@@ -1061,12 +1061,9 @@ fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
                 .contains(&json!("owner=contributor"))
         );
         if !reuse {
-            assert!(
-                calls[2]["args"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("contributor:integration/change"))
-            );
+            let create = calls[2]["args"].as_array().unwrap();
+            assert!(create.contains(&json!("contributor:integration/change")));
+            assert!(create.contains(&json!("--no-maintainer-edit")));
         }
     }
 }
@@ -1264,6 +1261,66 @@ fn app_credentials_are_command_scoped_and_helper_output_is_private() {
                 assert!(!text.contains(marker));
             }
         }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn opening_publishes_the_number_before_waiting_for_bound_checks() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    let name = "chrono / collection";
+    for draft in [false, true] {
+        let mut opened = snapshot();
+        opened["data"]["repository"]["pullRequest"]["isDraft"] = json!(draft);
+        let mut steps = vec![resolve(), list(json!([{"number":42}])), api(opened)];
+        if !draft {
+            steps.extend([
+                branch_protection(&[name]),
+                api(pending()),
+                api(snapshot()),
+                branch_protection(&[name]),
+            ]);
+        }
+        let host = Host::new(steps);
+        let mut args = open_args();
+        args.extend([
+            "--watch-receipt",
+            "--base",
+            "dev",
+            "--repository",
+            "example/host",
+            "--timeout-seconds",
+            "20",
+        ]);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .args(args)
+            .arg("--host-root")
+            .arg(host.root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "42\n");
+        if !draft {
+            writeln!(child.stdin.as_mut().unwrap(), "{}", completed_event()).unwrap();
+        }
+        drop(child.stdin.take());
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert!(child.wait().unwrap().success(), "{rest}");
+        assert_eq!(
+            rest,
+            if draft {
+                String::new()
+            } else {
+                format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+            }
+        );
+        assert_eq!(host.calls().len(), if draft { 3 } else { 7 });
     }
 }
 
