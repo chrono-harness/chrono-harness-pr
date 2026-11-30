@@ -836,6 +836,31 @@
       }
     },
     {
+      "path": "crates/pr/src/subscription.rs",
+      "owner": "pr",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:pr-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/pr/src/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot"
+          },
+          {
+            "path": "crates/pr/tests/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/pr/src/verified_snapshot.rs",
       "owner": "pr",
       "surface": "product",

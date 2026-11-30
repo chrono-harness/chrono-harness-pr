@@ -226,6 +226,90 @@ fn branch_protection(names: &[&str]) -> Value {
     json!({"prefix":["api","repos/example/host/branches/dev"],"stdout":branch.to_string()})
 }
 
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn receipt_interval_validates_without_scheduling_queries() {
+    for command in ["pr-open", "pr-watch"] {
+        for interval in ["0", "-1", "01", "1.5", "x", ""] {
+            let host = Host::new(vec![]);
+            let (code, result) = host.run(&[command, "--interval-seconds", interval]);
+            assert_eq!(code, 2);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--interval-seconds")
+            );
+        }
+    }
+    let host = Host::new(vec![api(snapshot())]);
+    let (code, _) = host.run(&[
+        "pr-watch",
+        "--pr",
+        "42",
+        "--head-sha",
+        HEAD,
+        "--interval-seconds",
+        "120",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owned_subscription_failures_only_cleanup_the_created_hook() {
+    for (post, delete) in [
+        (json!({"prefix":["api","-X"],"exit":1,"stdout":"{}"}), false),
+        (
+            json!({"prefix":["api","-X"],"stdout":json!({"name":"cli","id":23,"url":"https://api.github.com/repos/other/repo/hooks/23"}).to_string()}),
+            false,
+        ),
+        (
+            json!({"prefix":["api","-X"],"stdout":json!({"name":"cli","id":23,"url":"https://api.github.com/repos/example/host/hooks/23","ws_url":"wss://other.invalid/forward"}).to_string()}),
+            true,
+        ),
+    ] {
+        let mut steps = vec![
+            branch_protection(&["chrono / collection"]),
+            api(pending()),
+            json!({"prefix":["auth","token"],"stdout":"fixture-token"}),
+            post,
+        ];
+        if delete {
+            steps.push(json!({"prefix":["api","-X"],"stdout":""}));
+        }
+        let host = Host::new(steps);
+        let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .args([
+                "pr-watch",
+                "--protected-receipt",
+                "--subscribe",
+                "--pr",
+                "42",
+                "--head-sha",
+                HEAD,
+                "--host-root",
+            ])
+            .arg(host.root.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(69));
+        let calls = host.calls();
+        assert_eq!(calls.len(), if delete { 5 } else { 4 });
+        assert_eq!(calls[3]["args"][2], "POST");
+        if delete {
+            assert_eq!(
+                calls[4]["args"],
+                json!(["api", "-X", "DELETE", "repos/example/host/hooks/23"])
+            );
+        }
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("fixture-token"));
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn protected_case(steps: Vec<Value>, expected: &str, hold: bool) -> (i32, String) {
     use std::process::Stdio;

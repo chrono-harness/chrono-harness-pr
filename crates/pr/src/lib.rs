@@ -11,6 +11,8 @@ pub(crate) mod run_watch;
 #[path = "snapshot.rs"]
 pub(crate) mod snapshot;
 #[cfg(not(verus_keep_ghost))]
+mod subscription;
+#[cfg(not(verus_keep_ghost))]
 pub mod verified_snapshot;
 
 #[cfg(not(verus_keep_ghost))]
@@ -34,7 +36,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge] [--watch-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -98,6 +100,7 @@ struct Args {
     watch_receipt: bool,
     until_terminal: bool,
     protected_receipt: bool,
+    subscribe: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
@@ -119,10 +122,19 @@ impl Args {
             watch_receipt: false,
             until_terminal: false,
             protected_receipt: false,
+            subscribe: false,
         };
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
+            if flag == "--subscribe" && matches!(command, "pr-watch" | "pr-open") {
+                if result.subscribe {
+                    return Err("duplicate --subscribe".into());
+                }
+                result.subscribe = true;
+                index += 1;
+                continue;
+            }
             if flag == "--resolve-head" && command == "pr-open" {
                 if result.resolve_head {
                     return Err("duplicate --resolve-head".into());
@@ -177,6 +189,7 @@ impl Args {
                     "--repository",
                     "--timeout-seconds",
                     "--api-timeout-seconds",
+                    "--interval-seconds",
                 ][..]
             } else {
                 &[
@@ -185,6 +198,7 @@ impl Args {
                     "--repository",
                     "--timeout-seconds",
                     "--api-timeout-seconds",
+                    "--interval-seconds",
                 ][..]
             };
             if !common.contains(&flag) && !specific.contains(&flag) {
@@ -201,6 +215,16 @@ impl Args {
                 return Err(format!("invalid or repeated option {flag}"));
             }
             index += 2;
+        }
+        if let Some(interval) = result.values.get("--interval-seconds") {
+            if !matches!(interval.as_bytes().first(), Some(b'1'..=b'9'))
+                || !interval.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err("--interval-seconds requires a positive integer".into());
+            }
+        }
+        if result.subscribe && !result.protected_receipt && !result.watch_receipt {
+            return Err("--subscribe requires a protected watch receipt".into());
         }
         if command == "run-watch" {
             result.run_id()?;
@@ -853,11 +877,14 @@ impl Client {
         })();
         match verdict {
             Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),
-            Err(_) => protected_receipt(
-                args,
-                "query-unavailable",
-                &format!(" step={step} attempts=1"),
-            ),
+            Err(error) => {
+                eprintln!("watch unavailable: {error}");
+                protected_receipt(
+                    args,
+                    "query-unavailable",
+                    &format!(" step={step} attempts=1"),
+                )
+            }
         }
     }
 
@@ -874,18 +901,38 @@ impl Client {
         }
         let number = args.number()?;
         let head = args.get("--head-sha")?;
-        let mut current = self.snapshot(number, head)?;
+        let current = self.snapshot(number, head)?;
         if args.command == "pr-status" || !verified_snapshot::wait_for_pr(current.outcome) {
             return Ok(());
+        }
+        if args.subscribe {
+            return subscription::with_subscription(self, |client, stream| {
+                let synced = client.snapshot(number, head)?;
+                if !verified_snapshot::wait_for_pr(synced.outcome) {
+                    return Ok(());
+                }
+                client.wait_events(args, synced, |receipt| stream.next(receipt))
+            });
         }
         let mut frames = notification::Frames::stdin(
             self.started + self.budget,
             self.config.output_limit_bytes,
         )?;
+        self.wait_events(args, current, |receipt| frames.next(receipt))
+    }
+
+    fn wait_events(
+        &mut self,
+        args: &Args,
+        mut current: snapshot::Snapshot,
+        mut next_event: impl FnMut(&mut Value) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        let number = args.number()?;
+        let head = args.get("--head-sha")?;
         let mut seen_events = Vec::new();
         let mut readbacks = 0u64;
         loop {
-            let body = frames.next(&mut self.result)?;
+            let body = next_event(&mut self.result)?;
             let Some(event) =
                 notification::pr_event(&body, &self.config.repository, &self.config.base, &current)
             else {

@@ -1091,6 +1091,12 @@ pub fn missing_check_state(observed: Option<&str>) -> (state: &str)
     match observed { Some(state) => state, None => "MISSING" }
 }
 
+pub fn created_subscription(name: &str, actual: &str, expected: &str, id: u64) -> (owned: bool)
+    ensures owned == (name@ == "cli"@ && actual@ == expected@ && id > 0),
+{
+    id > 0 && same_text(name, "cli") && same_text(actual, expected)
+}
+
 pub fn watch_green(outcome: &str, expected: &str, observed: &str, complete: bool, states: &[&str])
     -> (green: bool)
     ensures green == (outcome@ == "passed"@ && expected@ == observed@ && complete
