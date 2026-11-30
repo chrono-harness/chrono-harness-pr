@@ -69,4 +69,4 @@ chrono-pr run-watch --run 857 --head-sha "$head_sha" < github-events.jsonl
 
 已公开资产不可覆盖。工作流重试会检查同一来源和现有资产，只有未完成的草稿可继续上传。发布策略只在本仓 GitHub Actions 使用。
 
-新功能或公开行为变化在实现 PR 中同步更新对应条款及验收依据。可按稳定 ID 查阅依赖及已登记的版本记录。[本产品规范](spec/catalog.json) · [版本与发布规范](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md)
+在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list pr` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
