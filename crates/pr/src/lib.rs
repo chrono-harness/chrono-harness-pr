@@ -840,7 +840,10 @@ impl Client {
             self.config.required_checks = self.protected_checks()?;
             step = "snapshot";
             let run = self.execute(args);
-            let deadline = self.result["notification_deadline_reached"] == true;
+            let deadline = subscription::report_pending_deadline(
+                self.result["notification_deadline_reached"] == true,
+                self.result["subscription_cleanup_hook_id"].as_u64(),
+            );
             if !deadline {
                 run?;
             }
@@ -935,6 +938,13 @@ impl Client {
             Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),
             Err(error) => {
                 eprintln!("watch unavailable: {error}");
+                if let Some(id) = self.result["subscription_cleanup_hook_id"].as_u64() {
+                    return protected_receipt(
+                        args,
+                        "query-unavailable",
+                        &format!(" step=subscription-cleanup attempts=1 hook_id={id}"),
+                    );
+                }
                 protected_receipt(
                     args,
                     "query-unavailable",
@@ -1048,6 +1058,9 @@ pub fn run_with_open_number(
     raw: &[OsString],
     mut publish: impl FnMut(u64) -> std::io::Result<()>,
 ) -> CliOutput {
+    if raw.len() == 1 && raw[0] == "--internal-resolve-notification-service" {
+        return subscription::resolve_service();
+    }
     if raw.len() == 1 && (raw[0] == "--help" || raw[0] == "-h") {
         return CliOutput {
             exit_code: 0,

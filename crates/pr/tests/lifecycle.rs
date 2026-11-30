@@ -310,6 +310,43 @@ fn owned_subscription_failures_only_cleanup_the_created_hook() {
     }
 }
 
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn failed_deletion_returns_the_owned_hook_for_recovery() {
+    let host = Host::new(vec![
+        branch_protection(&["chrono / collection"]),
+        api(pending()),
+        json!({"prefix":["auth","token"],"stdout":"fixture-token"}),
+        json!({"prefix":["api","-X"],"stdout":json!({"name":"cli","id":42,
+            "url":"https://api.github.com/repos/example/host/hooks/42","ws_url":"wss://wrong.invalid/forward"}).to_string()}),
+        json!({"prefix":["api","-X"],"exit":1,"stdout":"{}"}),
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args([
+            "pr-watch",
+            "--protected-receipt",
+            "--subscribe",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--host-root",
+        ])
+        .arg(host.root.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(69));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("step=subscription-cleanup attempts=1 hook_id=42")
+    );
+    assert_eq!(
+        host.calls()[4]["args"],
+        json!(["api", "-X", "DELETE", "repos/example/host/hooks/42"])
+    );
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn protected_case(steps: Vec<Value>, expected: &str, hold: bool) -> (i32, String) {
     use std::process::Stdio;

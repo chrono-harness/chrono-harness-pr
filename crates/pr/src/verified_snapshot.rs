@@ -31,9 +31,9 @@ mod gh_process;
 #[path = "subscription.rs"]
 mod subscription;
 #[cfg(verus_keep_ghost)]
-pub use self::subscription::created_subscription;
+pub use self::subscription::{created_subscription, report_pending_deadline};
 #[cfg(not(verus_keep_ghost))]
-pub use crate::subscription::created_subscription;
+pub use crate::subscription::{created_subscription, report_pending_deadline};
 #[cfg(verus_keep_ghost)]
 #[path = "notification.rs"]
 mod notification;

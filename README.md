@@ -52,7 +52,7 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 `--protected-receipt` 从指定受保护分支读取必需检查，持续消费通知，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查或通知输入关闭返回 69，已观察到待定检查后到达通知截止时间返回 124。
 
-需要组件自行接收通知时，运行 `pr-watch --protected-receipt --subscribe`。建单调用可用 `pr-open --watch-receipt --subscribe`。当首次读取仍待定，组件使用配置的 GitHub CLI 凭据创建本次专用 webhook，连接 GitHub 的 TLS WebSocket，激活后重新读取 PR。随后每个相关通知触发独立的 GitHub 状态读取。所用凭据需要该仓库的 webhook 写权限。命令结束时按创建响应中的仓库与编号释放订阅。已处于终态的提交可以直接返回。两个命令均接受正整数字面量 `--interval-seconds` 以兼容现有调用；后续状态读取由匹配通知触发。
+需要组件自行接收通知时，运行 `pr-watch --protected-receipt --subscribe`。建单调用可用 `pr-open --watch-receipt --subscribe`。当首次读取仍待定，组件使用配置的 GitHub CLI 凭据创建本次专用 webhook，连接 GitHub 的 TLS WebSocket，激活后重新读取 PR。随后每个相关通知触发独立的 GitHub 状态读取。所用凭据需要该仓库的 webhook 写权限。命令返回前按创建响应中的仓库与编号释放订阅。清理请求失败时返回 69，并在回执中提供待核对的 hook ID。被系统信号强行终止时，调用方可能来不及完成清理。系统 DNS 查询、TLS 握手及通知读写使用各阶段剩余的单调时钟预算。已处于终态的提交可以直接返回。两个命令均接受正整数字面量 `--interval-seconds` 以兼容现有调用；后续状态读取由匹配通知触发。
 
 
 `pr-watch --until-terminal` 在中间读数仍为 pending 时保留同一通知流和截止时间，继续等下一个匹配事件。已读到终态、head 变化、无法判定的结果或通知失败时返回。缺省模式可在观察到进展后返回。

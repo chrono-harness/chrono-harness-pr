@@ -44,6 +44,10 @@ fn subscription_cleanup_requires_the_created_identity() {
         assert("a"@.len() == 1 && "ab"@.len() == 2);
         assert("cli"@[0] == 'c' && "web"@[0] == 'w');
     }
+    expect_snapshot_true(policy::report_pending_deadline(true, None));
+    expect_snapshot_true(!policy::report_pending_deadline(false, None));
+    expect_snapshot_true(!policy::report_pending_deadline(true, Some(23)));
+    expect_snapshot_true(!policy::report_pending_deadline(false, Some(23)));
     expect_snapshot_true(policy::created_subscription("cli", "a", "a", 23));
     expect_snapshot_true(!policy::created_subscription("cli", "a", "ab", 23));
     expect_snapshot_true(!policy::created_subscription("web", "a", "a", 23));
