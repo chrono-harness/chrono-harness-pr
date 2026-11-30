@@ -607,6 +607,15 @@ pub fn observed_head_is_stale(observed: &str, expected: &str) -> (stale: bool)
     ensures stale == (observed@ != expected@),
 { !same_text(observed, expected) }
 
+pub fn status_base<'a>(configured: &'a str, requested: Option<&'a str>) -> (base: &'a str)
+    ensures base@ == (match requested { Some(target) => target@, None => configured@ }),
+{
+    match requested {
+        Some(target) => target,
+        None => configured,
+    }
+}
+
 pub fn pull_request_closed(state: &str) -> (closed: bool)
     ensures closed == (state@ == "CLOSED"@),
 { same_text(state, "CLOSED") }

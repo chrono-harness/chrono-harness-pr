@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft]\nchrono-pr pr-status --pr NUMBER --head-sha SHA\nchrono-pr pr-watch --pr NUMBER --head-sha SHA\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -130,6 +130,8 @@ impl Args {
             let common = ["--host-root", "--config", "--head-sha"];
             let specific = if command == "run-watch" {
                 &["--run"][..]
+            } else if command == "pr-status" {
+                &["--pr", "--base"][..]
             } else if command == "pr-open" {
                 &["--head", "--title", "--body-file"][..]
             } else {
@@ -263,8 +265,19 @@ impl Client {
             return Err("config path must not contain symlinks".into());
         }
         let config_bytes = read_bounded(&path, 1048576)?;
-        let config: Config = serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
+        let mut config: Config =
+            serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
         config.validate()?;
+        if args.command == "pr-status" {
+            let target = verified_snapshot::status_base(
+                &config.base,
+                args.values.get("--base").map(String::as_str),
+            );
+            if !branch(target) {
+                return Err("invalid expected base branch".into());
+            }
+            config.base = target.to_owned();
+        }
         let mut env = BTreeMap::new();
         for key in [
             "PATH",
