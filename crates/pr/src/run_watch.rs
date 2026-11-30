@@ -220,7 +220,7 @@ pub(crate) fn watch(client: &mut Client, id: u64, expected: Option<&str>) -> Res
     )?;
     let mut reads = 0u64;
     loop {
-        let body = frames.next()?;
+        let body = frames.next(&mut client.result)?;
         let Some(event) = notification(&client.config.repository, &first, &body) else {
             continue;
         };
