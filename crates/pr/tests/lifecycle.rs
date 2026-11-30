@@ -1061,12 +1061,9 @@ fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
                 .contains(&json!("owner=contributor"))
         );
         if !reuse {
-            assert!(
-                calls[2]["args"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("contributor:integration/change"))
-            );
+            let create = calls[2]["args"].as_array().unwrap();
+            assert!(create.contains(&json!("contributor:integration/change")));
+            assert!(create.contains(&json!("--no-maintainer-edit")));
         }
     }
 }
