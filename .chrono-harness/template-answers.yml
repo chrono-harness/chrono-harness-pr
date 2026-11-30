@@ -1,6 +1,20 @@
-# Copier v0.1.54 commit b35a249028e59891333fedbeaef02fdce898c1c8
-_commit: v0.1.56
+_commit: v0.1.60-alpha.240
 _src_path: gh:chrono-harness/chrono-harness-copier
+check_landed_dependencies: false
+dependabot_auto_merge: true
+dependabot_updates:
+-   directory: /
+    groups:
+        github-actions:
+            patterns:
+            - '*'
+    package-ecosystem: github-actions
+    schedule:
+        interval: daily
+-   directory: /crates/pr
+    package-ecosystem: cargo
+    schedule:
+        interval: daily
 dev_branch: dev
 expire_local_check_slots:
 - .chrono-harness/state/collection/check.json
@@ -47,16 +61,15 @@ release_plan:
         pin: .config/mise/conf.d/chrono-harness.toml
         repository: chrono-harness/chrono-harness-example
         step: Read the landed pull request with the installed release
+        update:
+        - preview
+        - stable
         workflow: pr-adoption.yml
     kind: binary
-    version: 0.1.17
+    version: 0.1.23
 repository: chrono-harness/chrono-harness-pr
 required_check: check
+roadmap_actions_lock: false
 strict_host_adapters: {}
 tool_install_channels: pinned
 tool_versions: {}
-install_resolver_artifact: {"version": "0.1.4", "linux_sha256": "e955b761c6d1819c3710faef74746ecac84d9ee5e9a051c09a67aafe82cde595", "macos_sha256": "01b08b48bf432e21c8f53be131f9320b008a125344bc8b56a4b30a3fd9c3ae0b"}
-dependabot_auto_merge: true
-dependabot_updates:
-- {"package-ecosystem": "github-actions", "directory": "/", "schedule": {"interval": "daily"}, "groups": {"github-actions": {"patterns": ["*"]}}}
-- {"package-ecosystem": "cargo", "schedule": {"interval": "daily"}, "directory": "/crates/pr"}

@@ -11,7 +11,8 @@
       "macos-aarch64",
       "linux-x86_64"
     ],
-    "step": "Read the landed pull request with the installed release"
+    "step": "Read the landed pull request with the installed release",
+    "update": ["preview", "stable"]
   },
   "build": ".chrono-harness/build-release.sh",
   "check": {

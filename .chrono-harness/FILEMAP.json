@@ -378,6 +378,20 @@
       }
     },
     {
+      "path": ".github/release/adopt_component.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": []
+    },
+    {
+      "path": ".github/release/component_update.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": []
+    },
+    {
       "path": ".github/release/plan.py",
       "owner": "host",
       "surface": "product",

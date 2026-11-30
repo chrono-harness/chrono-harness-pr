@@ -152,3 +152,41 @@ jobs:
           BUILD_RECEIPTS: ${{ toJSON(needs.build.outputs) }}
           DIST: ${{ runner.temp }}/dist
         run: python3 .github/release/publish.py
+  adopt:
+    name: Open the downstream update PR
+    needs: [source, publish]
+    if: needs.publish.result == 'success' && contains(fromJSON('["preview", "stable"]'), needs.source.outputs.mode)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Install the release verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          directory=$(mktemp -d "$RUNNER_TEMP/release-tool.XXXXXXXX")
+          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.14/chrono-host-release-linux-x86_64" -o "$directory/chrono-host-release"
+          (cd "$directory" && echo "88a9c99ffae4028a64275dea5aaba894fe3ce4f50010267aca89559b630d4183  chrono-host-release" | sha256sum --check --status)
+          chmod 755 "$directory/chrono-host-release"
+          echo "$directory" >> "$GITHUB_PATH"
+
+      - name: Submit the verified version to the registered consumer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CHRONO_HARNESS_ADOPTION_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          TAG: ${{ needs.source.outputs.tag }}
+          CHANNEL: ${{ needs.source.outputs.mode }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::The release is public. The downstream PR requires the configured CHRONO_HARNESS_ADOPTION_TOKEN identity." >&2
+            exit 1
+          fi
+          python3 .github/release/adopt_component.py \
+            --source-repo "$SOURCE_REPO" --source-sha "$SOURCE_SHA" --tag "$TAG" --channel "$CHANNEL"
