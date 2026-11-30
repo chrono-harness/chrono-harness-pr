@@ -11,6 +11,8 @@ pub(crate) mod run_watch;
 #[path = "snapshot.rs"]
 pub(crate) mod snapshot;
 #[cfg(not(verus_keep_ghost))]
+mod subscription;
+#[cfg(not(verus_keep_ghost))]
 pub mod verified_snapshot;
 
 #[cfg(not(verus_keep_ghost))]
@@ -34,7 +36,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge] [--watch-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -96,6 +98,7 @@ struct Args {
     auto_merge: bool,
     resolve_head: bool,
     watch_receipt: bool,
+    subscribe: bool,
     until_terminal: bool,
     protected_receipt: bool,
 }
@@ -117,12 +120,21 @@ impl Args {
             auto_merge: false,
             resolve_head: false,
             watch_receipt: false,
+            subscribe: false,
             until_terminal: false,
             protected_receipt: false,
         };
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
+            if flag == "--subscribe" && matches!(command, "pr-open" | "pr-watch") {
+                if result.subscribe {
+                    return Err("duplicate --subscribe".into());
+                }
+                result.subscribe = true;
+                index += 1;
+                continue;
+            }
             if flag == "--resolve-head" && command == "pr-open" {
                 if result.resolve_head {
                     return Err("duplicate --resolve-head".into());
@@ -201,6 +213,9 @@ impl Args {
                 return Err(format!("invalid or repeated option {flag}"));
             }
             index += 2;
+        }
+        if result.subscribe && !(result.protected_receipt || result.watch_receipt) {
+            return Err("--subscribe requires --protected-receipt or --watch-receipt".into());
         }
         if command == "run-watch" {
             result.run_id()?;
@@ -754,12 +769,125 @@ impl Client {
         Ok(names.into_iter().collect())
     }
 
+    // Credentials and signed relay URLs must never enter the general gh receipt.
+    fn subscription_call(
+        &self,
+        argv: &[String],
+        input: &[u8],
+        cleanup: bool,
+    ) -> Result<Vec<u8>, String> {
+        let timeout = Duration::from_secs(self.config.api_timeout_seconds);
+        let bound = if cleanup {
+            timeout
+        } else {
+            timeout.min(self.budget.saturating_sub(self.started.elapsed()))
+        };
+        if bound.is_zero() {
+            return Err("subscription API deadline reached".into());
+        }
+        let call = gh_process::run(
+            &self.root,
+            Path::new(&self.executable),
+            argv,
+            &self.env,
+            input,
+            bound,
+            self.config.output_limit_bytes,
+        )
+        .map_err(|_| "cannot execute subscription API request")?;
+        if call.exit_code != Some(0) || call.failure.is_some() || call.signal.is_some() {
+            return Err("subscription API request unavailable".into());
+        }
+        Ok(call.stdout)
+    }
+
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
+        if !args.subscribe {
+            return self.watch_receipt(args, None);
+        }
+        let path = format!("repos/{}/hooks", self.config.repository);
+        let unavailable = |step: &str| {
+            protected_receipt(
+                args,
+                "query-unavailable",
+                &format!(" step={step} attempts=1"),
+            )
+        };
+        let Ok(secret) = subscription::new_secret() else {
+            return unavailable("subscription-register");
+        };
+        let create = json!({"name":"cli","active":false,"events":["workflow_run","pull_request","push"],
+            "config":{"content_type":"json","insecure_ssl":"0","secret":secret}});
+        let request = |path: &str, method: &str| {
+            ["api", path, "-X", method, "--input", "-"].map(str::to_owned)
+        };
+        let created = self
+            .subscription_call(
+                &request(&path, "POST"),
+                create.to_string().as_bytes(),
+                false,
+            )
+            .and_then(|bytes| snapshot::response(&bytes));
+        let Ok(created) = created else {
+            return unavailable("subscription-register");
+        };
+        let Some(id) = verified_snapshot::positive_id(created["id"].as_u64()) else {
+            return unavailable("subscription-register");
+        };
+        let path = format!("{path}/{id}");
+        let mut owned_relay = None;
+        let result = (|| {
+            let url = created["ws_url"].as_str().ok_or("subscription-register")?;
+            if created["name"] != "cli" || created["active"] != false {
+                return Err("subscription-register");
+            }
+            let auth = ["auth", "token", "--hostname", "github.com"].map(str::to_owned);
+            let credential = self
+                .subscription_call(&auth, &[], false)
+                .map_err(|_| "subscription-auth")?;
+            let deadline = (self.started + self.budget)
+                .min(Instant::now() + Duration::from_secs(self.config.api_timeout_seconds));
+            owned_relay = Some(
+                subscription::Relay::connect(
+                    url,
+                    &credential,
+                    &secret,
+                    deadline,
+                    self.config.output_limit_bytes,
+                )
+                .map_err(|_| "subscription-connect")?,
+            );
+            drop(credential);
+            let activated = self
+                .subscription_call(&request(&path, "PATCH"), br#"{"active":true}"#, false)
+                .and_then(|bytes| snapshot::response(&bytes))
+                .map_err(|_| "subscription-activate")?;
+            if !subscription::activation_matches(
+                id,
+                activated["id"].as_u64(),
+                activated["active"] == true,
+            ) {
+                return Err("subscription-activate");
+            }
+            Ok(self.watch_receipt(args, owned_relay.as_mut()))
+        })();
+        let delete = ["api", &path, "-X", "DELETE"].map(str::to_owned);
+        if self.subscription_call(&delete, &[], true).is_err() {
+            return protected_receipt(
+                args,
+                "query-unavailable",
+                &format!(" step=subscription-cleanup attempts=1 hook_id={id}"),
+            );
+        }
+        result.unwrap_or_else(unavailable)
+    }
+
+    fn watch_receipt(&mut self, args: &Args, relay: Option<&mut subscription::Relay>) -> CliOutput {
         let mut step = "required-set";
         let verdict: Result<(&str, String), String> = (|| {
             self.config.required_checks = self.protected_checks()?;
             step = "snapshot";
-            let run = self.execute(args);
+            let run = self.execute(args, relay);
             let deadline = self.result["notification_deadline_reached"] == true;
             if !deadline {
                 run?;
@@ -861,7 +989,11 @@ impl Client {
         }
     }
 
-    fn execute(&mut self, args: &Args) -> Result<(), String> {
+    fn execute(
+        &mut self,
+        args: &Args,
+        mut relay: Option<&mut subscription::Relay>,
+    ) -> Result<(), String> {
         if args.command == "run-watch" {
             return run_watch::watch(
                 self,
@@ -878,14 +1010,25 @@ impl Client {
         if args.command == "pr-status" || !verified_snapshot::wait_for_pr(current.outcome) {
             return Ok(());
         }
-        let mut frames = notification::Frames::stdin(
-            self.started + self.budget,
-            self.config.output_limit_bytes,
-        )?;
+        let deadline = self.started + self.budget;
+        let mut frames = if relay.is_none() {
+            Some(notification::Frames::stdin(
+                deadline,
+                self.config.output_limit_bytes,
+            )?)
+        } else {
+            None
+        };
         let mut seen_events = Vec::new();
         let mut readbacks = 0u64;
         loop {
-            let body = frames.next(&mut self.result)?;
+            let body = match relay.as_deref_mut() {
+                Some(relay) => relay.next(deadline, &mut self.result)?,
+                None => frames
+                    .as_mut()
+                    .expect("stdin event source")
+                    .next(&mut self.result)?,
+            };
             let Some(event) =
                 notification::pr_event(&body, &self.config.repository, &self.config.base, &current)
             else {
@@ -976,7 +1119,7 @@ pub fn run_with_open_number(
                     if args.protected_receipt {
                         return client.protected_watch(&args);
                     }
-                    if let Err(error) = client.execute(&args) {
+                    if let Err(error) = client.execute(&args, None) {
                         client.result["outcome"] = json!("unknown");
                         client.result["error"] = json!(error);
                     } else if args.watch_receipt

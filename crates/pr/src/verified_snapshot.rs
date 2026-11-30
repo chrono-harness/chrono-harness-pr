@@ -31,12 +31,16 @@ mod gh_process;
 #[path = "notification.rs"]
 mod notification;
 #[cfg(verus_keep_ghost)]
+#[path = "subscription.rs"]
+mod subscription;
+#[cfg(verus_keep_ghost)]
 pub use self::{
     gh_process::{
         append_output,
         group::{confirmed_absent, observed_pidfd_event},
     },
     notification::{FramePart, frame_part},
+    subscription::activation_matches,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::{
@@ -45,6 +49,7 @@ pub use crate::{
         group::{confirmed_absent, observed_pidfd_event},
     },
     notification::{FramePart, frame_part},
+    subscription::activation_matches,
 };
 
 /// Bind the standard UTF-8 and whitespace observations to the creation policy.

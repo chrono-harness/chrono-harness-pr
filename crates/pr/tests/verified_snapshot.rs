@@ -35,6 +35,10 @@ fn deployed_native_check() -> &'static str {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn protected_receipt_green_binds_head_and_all_required_states() {
+    expect_snapshot_true(policy::activation_matches(9, Some(9), true));
+    expect_snapshot_true(!policy::activation_matches(9, Some(10), true));
+    expect_snapshot_true(!policy::activation_matches(9, Some(9), false));
+    expect_snapshot_true(!policy::activation_matches(9, None, true));
     proof {
         reveal_strlit("passed"); reveal_strlit("head"); reveal_strlit("other");
         reveal_strlit("SUCCESS"); reveal_strlit("SKIPPED"); reveal_strlit("green");

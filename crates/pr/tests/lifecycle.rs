@@ -345,6 +345,109 @@ fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn subscriptions_preserve_the_original_hook_identity_on_unavailable_results() {
+    let create = ["api", "repos/example/host/hooks"];
+    let invoke = |host: &Host| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .args([
+                "pr-watch",
+                "--protected-receipt",
+                "--subscribe",
+                "--pr",
+                "42",
+                "--head-sha",
+                HEAD,
+            ])
+            .arg("--host-root")
+            .arg(host.root.path())
+            .output()
+            .unwrap()
+    };
+    // Denial, a lost response and an incomplete response supply no cleanup target.
+    for registration in [
+        json!({"exit":1,"stderr":"denied"}),
+        json!({"exit":1,"stdout":r#"{"id":88}"#}),
+        json!({"stdout":"{}"}),
+    ] {
+        let mut step = registration;
+        step["prefix"] = json!(create);
+        let host = Host::new(vec![step]);
+        let out = invoke(&host);
+        assert_eq!(out.status.code(), Some(69));
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("step=subscription-register")
+        );
+        assert_eq!(host.calls().len(), 1);
+    }
+    // Each caller deletes exactly its own successful creation after credential failure.
+    let run = |id: u64| {
+        let path = format!("repos/example/host/hooks/{id}");
+        let created = json!({"name":"cli","active":false,"id":id,"ws_url":"wss://webhook-forwarder.github.com/private-fixture"});
+        let host = Host::new(vec![
+            json!({"prefix":create,"stdout":created.to_string()}),
+            json!({"prefix":["auth","token"],"exit":1,"stderr":"synthetic-credential"}),
+            json!({"prefix":["api",path]}),
+        ]);
+        let out = invoke(&host);
+        assert_eq!(out.status.code(), Some(69));
+        let line = String::from_utf8(out.stdout).unwrap();
+        assert!(line.contains("step=subscription-auth"));
+        assert!(!line.contains("synthetic-credential") && !line.contains("private-fixture"));
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2]["args"], json!(["api", path, "-X", "DELETE"]));
+        let request: Value = serde_json::from_str(calls[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(request["name"], "cli");
+        assert_eq!(request["active"], false);
+        assert_eq!(
+            request["events"],
+            json!(["workflow_run", "pull_request", "push"])
+        );
+        request["config"]["secret"].as_str().unwrap().to_owned()
+    };
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| run(111));
+        let two = scope.spawn(|| run(222));
+        assert_ne!(one.join().unwrap(), two.join().unwrap());
+    });
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn ready_open_publishes_the_number_before_subscription_failure_and_draft_skips_registration() {
+    for draft in [false, true] {
+        let mut opened = snapshot();
+        opened["data"]["repository"]["pullRequest"]["isDraft"] = json!(draft);
+        let mut steps = vec![resolve(), list(json!([{"number":42}])), api(opened)];
+        if !draft {
+            steps.push(json!({"prefix":["api","repos/example/host/hooks"],"exit":1}));
+        }
+        let host = Host::new(steps);
+        let mut args = open_args();
+        args.extend(["--watch-receipt", "--subscribe"]);
+        let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .args(args)
+            .arg("--host-root")
+            .arg(host.root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if draft {
+            assert_eq!((out.status.code(), stdout.as_str()), (Some(0), "42\n"));
+        } else {
+            assert_eq!(out.status.code(), Some(69));
+            assert!(stdout.starts_with(
+                "42\nPR_WATCH_RESULT pr=42 outcome=query-unavailable step=subscription-register"
+            ));
+        }
+        assert_eq!(host.calls().len(), if draft { 3 } else { 4 });
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn status_passes_only_for_the_bound_head_and_required_success() {
     let h = Host::new(vec![api(snapshot())]);
     let (code, r) = h.status();

@@ -21,7 +21,7 @@ test = false
 bench = false
 
 [lib]
-test = false
+test = true
 doctest = false
 
 [[bin]]
@@ -31,6 +31,12 @@ test = false
 bench = false
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+ring = "0.17"
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 verus_builtin_macros = "=0.0.0-2026-11-22-0344"
 subprocess = "1.2.3"
 libc = "0.2"
