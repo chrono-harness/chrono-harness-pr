@@ -29,6 +29,7 @@ chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --bod
 chrono-pr pr-status --pr 42 --head-sha "$head_sha"
 chrono-pr pr-status --pr 42 --head-sha "$head_sha" --base integration/topic
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.jsonl
 ```
 
 `pr-status --base BRANCH` 将本次查询绑定到指定目标分支，继续使用配置中的必需检查列表。用于其他分支时，先确认这组检查适用于该分支。分支不符返回 unknown（2），head 变化返回 stale（4）。不传此参数时使用配置的 base。
@@ -40,6 +41,8 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
 主检出的维护执行者可调用 `mise exec -- chrono-pr pr-reminders`，在本地读取提醒并删除过期行。检查原件的窗口和维护入口见[开发机检查原件](.chrono-harness/USAGE.md)。
 
 `pr-watch` 先查询 GitHub 上的目标 PR、head、base 与合并状态。固定 head 上已有冲突时直接返回 `conflict`（退出 1）。必需检查仍在运行时，向标准输入逐行发送原始 GitHub webhook JSON。支持 `workflow_run.completed`、`pull_request.closed`、`pull_request.synchronize` 和 head 或 base 分支的 `push`。来自 fork 的 head 推送需要该 fork 的事件通道，目标仓的 synchronize 事件也可唤醒。无关仓库、无关分支或旧提交的事件会被略过。命令在匹配事件到达后重新读取 PR；head 已变返回 `stale`（退出 4），base 已变且确认冲突返回 `conflict`，base 已变且合并状态仍待计算时返回 `changed`（退出 3）。JSON 的 `observed_base`、`observed_head`、`head_repository` 和 `mergeable` 给出 GitHub 本次观察值。通知通道关闭、超时或查询失败时返回 `unknown`。等待通知的单调时钟到期时，`pr-watch` 和 `run-watch` 的 JSON 含 `notification_deadline_reached: true`。初始查询超时、通道关闭或回读失败时该字段缺省。
+
+`pr-watch --until-terminal` 在中间读数仍为 pending 时保留同一通知流和截止时间，继续等下一个匹配事件。已读到终态、head 变化、无法判定的结果或通知失败时返回。缺省模式可在观察到进展后返回。
 
 旧预览版 v0.1.0-alpha.1 使用 v2 配置与操作账本。升级时将配置改为 v3，删除 `state_directory`、`state_producer`，重新查询指定 PR。旧预览版及其原校验文件仍可从对应标签取得。
 
