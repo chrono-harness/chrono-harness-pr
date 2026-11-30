@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH --head-sha SHA --title TITLE --body-file FILE [--draft] [--auto-merge]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -94,6 +94,7 @@ struct Args {
     values: BTreeMap<String, String>,
     draft: bool,
     auto_merge: bool,
+    resolve_head: bool,
     until_terminal: bool,
     protected_receipt: bool,
 }
@@ -113,12 +114,21 @@ impl Args {
             values: BTreeMap::new(),
             draft: false,
             auto_merge: false,
+            resolve_head: false,
             until_terminal: false,
             protected_receipt: false,
         };
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
+            if flag == "--resolve-head" && command == "pr-open" {
+                if result.resolve_head {
+                    return Err("duplicate --resolve-head".into());
+                }
+                result.resolve_head = true;
+                index += 1;
+                continue;
+            }
             if flag == "--protected-receipt" && command == "pr-watch" {
                 if result.protected_receipt {
                     return Err("duplicate --protected-receipt".into());
@@ -154,7 +164,7 @@ impl Args {
             } else if command == "pr-status" {
                 &["--pr", "--base"][..]
             } else if command == "pr-open" {
-                &["--head", "--title", "--body-file"][..]
+                &["--head", "--title", "--body-file", "--message-file"][..]
             } else {
                 &[
                     "--pr",
@@ -185,17 +195,25 @@ impl Args {
                 return Ok(result);
             }
         }
-        if !snapshot::sha(result.get("--head-sha")?) {
+        if result.resolve_head {
+            if result.values.contains_key("--head-sha") {
+                return Err("choose either --resolve-head or --head-sha".into());
+            }
+        } else if !snapshot::sha(result.get("--head-sha")?) {
             return Err("--head-sha must be 40 lowercase hex digits".into());
         }
         if command == "pr-open" {
             open_head(result.get("--head")?)?;
-            if result.get("--title")?.trim().is_empty()
-                || result.get("--title")?.chars().any(char::is_control)
-            {
-                return Err("invalid head branch or title".into());
+            if result.values.contains_key("--message-file") {
+                if result.values.contains_key("--title")
+                    || result.values.contains_key("--body-file")
+                {
+                    return Err("--message-file conflicts with --title and --body-file".into());
+                }
+            } else {
+                result.get("--title")?;
+                result.get("--body-file")?;
             }
-            result.get("--body-file")?;
         } else if command != "run-watch" {
             result.number()?;
         }
@@ -521,24 +539,47 @@ impl Client {
         Ok(parsed)
     }
 
+    fn open_message(&self, args: &Args) -> Result<(String, String), String> {
+        let file = args.values.get("--message-file");
+        let path = match file {
+            Some(path) => path,
+            None => args.get("--body-file")?,
+        };
+        let bytes = read_bounded(&self.root.join(path), self.config.output_limit_bytes)?;
+        let text = String::from_utf8(bytes).map_err(|_| "PR message must be UTF-8")?;
+        let (title, body) = if file.is_some() {
+            let (line, rest) = text.split_once('\n').unwrap_or((&text, ""));
+            (
+                line.strip_suffix('\r').unwrap_or(line).to_owned(),
+                rest.strip_prefix('\n').unwrap_or(rest).to_owned(),
+            )
+        } else {
+            (args.get("--title")?.to_owned(), text)
+        };
+        if title.trim().is_empty() || title.chars().any(char::is_control) {
+            return Err("invalid PR title".into());
+        }
+        Ok((title, body))
+    }
+
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
         let (base_owner, name) = self.config.repository.split_once('/').unwrap();
         let requested_owner = owner.unwrap_or(base_owner);
         let head_repository = format!("{requested_owner}/{name}");
-        let head = args.get("--head-sha")?;
-        let body = read_bounded(
-            &self.root.join(args.get("--body-file")?),
-            self.config.output_limit_bytes,
-        )?;
-        std::str::from_utf8(&body).map_err(|_| "body must be UTF-8")?;
+        let (title, body) = self.open_message(args)?;
         let raw=self.graphql_in(&head_repository, "query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$ref){target{... on Commit{oid}}}}}",vec![("ref",format!("refs/heads/{branch}"))])?;
         snapshot::repository(&raw, &head_repository)?;
         let observed = snapshot::field(&raw, "/data/repository/ref/target/oid")?;
         if !snapshot::sha(observed) {
             return Err("invalid remote branch SHA".into());
         }
+        let head = verified_snapshot::open_expected_head(
+            args.values.get("--head-sha").map(String::as_str),
+            observed,
+        );
+        self.result["expected_head"] = json!(head);
         self.result["observed_head"] = json!(observed);
         if !verified_snapshot::same_text(observed, head) {
             self.result["outcome"] = json!("stale");
@@ -596,14 +637,14 @@ impl Client {
                     "--head".into(),
                     head_arg.into(),
                     "--title".into(),
-                    args.get("--title")?.into(),
+                    title,
                     "--body-file".into(),
                     "-".into(),
                 ];
                 if args.draft {
                     argv.push("--draft".into());
                 }
-                let created = self.call(argv, &body)?;
+                let created = self.call(argv, body.as_bytes())?;
                 let number = created.as_u64().ok_or("invalid create response")?;
                 self.update_reminder(number, Some(head));
                 (number, "opened")

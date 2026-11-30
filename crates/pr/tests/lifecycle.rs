@@ -1154,6 +1154,54 @@ fn opens_once_with_literal_text_and_verifies_the_created_pr() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn opens_from_one_message_and_binds_its_first_remote_observation() {
+    let h = Host::new(vec![
+        resolve(),
+        list(json!([])),
+        json!({"prefix":["pr","create"], "stdin":"\n正文\r\n\n", "stdout":"https://github.com/example/host/pull/42\n"}),
+        api(snapshot()),
+    ]);
+    fs::write(
+        h.root.path().join("message.md"),
+        "literal `title`\r\n\n\n正文\r\n\n",
+    )
+    .unwrap();
+    let args = [
+        "pr-open",
+        "--head",
+        "integration/change",
+        "--resolve-head",
+        "--message-file",
+        "message.md",
+    ];
+    let (code, result) = h.run(&args);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["expected_head"], HEAD);
+    assert!(
+        h.calls()[2]["args"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|w| w == [json!("--title"), json!("literal `title`")])
+    );
+
+    let invalid = Host::new(vec![]);
+    fs::write(invalid.root.path().join("message.md"), "\nbody\n").unwrap();
+    assert_eq!(invalid.run(&args).0, 2);
+    for extra in [
+        vec!["--head-sha", HEAD],
+        vec!["--title", "mixed"],
+        vec!["--body-file", "body.md"],
+    ] {
+        let mut mixed = args.to_vec();
+        mixed.extend(extra);
+        assert_eq!(invalid.run(&mixed).0, 2);
+    }
+    assert!(invalid.calls().is_empty());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn rerunning_open_reuses_existing_pr_without_mutation() {
     let h = Host::new(vec![
         resolve(),
