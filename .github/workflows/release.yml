@@ -160,10 +160,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
       - name: Install the release verifier
         shell: bash
         run: |
@@ -174,10 +170,32 @@ jobs:
           chmod 755 "$directory/chrono-host-release"
           echo "$directory" >> "$GITHUB_PATH"
 
+      - id: copier
+        name: Verify the Copier release programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          directory=$(mktemp -d "$RUNNER_TEMP/copier-adoption.XXXXXXXX")
+          revision=012cc73e268de9cdf74088020effe1127464c906
+          source="https://raw.githubusercontent.com/chrono-harness/chrono-harness-copier/$revision/scaffold/.github/%7B%25%20if%20release_plan%20%25%7Drelease%7B%25%20endif%20%25%7D"
+          for name in adopt_component.py component_update.py; do
+            curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+              "$source/$name" --output "$directory/$name"
+          done
+          (
+            cd "$directory"
+            sha256sum --check --status <<'DIGESTS'
+          b468f46da04d12047e8b65e9f935e8de39fbc813f010ad8100beae92eaad4169  adopt_component.py
+          b505946e6346ef18605540c069b6ca95682dd6e9e5706016120ad31cfd7dd054  component_update.py
+          DIGESTS
+          )
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+
       - name: Submit the verified version to the registered consumer
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.CHRONO_HARNESS_ADOPTION_TOKEN }}
+          COPIER_DIRECTORY: ${{ steps.copier.outputs.directory }}
           SOURCE_REPO: ${{ github.repository }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
           TAG: ${{ needs.source.outputs.tag }}
@@ -188,5 +206,5 @@ jobs:
             echo "::error::The release is public. The downstream PR requires the configured CHRONO_HARNESS_ADOPTION_TOKEN identity." >&2
             exit 1
           fi
-          python3 .github/release/adopt_component.py \
+          python3 "$COPIER_DIRECTORY/adopt_component.py" \
             --source-repo "$SOURCE_REPO" --source-sha "$SOURCE_SHA" --tag "$TAG" --channel "$CHANNEL"

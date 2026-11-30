@@ -76,6 +76,6 @@ chrono-pr run-watch --run 857 --head-sha "$head_sha" < github-events.jsonl
 
 已公开资产不可覆盖。工作流重试会检查同一来源和现有资产，只有未完成的草稿可继续上传。发布策略只在本仓 GitHub Actions 使用。
 
-发布确认两个平台的公开资产后，Release 用已授权的 `CHRONO_HARNESS_ADOPTION_TOKEN` 为示例仓的 `dev` 提出固定版本升级。示例仓使用现有必需检查。下游作业失败时，在原运行中重试失败作业即可使用相同的发布标签和源码提交。具体恢复命令见 [Copier 的自动发布说明](https://github.com/chrono-harness/chrono-harness-copier/blob/dev/README.md#自动发布)。
+发布确认两个平台的公开资产后，Release 用已授权的 `CHRONO_HARNESS_ADOPTION_TOKEN` 为示例仓的 `dev` 提出固定版本升级。宿主工作流在该作业中从 Copier v0.1.60-alpha.240 的固定提交读取两个程序并核对各自的 SHA-256。示例仓使用现有必需检查。下游作业失败时，在原运行中重试失败作业即可使用相同的发布标签和源码提交。具体恢复命令见 [Copier 的自动发布说明](https://github.com/chrono-harness/chrono-harness-copier/blob/dev/README.md#自动发布)。
 
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list pr` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
