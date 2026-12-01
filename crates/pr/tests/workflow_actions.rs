@@ -9,6 +9,7 @@ use vstd::prelude::*;
 verus! {
 fn deployed_roadmap() -> (text: &'static str) { include_str!("../../../.github/workflows/issue-roadmap.yml") }
 fn deployed_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/install-tools.sh") }
+fn deployed_ci_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/ci/install.sh") }
 fn deployed_roadmap_script() -> (text: &'static str) { include_str!("../../../.github/roadmap.cjs") }
 fn deployed_release() -> (text: &'static str) { include_str!("../../../.github/workflows/release.yml") }
 
@@ -83,6 +84,14 @@ mod native {
                 &["actions/checkout", "actions/github-script"],
             );
         }
+    }
+
+    #[test]
+    fn hosted_bootstrap_requests_its_pinned_assets_with_a_fresh_redirect() {
+        let source = deployed_ci_installer();
+        assert!(source.contains("?request=$request"));
+        assert!(source.contains(r#".config/mise/conf.d/chrono-harness.toml > "$stage/mise.toml""#));
+        assert!(source.contains(r#""$manager" -C "$mise_dir" install "http:$tool""#));
     }
 
     #[test]
