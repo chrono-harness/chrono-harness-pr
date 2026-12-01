@@ -65,7 +65,14 @@ mod native {
     #[test]
     fn release_and_roadmap_use_their_registered_immutable_actions() {
         let release: Value = serde_yaml::from_str(deployed_release()).unwrap();
-        check_job(&release, "source", &["actions/checkout"]);
+        check_job(
+            &release,
+            "source",
+            &[
+                "actions/checkout",
+                "chrono-harness/chrono-harness-host-release",
+            ],
+        );
         check_job(
             &release,
             "build",
@@ -74,7 +81,12 @@ mod native {
         check_job(
             &release,
             "publish",
-            &["actions/checkout", "actions/download-artifact"],
+            &[
+                "actions/checkout",
+                "actions/download-artifact",
+                "chrono-harness/chrono-harness-host-release",
+                "chrono-harness/chrono-harness-host-release",
+            ],
         );
         let roadmap: Value = serde_yaml::from_str(deployed_roadmap()).unwrap();
         for job in ["release-issue", "reconcile"] {
