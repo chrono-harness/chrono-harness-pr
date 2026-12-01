@@ -102,15 +102,15 @@ pub fn command_reply<E>(failure: Option<E>, code: Option<u32>, signal: Option<i3
     }
 }
 
-/// A single watch call returns on a verified change, even while the run continues.
-pub fn run_watch_outcome(stale: bool, completed: bool, success: bool, changed: bool) -> (out: &'static str)
+/// Classify one valid run observation for the requested commit.
+pub fn run_watch_outcome(stale: bool, completed: bool, success: bool) -> (out: &'static str)
     ensures out@ == (if stale { "stale"@ } else if completed {
         if success { "passed"@ } else { "failed"@ }
-    } else if changed { "changed"@ } else { "pending"@ }),
+    } else { "pending"@ }),
 {
     if stale { "stale" } else if completed {
         if success { "passed" } else { "failed" }
-    } else if changed { "changed" } else { "pending" }
+    } else { "pending" }
 }
 
 pub open spec fn completed_conclusion(text: Seq<char>) -> bool {
@@ -124,8 +124,8 @@ pub open spec fn pending_run_status(text: Seq<char>) -> bool {
     text == "waiting"@ || text == "in_progress"@
 }
 
-/// Validate the provider's observation before selecting a terminal or change result.
-pub fn workflow_outcome(status: &str, conclusion: &str, head: &str, expected: &str, changed: bool)
+/// Validate the provider's observation before reporting its outcome.
+pub fn workflow_outcome(status: &str, conclusion: &str, head: &str, expected: &str)
     -> (out: Result<&'static str, &'static str>)
     ensures
         match out {
@@ -140,7 +140,7 @@ pub fn workflow_outcome(status: &str, conclusion: &str, head: &str, expected: &s
                  else { pending_run_status(status@) && conclusion@ == ""@ }) &&
                 value@ == (if head@ != expected@ { "stale"@ } else if status@ == "completed"@ {
                     if conclusion@ == "success"@ { "passed"@ } else { "failed"@ }
-                } else if changed { "changed"@ } else { "pending"@ })
+                } else { "pending"@ })
             },
         },
 {
@@ -158,14 +158,7 @@ pub fn workflow_outcome(status: &str, conclusion: &str, head: &str, expected: &s
         || !same_text(conclusion, "") {
         return Err("unknown or inconsistent workflow status");
     }
-    Ok(run_watch_outcome(!same_text(head, expected), completed, same_text(conclusion, "success"), changed))
-}
-
-pub fn same_workflow_attempt(first_id: u64, id: u64, first_event: &str, event: &str, first_head: &str, head: &str,
-    first_branch: &str, branch: &str, first_attempt: u64, attempt: u64) -> (accepted: bool)
-    ensures accepted == (id == first_id && event@ == first_event@ && head@ == first_head@ && branch@ == first_branch@ && attempt >= first_attempt),
-{
-    id == first_id && same_text(event, first_event) && same_text(head, first_head) && same_text(branch, first_branch) && attempt >= first_attempt
+    Ok(run_watch_outcome(!same_text(head, expected), completed, same_text(conclusion, "success")))
 }
 
 /// GitHub GraphQL expects a positive signed 32-bit PR number.
@@ -688,39 +681,6 @@ pub fn open_conflict(state: &str, mergeable: &str) -> (conflict: bool)
     ensures conflict == (state@ == "OPEN"@ && mergeable@ == "CONFLICTING"@),
 {
     same_text(state, "OPEN") && same_text(mergeable, "CONFLICTING")
-}
-
-/// A notification identifies which workflow run to read. Only that read settles the watch.
-pub enum RunNotice<'a> {
-    Run { event: &'a str },
-    Job { id: u64 },
-}
-
-pub fn run_notice_matches(
-    repo: &str, expected_repo: &str, id: u64, expected_id: u64,
-    head: &str, expected_head: &str, expected_event: &str, attempt: Option<u64>, first_attempt: u64,
-    action: &str, notice: RunNotice<'_>,
-) -> (accepted: bool)
-    ensures accepted == (
-        repo@ == expected_repo@ && id == expected_id && head@ == expected_head@
-        && match notice {
-            RunNotice::Run { event } => event@ == expected_event@
-                && (action@ == "requested"@ || action@ == "in_progress"@ || action@ == "completed"@)
-                && match attempt { Some(n) => n >= first_attempt, None => false },
-            RunNotice::Job { id: job } => job > 0
-                && (action@ == "waiting"@ || action@ == "queued"@ || action@ == "in_progress"@ || action@ == "completed"@)
-                && match attempt { Some(n) => n >= first_attempt, None => true },
-        }
-    ),
-{
-    if !same_text(repo,expected_repo) || id != expected_id || !same_text(head,expected_head) { return false; }
-    if let Some(n) = attempt { if n < first_attempt { return false; } }
-    let active_or_done = same_text(action,"in_progress") || same_text(action,"completed");
-    match notice {
-        RunNotice::Run { event } => attempt.is_some() && same_text(event,expected_event)
-            && (active_or_done || same_text(action,"requested")),
-        RunNotice::Job { id: job } => job > 0 && (active_or_done || same_text(action,"queued") || same_text(action,"waiting")),
-    }
 }
 
 /// The two registered endpoints of one pending pull request.

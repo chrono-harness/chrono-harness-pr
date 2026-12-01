@@ -1968,94 +1968,34 @@ fn run_view(value: &Value) -> Value {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn push_run_returns_verified_progress_and_ignores_unrelated_or_duplicate_events() {
-    let initial = push_run();
-    let mut progressed = initial.clone();
-    progressed["jobs"][0]["status"] = json!("in_progress");
-    let host = Host::new(vec![
-        run_view(&initial),
-        run_view(&initial),
-        run_view(&progressed),
-    ]);
-    let job = json!({"action":"in_progress","repository":{"full_name":"example/host"},
-        "workflow_job":{"run_id":857,"head_sha":initial["headSha"],"id":912,"run_attempt":1}});
-    let mut other = job.clone();
-    other["workflow_job"]["run_id"] = json!(205);
-    let mut frames = Vec::new();
-    let mut malformed = job.clone();
-    malformed["workflow_job"]["run_attempt"] = json!("1");
-    let mut no_attempt = job.clone();
-    no_attempt["workflow_job"]
-        .as_object_mut()
-        .unwrap()
-        .remove("run_attempt");
-    for event in [&other, &malformed, &no_attempt, &job] {
-        writeln!(frames, "{event}").unwrap();
-    }
-    let (exit, result) = host.run_with_input(&["run-watch", "--run", "857"], &frames, false);
+fn pending_run_returns_one_snapshot_with_stdin_open() {
+    let run = push_run();
+    let host = Host::new(vec![run_view(&run)]);
+    let (exit, result) = host.run_with_input(&["run-watch", "--run", "857"], &[], true);
     assert_eq!(exit, 3, "{result}");
-    assert_eq!(result["outcome"], "changed");
-    assert_eq!(result["event_queries"], 2);
-    assert_eq!(result["run"]["jobs"][0]["status"], "in_progress");
-    let receipts = result["receipts"].as_array().unwrap();
-    assert_eq!(receipts.len(), 2);
-    let args = receipts[0]["argv"].as_array().unwrap();
+    assert_eq!(result["outcome"], "pending");
+    assert_eq!(result["run"], run);
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
     assert_eq!(
-        args[1..7],
+        result["receipts"][0]["argv"].as_array().unwrap()[1..],
         [
             json!("run"),
             json!("view"),
             json!("857"),
             json!("--repo"),
             json!("example/host"),
-            json!("--json")
+            json!("--json"),
+            json!(
+                "databaseId,workflowDatabaseId,attempt,url,event,headBranch,headSha,status,conclusion,jobs"
+            ),
         ]
     );
 }
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn workflow_notifications_bind_to_the_original_trigger() {
-    for trigger in [
-        "pull_request",
-        "workflow_dispatch",
-        "workflow_run",
-        "schedule",
-    ] {
-        let mut running = push_run();
-        running["event"] = json!(trigger);
-        let mut done = running.clone();
-        done["status"] = json!("completed");
-        done["conclusion"] = json!("success");
-        let notice = |event: &str| {
-            json!({"action":"completed","repository":{"full_name":"example/host"},
-            "workflow_run":{"event":event,"id":857,"run_attempt":1,"head_sha":running["headSha"]}})
-        };
-        let job = json!({"action":"completed","repository":{"full_name":"example/host"},
-            "workflow_job":{"run_id":857,"id":912,"head_sha":running["headSha"]}});
-        for wakeup in [notice(trigger), job] {
-            let host = Host::new(vec![run_view(&running), run_view(&done)]);
-            let frames = format!("{}\n{wakeup}\n", notice("push"));
-            let (exit, result) =
-                host.run_with_input(&["run-watch", "--run", "857"], frames.as_bytes(), false);
-            assert_eq!(exit, 0, "{result}");
-            assert_eq!(result["event_queries"], 1);
-            assert_eq!(
-                result["notification"]["event"],
-                if wakeup.get("workflow_job").is_some() {
-                    "workflow_job.completed"
-                } else {
-                    "workflow_run.completed"
-                }
-            );
-            assert_eq!(result["run"]["event"], trigger);
-        }
-    }
-}
-
-#[test]
-#[cfg(not(verus_keep_ghost))]
-fn push_run_checks_terminal_outcomes_commit_attempt_and_channel() {
+fn run_checks_terminal_outcomes_and_commit() {
     let initial = push_run();
     for (conclusion, exit) in [
         ("success", 0),
@@ -2080,45 +2020,6 @@ fn push_run_checks_terminal_outcomes_commit_attempt_and_channel() {
         "2222222222222222222222222222222222222222",
     ]);
     assert_eq!(stale.0, 4);
-    let host = Host::new(vec![run_view(&initial)]);
-    assert_eq!(host.run(&["run-watch", "--run", "857"]).0, 2);
-    let mut retry = initial.clone();
-    retry["attempt"] = json!(2);
-    let run_event = json!({"action":"requested","repository":{"full_name":"example/host"},
-        "workflow_run":{"event":"push","id":857,"run_attempt":2,"head_sha":initial["headSha"]}});
-    let host = Host::new(vec![run_view(&initial), run_view(&retry)]);
-    let (exit, result) = host.run_with_input(
-        &["run-watch", "--run", "857"],
-        format!("{run_event}\n").as_bytes(),
-        false,
-    );
-    assert_eq!(exit, 3, "{result}");
-    assert_eq!(result["run"]["attempt"], 2);
-    // A new notification cannot replace the original workflow or move its attempt backwards.
-    for (field, value) in [
-        ("workflowDatabaseId", json!(9999)),
-        ("event", json!("workflow_dispatch")),
-        ("headBranch", json!("other")),
-        ("headSha", json!("2222222222222222222222222222222222222222")),
-        ("attempt", json!(1)),
-    ] {
-        let mut wrong = retry.clone();
-        wrong[field] = value;
-        let host = Host::new(vec![run_view(&retry), run_view(&wrong)]);
-        let (exit, result) = host.run_with_input(
-            &["run-watch", "--run", "857"],
-            format!("{run_event}\n").as_bytes(),
-            false,
-        );
-        assert_eq!(exit, 2, "{result}");
-        assert_eq!(result["outcome"], "unknown");
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("fixed workflow identity")
-        );
-    }
     let mut inconsistent = initial.clone();
     inconsistent["conclusion"] = json!("success");
     let host = Host::new(vec![run_view(&inconsistent)]);

@@ -200,8 +200,9 @@
     {
       "id": "pr/run-watch",
       "title": "读取固定 GitHub Actions 运行与作业结果",
-      "behavior": "run-watch 接受仓库、运行 ID 和期望提交，从 GitHub 读取该次运行的实际事件类型、attempt、提交以及所有作业的终态。",
+      "behavior": "run-watch 按配置的仓库、运行 ID 和可选的期望提交查询一次 GitHub，返回当前 attempt 的事件类型、提交、运行状态和作业。",
       "acceptance": [
+        "运行中且提交匹配时，即使标准输入保持打开也立即返回 pending（退出 3），只调用一次 gh run view。",
         "对 workflow_run 事件和匹配提交，原运行及作业全部成功时返回 passed 并退出 0。",
         "使用真实 Linux x86_64 与 macOS arm64 发行件，按相同规则核对 push 与 pull_request 运行。"
       ],
