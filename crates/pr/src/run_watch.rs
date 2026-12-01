@@ -117,10 +117,13 @@ fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, Strin
     let raw = client.call(args, &[])?;
     let mut run: Run =
         serde_json::from_value(raw).map_err(|e| format!("invalid workflow run: {e}"))?;
-    let expected_url = format!(
+    let mut expected_url = format!(
         "https://github.com/{}/actions/runs/{id}",
         client.config.repository
     );
+    if let Some(number) = attempt {
+        expected_url.push_str(&format!("/attempts/{number}"));
+    }
     if !valid_run_header(
         id,
         run.database_id,

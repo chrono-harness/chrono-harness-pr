@@ -1972,6 +1972,7 @@ fn pending_run_waits_in_gh_and_reads_the_finished_attempt() {
     let run = push_run();
     for (conclusion, outcome, exit) in [("success", "passed", 0), ("failure", "failed", 1)] {
         let mut finished = run.clone();
+        finished["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/1");
         finished["status"] = json!("completed");
         finished["conclusion"] = json!(conclusion);
         finished["jobs"][0]["conclusion"] = json!(conclusion);
@@ -2042,11 +2043,16 @@ fn run_watch_failure_preserves_the_run_and_diagnostic() {
 #[cfg(not(verus_keep_ghost))]
 fn run_watch_requires_terminal_evidence_for_the_original_attempt() {
     let run = push_run();
-    let mut rerun = run.clone();
+    let mut pending = run.clone();
+    pending["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/1");
+    let mut rerun = pending.clone();
     rerun["attempt"] = json!(2);
     rerun["status"] = json!("completed");
     rerun["conclusion"] = json!("success");
-    for final_read in [&run, &rerun] {
+    let mut wrong_url = rerun.clone();
+    wrong_url["attempt"] = json!(1);
+    wrong_url["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/2");
+    for final_read in [&pending, &rerun, &wrong_url] {
         let host = Host::new(vec![
             run_view(&run),
             json!({"prefix":["run","watch"]}),
