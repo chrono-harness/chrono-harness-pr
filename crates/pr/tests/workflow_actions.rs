@@ -93,7 +93,11 @@ mod native {
             check_job(
                 &roadmap,
                 job,
-                &["actions/checkout", "actions/github-script"],
+                &[
+                    "actions/checkout",
+                    "chrono-harness/chrono-harness-host-release",
+                    "actions/github-script",
+                ],
             );
         }
     }

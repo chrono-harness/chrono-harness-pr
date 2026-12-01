@@ -83,7 +83,13 @@
         ".config/mise/conf.d/"
       ]
     },
-    "evidence_retention_days": 1
+    "evidence_retention_days": 1,
+    "component_actions": {
+      "detect": "$/.chrono-harness/ci/fixed-components",
+      "unit_pr": "$/.chrono-harness/ci/fixed-components",
+      "unit_linux_5fprocess_5fgroup": "$/.chrono-harness/ci/fixed-components",
+      "aggregate": "$/.chrono-harness/ci/fixed-components"
+    }
   },
   "actions_lock": ".github/workflows/actions.lock"
 }
