@@ -29,14 +29,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the release verifier
-        shell: bash
-        run: |
-          set -euo pipefail
-          directory=$(mktemp -d "$RUNNER_TEMP/release-tool.XXXXXXXX")
-          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.0-alpha.30/chrono-host-release-linux-x86_64?request=${directory##*/}" -o "$directory/chrono-host-release"
-          (cd "$directory" && echo "9ad5c65299b7cddbe467bf1319a38f7cb905e342f916ea247e67380051150a05  chrono-host-release" | sha256sum --check --status)
-          chmod 755 "$directory/chrono-host-release"
-          echo "$directory" >> "$GITHUB_PATH"
+        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        with:
+          add-to-path: 'true'
 
       - id: plan
         env:
@@ -132,14 +127,9 @@ jobs:
           artifact-ids: ${{ fromJSON(needs.build.outputs.linux).id }},${{ fromJSON(needs.build.outputs.macos).id }}
           merge-multiple: true
       - name: Install the release verifier
-        shell: bash
-        run: |
-          set -euo pipefail
-          directory=$(mktemp -d "$RUNNER_TEMP/release-tool.XXXXXXXX")
-          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.0-alpha.30/chrono-host-release-linux-x86_64?request=${directory##*/}" -o "$directory/chrono-host-release"
-          (cd "$directory" && echo "9ad5c65299b7cddbe467bf1319a38f7cb905e342f916ea247e67380051150a05  chrono-host-release" | sha256sum --check --status)
-          chmod 755 "$directory/chrono-host-release"
-          echo "$directory" >> "$GITHUB_PATH"
+        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        with:
+          add-to-path: 'true'
 
       - name: Verify and publish the selected release
         env:
@@ -152,6 +142,12 @@ jobs:
           BUILD_RECEIPTS: ${{ toJSON(needs.build.outputs) }}
           DIST: ${{ runner.temp }}/dist
         run: python3 .github/release/publish.py
+
+      - name: Install the release verifier for the stable Action publisher
+        if: needs.source.outputs.mode == 'stable'
+        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        with:
+          add-to-path: 'true'
 
       - name: Publish the stable install action for Dependabot
         if: needs.source.outputs.mode == 'stable'
@@ -167,10 +163,5 @@ jobs:
           git -C "$directory" init --quiet
           git -C "$directory" fetch --quiet --depth=1 https://github.com/chrono-harness/chrono-harness-copier.git "$COPIER_REVISION"
           git -C "$directory" -c advice.detachedHead=false checkout --quiet --detach "$COPIER_REVISION"
-          curl --fail --silent --show-error --location \
-            "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.14/chrono-host-release-linux-x86_64?request=${directory##*/}" \
-            --output "$directory/chrono-host-release"
-          (cd "$directory" && echo '88a9c99ffae4028a64275dea5aaba894fe3ce4f50010267aca89559b630d4183  chrono-host-release' | sha256sum --check --status)
-          chmod 755 "$directory/chrono-host-release"
-          PATH="$directory:$PATH" python3 "$directory/.github/release/publish_pin.py" \
+          python3 "$directory/.github/release/publish_pin.py" \
             --repository "$GITHUB_REPOSITORY" --source-sha "$SOURCE_SHA" --tag "$TAG"
