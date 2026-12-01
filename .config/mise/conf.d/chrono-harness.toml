@@ -149,8 +149,8 @@ macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-test-git
 version = "0.1.1"
 bin = "chrono-worktree"
 [tools."http:chrono-worktree".platforms]
-linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-worktree/releases/download/v0.1.1/chrono-worktree-linux-x86_64", checksum = "sha256:7e3f28d00b70eea4b350ff0f3158de5ccd66cc7ac0dba7dcc4081f97c71937de" }
-macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-worktree/releases/download/v0.1.1/chrono-worktree-macos-aarch64", checksum = "sha256:04359c6037db6ab13f9d439bafc58b8b553cce41109d49d8f1e0374701de3a11" }
+linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-worktree/releases/download/v0.1.1/chrono-worktree-linux-x86_64?download=1", checksum = "sha256:7e3f28d00b70eea4b350ff0f3158de5ccd66cc7ac0dba7dcc4081f97c71937de" }
+macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-worktree/releases/download/v0.1.1/chrono-worktree-macos-aarch64?download=1", checksum = "sha256:04359c6037db6ab13f9d439bafc58b8b553cce41109d49d8f1e0374701de3a11" }
 
 [tools]
 # Native Cargo uses the first version. The pinned Verus binary loads Rust 1.95.0.
