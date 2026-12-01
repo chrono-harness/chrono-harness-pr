@@ -1,4 +1,4 @@
-//! Read one GitHub Actions run and its jobs at the current attempt.
+//! Wait for a GitHub Actions run and report the observed attempt and jobs.
 #[cfg(verus_keep_ghost)]
 use super::super::{same_text, sha_format, valid_sha_text};
 #[cfg(not(verus_keep_ghost))]
@@ -100,18 +100,30 @@ struct Run {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn read(client: &mut Client, id: u64) -> Result<Run, String> {
-    let raw = client.call(vec![
-        "run".into(), "view".into(), id.to_string(), "--repo".into(),
-        client.config.repository.clone(), "--json".into(),
-        "databaseId,workflowDatabaseId,attempt,url,event,headBranch,headSha,status,conclusion,jobs".into(),
-    ], &[])?;
+fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, String> {
+    let mut args = vec![
+        "run".into(),
+        "view".into(),
+        id.to_string(),
+        "--repo".into(),
+        client.config.repository.clone(),
+        "--json".into(),
+        "databaseId,workflowDatabaseId,attempt,url,event,headBranch,headSha,status,conclusion,jobs"
+            .into(),
+    ];
+    if let Some(number) = attempt {
+        args.extend(["--attempt".into(), number.to_string()]);
+    }
+    let raw = client.call(args, &[])?;
     let mut run: Run =
         serde_json::from_value(raw).map_err(|e| format!("invalid workflow run: {e}"))?;
-    let expected_url = format!(
+    let mut expected_url = format!(
         "https://github.com/{}/actions/runs/{id}",
         client.config.repository
     );
+    if let Some(number) = attempt {
+        expected_url.push_str(&format!("/attempts/{number}"));
+    }
     if !valid_run_header(
         id,
         run.database_id,
@@ -122,7 +134,8 @@ fn read(client: &mut Client, id: u64) -> Result<Run, String> {
         &run.event,
         branch(&run.head_branch),
         &run.head_sha,
-    ) {
+    ) || attempt.is_some_and(|number| number != run.attempt)
+    {
         return Err("GitHub returned a different or invalid workflow run".into());
     }
     run.jobs.sort_by_key(|job| job.database_id);
@@ -133,18 +146,43 @@ fn read(client: &mut Client, id: u64) -> Result<Run, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn query(client: &mut Client, id: u64, expected: Option<&str>) -> Result<(), String> {
-    client.result["run_id"] = json!(id);
-    let run = read(client, id)?;
-    let head = expected.unwrap_or(&run.head_sha);
-    client.result["expected_head"] = json!(head);
+fn record(client: &mut Client, run: &Run, head: &str) -> Result<&'static str, String> {
     client.result["observed_head"] = json!(run.head_sha);
     client.result["run"] = json!(run);
-    client.result["outcome"] = json!(verified_snapshot::workflow_outcome(
-        &run.status,
-        &run.conclusion,
-        &run.head_sha,
-        head,
-    )?);
+    let outcome =
+        verified_snapshot::workflow_outcome(&run.status, &run.conclusion, &run.head_sha, head)?;
+    client.result["outcome"] = json!(outcome);
+    Ok(outcome)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn watch(client: &mut Client, id: u64, expected: Option<&str>) -> Result<(), String> {
+    client.result["run_id"] = json!(id);
+    let initial = read(client, id, None)?;
+    let head = expected.unwrap_or(&initial.head_sha);
+    client.result["expected_head"] = json!(head);
+    if record(client, &initial, head)? == "pending" {
+        client.call(
+            vec![
+                "run".into(),
+                "watch".into(),
+                id.to_string(),
+                "--repo".into(),
+                client.config.repository.clone(),
+                "--interval".into(),
+                client
+                    .config
+                    .watch_interval_seconds
+                    .unwrap_or(60)
+                    .to_string(),
+                "--compact".into(),
+            ],
+            &[],
+        )?;
+        let finished = read(client, id, Some(initial.attempt))?;
+        if record(client, &finished, head)? == "pending" {
+            return Err("gh run watch ended before GitHub confirmed completion".into());
+        }
+    }
     Ok(())
 }

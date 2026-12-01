@@ -427,11 +427,13 @@ impl Client {
         ]);
         let executable = which::which_in(&config.gh, env.get("PATH"), &root)
             .map_err(|e| format!("cannot resolve {}: {e}", config.gh))?;
-        let budget = Duration::from_secs(if args.command == "pr-watch" {
-            config.watch_timeout_seconds
-        } else {
-            config.api_timeout_seconds.saturating_mul(4)
-        });
+        let budget = Duration::from_secs(
+            if matches!(args.command.as_str(), "pr-watch" | "run-watch") {
+                config.watch_timeout_seconds
+            } else {
+                config.api_timeout_seconds.saturating_mul(4)
+            },
+        );
         let mut client = Self {
             root,
             config,
@@ -498,7 +500,12 @@ impl Client {
         if remaining.is_zero() {
             return Err("operation deadline reached; remote result remains unverified".into());
         }
-        let timeout = remaining.min(Duration::from_secs(self.config.api_timeout_seconds));
+        let watching_run = gh_process::is_run_watch(&argv);
+        let timeout = if watching_run {
+            remaining
+        } else {
+            remaining.min(Duration::from_secs(self.config.api_timeout_seconds))
+        };
         let creating =
             argv.first().is_some_and(|s| s == "pr") && argv.get(1).is_some_and(|s| s == "create");
         let deadline = Instant::now() + timeout;
@@ -522,10 +529,17 @@ impl Client {
         let argv = std::iter::once(&self.executable)
             .chain(argv.iter())
             .collect::<Vec<_>>();
-        self.result["receipts"].as_array_mut().unwrap().push(json!({
+        let mut receipt = json!({
             "argv":argv, "child_pid":process.child_pid, "exit_code":process.exit_code,"exit_signal":process.signal,
             "timed_out":process.timed_out,"failure":process.failure, "stdout_bytes":process.stdout,"stderr_bytes":process.stderr
-        }));
+        });
+        if watching_run {
+            receipt["stdout_discarded"] = json!(true);
+        }
+        self.result["receipts"]
+            .as_array_mut()
+            .unwrap()
+            .push(receipt);
         use verified_snapshot::CommandReply;
         match verified_snapshot::command_reply(
             process.failure,
@@ -550,7 +564,7 @@ impl Client {
                 )?;
                 Ok(json!(number))
             }
-            CommandReply::Json if merge => Ok(Value::Null),
+            CommandReply::Json if merge || watching_run => Ok(Value::Null),
             CommandReply::Json => snapshot::response(&process.stdout),
         }
     }
@@ -954,7 +968,7 @@ impl Client {
 
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         if args.command == "run-watch" {
-            return run_watch::query(
+            return run_watch::watch(
                 self,
                 args.run_id()?,
                 args.values.get("--head-sha").map(String::as_str),

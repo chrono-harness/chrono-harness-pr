@@ -76,6 +76,11 @@ pub(crate) struct Call {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) fn is_run_watch(args: &[String]) -> bool {
+    matches!(args, [command, action, ..] if command == "run" && action == "watch")
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn run(
     root: &Path,
     executable: &Path,
@@ -93,7 +98,11 @@ pub(crate) fn run(
         .env_extend(environment)
         .setpgid()
         .stdin(input.to_vec())
-        .stdout(Redirection::Pipe)
+        .stdout(if is_run_watch(args) {
+            Redirection::Null // gh repaints progress on stdout throughout the wait.
+        } else {
+            Redirection::Pipe
+        })
         .stderr(Redirection::Pipe)
         .start()?;
     let mut stdout = Stream {

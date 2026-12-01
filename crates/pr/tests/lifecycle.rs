@@ -1968,29 +1968,101 @@ fn run_view(value: &Value) -> Value {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn pending_run_returns_one_snapshot_with_stdin_open() {
+fn pending_run_waits_in_gh_and_reads_the_finished_attempt() {
     let run = push_run();
-    let host = Host::new(vec![run_view(&run)]);
-    let (exit, result) = host.run_with_input(&["run-watch", "--run", "857"], &[], true);
-    assert_eq!(exit, 3, "{result}");
-    assert_eq!(result["outcome"], "pending");
+    for (conclusion, outcome, exit) in [("success", "passed", 0), ("failure", "failed", 1)] {
+        let mut finished = run.clone();
+        finished["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/1");
+        finished["status"] = json!("completed");
+        finished["conclusion"] = json!(conclusion);
+        finished["jobs"][0]["conclusion"] = json!(conclusion);
+        finished["jobs"][0]["status"] = json!("completed");
+        let host = Host::new(vec![
+            run_view(&run),
+            json!({"prefix":["run","watch"],"sleep_ms":1200,
+                   "stdout":"progress".repeat(1000)}),
+            run_view(&finished),
+        ]);
+        let mut config: Value = serde_json::from_slice(
+            &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
+        )
+        .unwrap();
+        config["output_limit_bytes"] = json!(4096);
+        config["api_timeout_seconds"] = json!(1);
+        host.write_config(config);
+        let (actual, result) = host.run_with_input(&["run-watch", "--run", "857"], &[], true);
+        assert_eq!(actual, exit, "{result}");
+        assert_eq!(result["outcome"], outcome);
+        assert_eq!(result["run"], finished);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[1]["args"],
+            json!([
+                "run",
+                "watch",
+                "857",
+                "--repo",
+                "example/host",
+                "--interval",
+                "60",
+                "--compact"
+            ])
+        );
+        assert_eq!(result["receipts"][1]["stdout_discarded"], true);
+        assert!(
+            result["receipts"][2]["argv"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair == [json!("--attempt"), json!("1")])
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn run_watch_failure_preserves_the_run_and_diagnostic() {
+    let run = push_run();
+    let host = Host::new(vec![
+        run_view(&run),
+        json!({"prefix":["run","watch"],"stderr":"watch failed","exit":1}),
+    ]);
+    let (exit, result) = host.run(&["run-watch", "--run", "857"]);
+    assert_eq!(exit, 2);
+    assert_eq!(result["outcome"], "unknown");
     assert_eq!(result["run"], run);
-    assert_eq!(host.calls().len(), 1);
-    assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
     assert_eq!(
-        result["receipts"][0]["argv"].as_array().unwrap()[1..],
-        [
-            json!("run"),
-            json!("view"),
-            json!("857"),
-            json!("--repo"),
-            json!("example/host"),
-            json!("--json"),
-            json!(
-                "databaseId,workflowDatabaseId,attempt,url,event,headBranch,headSha,status,conclusion,jobs"
-            ),
-        ]
+        result["receipts"][1]["stderr_bytes"],
+        json!(b"watch failed")
     );
+    assert_eq!(host.calls().len(), 2);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn run_watch_requires_terminal_evidence_for_the_original_attempt() {
+    let run = push_run();
+    let mut pending = run.clone();
+    pending["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/1");
+    let mut rerun = pending.clone();
+    rerun["attempt"] = json!(2);
+    rerun["status"] = json!("completed");
+    rerun["conclusion"] = json!("success");
+    let mut wrong_url = rerun.clone();
+    wrong_url["attempt"] = json!(1);
+    wrong_url["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/2");
+    for final_read in [&pending, &rerun, &wrong_url] {
+        let host = Host::new(vec![
+            run_view(&run),
+            json!({"prefix":["run","watch"]}),
+            run_view(final_read),
+        ]);
+        let (exit, result) = host.run(&["run-watch", "--run", "857"]);
+        assert_eq!(exit, 2);
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(result["run"]["attempt"], 1);
+    }
 }
 
 #[test]
