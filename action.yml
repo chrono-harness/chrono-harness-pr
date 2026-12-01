@@ -1,5 +1,9 @@
 name: Install the pinned Chrono component
-description: Download the platform release recorded in this commit and verify its SHA-256.
+description: Download this component's platform assets and verify their SHA-256 digests.
+inputs:
+  add-to-path:
+    description: Make the verified command available on PATH in subsequent steps
+    default: 'false'
 outputs:
   executable:
     description: Verified binary path
@@ -14,6 +18,7 @@ runs:
       shell: bash
       env:
         COMPONENT_RECIPE: ${{ github.action_path }}/mise.toml
+        ADD_TO_PATH: ${{ inputs.add-to-path }}
       run: |
         set -euo pipefail
         case "$RUNNER_OS/$RUNNER_ARCH" in
@@ -21,12 +26,29 @@ runs:
           macOS/ARM64) platform=macos-arm64 ;;
           *) echo "Unsupported platform $RUNNER_OS/$RUNNER_ARCH" >&2; exit 2 ;;
         esac
-        tool='tools."http:chrono-pr"'
-        url=$(mise config get --file "$COMPONENT_RECIPE" "$tool.platforms.$platform.url")
-        checksum=$(mise config get --file "$COMPONENT_RECIPE" "$tool.platforms.$platform.checksum")
-        binary=$(mktemp -d "$RUNNER_TEMP/chrono-component.XXXXXXXX")/chrono-pr
-        curl --fail --silent --show-error --location "$url" --output "$binary"
-        actual=$(shasum -a 256 < "$binary")
-        test "sha256:${actual%% *}" = "$checksum"
-        chmod 755 "$binary"
+        values=$(python3 - "$COMPONENT_RECIPE" "$platform" <<'PYTHON'
+        import sys
+        import tomllib
+
+        with open(sys.argv[1], "rb") as recipe:
+            tools = tomllib.load(recipe)["tools"]
+        for tool in tools.values():
+            asset = tool["platforms"][sys.argv[2]]
+            print(tool["bin"], asset["url"], asset["checksum"], sep="\t")
+        PYTHON
+        )
+        install_dir=$(mktemp -d "$RUNNER_TEMP/chrono-component.XXXXXXXX")
+        while IFS=$'\t' read -r name url checksum; do
+          binary=$install_dir/$name
+          curl --disable --fail --silent --show-error --location --header 'Cache-Control: no-cache' \
+            "$url?request=${install_dir##*/}" --output "$binary"
+          actual=$(shasum -a 256 < "$binary")
+          test "sha256:${actual%% *}" = "$checksum"
+          chmod 755 "$binary"
+        done <<< "$values"
+        binary=$install_dir/chrono-pr
+        test -x "$binary"
+        if [[ "$ADD_TO_PATH" == true ]]; then
+          printf '%s\n' "${binary%/*}" >> "$GITHUB_PATH"
+        fi
         printf 'executable=%s\npin=%s\n' "$binary" "$COMPONENT_RECIPE" >> "$GITHUB_OUTPUT"
