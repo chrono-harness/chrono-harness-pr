@@ -68,7 +68,9 @@ gh run view 46544716462 --attempt 1 -R the-omega-institute/trureturing \
   --json status,conclusion,jobs --jq '{status, conclusion, jobs: [.jobs[] | {name, conclusion}]}'
 ```
 
-要在本仓脚本中同时核对提交，使用 `chrono-pr run-watch --run ID --head-sha SHA`。命令对配置的仓库调用一次 `gh run view`，以 `chrono-run-result/v1` 返回当前 attempt、提交、作业、步骤和查询回执。进行中的运行立即返回 `pending`（退出 3）。已完成时返回 `passed`（0）或 `failed`（1），提交不符返回 `stale`（4），读取失败或结果无效返回 `unknown`（2）。
+脚本或 LLM 可以调用一次 `chrono-pr run-watch --run ID --head-sha SHA` 等待 CI。命令先用 `gh run view` 核对提交。运行仍在进行时，它调用 `gh run watch` 阻塞等待，由 GitHub CLI 按 `watch_interval_seconds` 轮询（缺省 60 秒）。等待结束后按首次观察的 attempt 读取作业和步骤。已完成的运行在首次查询后直接返回。
+
+输出为 `chrono-run-result/v1`。成功返回 `passed`（退出 0），CI 失败返回 `failed`（1），提交不符返回 `stale`（4）。总时限由 `watch_timeout_seconds` 控制。超时、GitHub CLI 报错或无法确认终态时返回 `unknown`（2），附已有快照和查询回执。
 
 每次调用为 gh 建立专属进程组。启动器退出后，macOS 通过 kqueue、Linux 通过 pidfd 等候组内仍在工作的成员，包括已关闭标准流的成员。收到退出事件后重新核对组内成员，调用超时会取消原进程组。无法确认进程组已经结束时，该次请求返回 unknown。
 
