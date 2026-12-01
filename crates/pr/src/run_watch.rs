@@ -1,24 +1,20 @@
-//! A notification wakes a read of the original workflow run. Only GitHub's current
-//! run and job observations can settle the call.
+//! Read one GitHub Actions run and its jobs at the current attempt.
 #[cfg(verus_keep_ghost)]
 use super::super::{same_text, sha_format, valid_sha_text};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_snapshot::{same_text, valid_sha_text};
 #[cfg(not(verus_keep_ghost))]
-use crate::{Client, branch, notification::Frames, verified_snapshot};
+use crate::{Client, branch, verified_snapshot};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
-use serde_json::{Value, json};
+use serde_json::json;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
-#[cfg_attr(
-    not(verus_keep_ghost),
-    derive(Debug, Deserialize, Serialize, PartialEq, Eq)
-)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Deserialize, Serialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(rename_all = "camelCase"))]
 struct Step {
     number: u64,
@@ -27,10 +23,7 @@ struct Step {
     conclusion: String,
 }
 
-#[cfg_attr(
-    not(verus_keep_ghost),
-    derive(Debug, Deserialize, Serialize, PartialEq, Eq)
-)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Deserialize, Serialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(rename_all = "camelCase"))]
 pub(crate) struct Job {
     database_id: u64,
@@ -91,7 +84,7 @@ pub(crate) fn valid_job_ids(jobs: &[Job]) -> (valid: bool)
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Run {
     database_id: u64,
@@ -140,117 +133,18 @@ fn read(client: &mut Client, id: u64) -> Result<Run, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn notification(repo: &str, run: &Run, body: &Value) -> Option<Value> {
-    use verified_snapshot::{RunNotice, run_notice_matches};
-
-    let repository = body.pointer("/repository/full_name")?.as_str()?;
-    let action = body.get("action")?.as_str()?;
-    let (record, run_id, notice, job_id) = if let Some(item) = body.get("workflow_run") {
-        (
-            item,
-            item["id"].as_u64()?,
-            RunNotice::Run {
-                event: item["event"].as_str()?,
-            },
-            None,
-        )
-    } else {
-        let job = body.get("workflow_job")?;
-        let id = job["id"].as_u64()?;
-        (
-            job,
-            job["run_id"].as_u64()?,
-            RunNotice::Job { id },
-            Some(id),
-        )
-    };
-    let attempt = match record.get("run_attempt") {
-        Some(value) => Some(value.as_u64()?),
-        None => None,
-    };
-    if !run_notice_matches(
-        repository,
-        repo,
-        run_id,
-        run.database_id,
-        record["head_sha"].as_str()?,
-        &run.head_sha,
-        &run.event,
-        attempt,
-        run.attempt,
-        action,
-        notice,
-    ) {
-        return None;
-    }
-    Some(match job_id {
-        Some(id) => json!({"event":format!("workflow_job.{action}"),"run_id":run_id,"job_id":id}),
-        None => json!({"event":format!("workflow_run.{action}"),"run_id":run_id}),
-    })
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn outcome(run: &Run, expected: &str, changed: bool) -> Result<&'static str, String> {
-    verified_snapshot::workflow_outcome(
+pub(crate) fn query(client: &mut Client, id: u64, expected: Option<&str>) -> Result<(), String> {
+    client.result["run_id"] = json!(id);
+    let run = read(client, id)?;
+    let head = expected.unwrap_or(&run.head_sha);
+    client.result["expected_head"] = json!(head);
+    client.result["observed_head"] = json!(run.head_sha);
+    client.result["run"] = json!(run);
+    client.result["outcome"] = json!(verified_snapshot::workflow_outcome(
         &run.status,
         &run.conclusion,
         &run.head_sha,
-        expected,
-        changed,
-    )
-    .map_err(str::to_owned)
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(crate) fn watch(client: &mut Client, id: u64, expected: Option<&str>) -> Result<(), String> {
-    client.result["run_id"] = json!(id);
-    let first = read(client, id)?;
-    let head = expected.unwrap_or(&first.head_sha);
-    client.result["expected_head"] = json!(head);
-    client.result["observed_head"] = json!(first.head_sha);
-    client.result["run"] = json!(first);
-    let initial = outcome(&first, head, false)?;
-    if initial != "pending" {
-        client.result["outcome"] = json!(initial);
-        return Ok(());
-    }
-    let mut frames = Frames::stdin(
-        client.started + client.budget,
-        client.config.output_limit_bytes,
-    )?;
-    let mut reads = 0u64;
-    loop {
-        let body = frames.next(&mut client.result)?;
-        let Some(event) = notification(&client.config.repository, &first, &body) else {
-            continue;
-        };
-        let receipts = client.result["receipts"].as_array_mut().unwrap();
-        receipts.truncate(1);
-        reads += 1;
-        client.result["event_queries"] = json!(reads);
-        client.result["notification"] = event;
-        let now = read(client, id)?;
-        if !verified_snapshot::same_workflow_attempt(
-            first.workflow_database_id,
-            now.workflow_database_id,
-            &first.event,
-            &now.event,
-            &first.head_sha,
-            &now.head_sha,
-            &first.head_branch,
-            &now.head_branch,
-            first.attempt,
-            now.attempt,
-        ) {
-            return Err(
-                "fixed workflow identity changed or GitHub returned an older attempt".into(),
-            );
-        }
-        let state = outcome(&now, head, now != first)?;
-        if state != "pending" {
-            client.result["run"] = json!(now);
-            client.result["outcome"] = json!(state);
-            return Ok(());
-        }
-    }
+        head,
+    )?);
+    Ok(())
 }

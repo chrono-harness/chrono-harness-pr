@@ -427,13 +427,11 @@ impl Client {
         ]);
         let executable = which::which_in(&config.gh, env.get("PATH"), &root)
             .map_err(|e| format!("cannot resolve {}: {e}", config.gh))?;
-        let budget = Duration::from_secs(
-            if matches!(args.command.as_str(), "pr-watch" | "run-watch") {
-                config.watch_timeout_seconds
-            } else {
-                config.api_timeout_seconds.saturating_mul(4)
-            },
-        );
+        let budget = Duration::from_secs(if args.command == "pr-watch" {
+            config.watch_timeout_seconds
+        } else {
+            config.api_timeout_seconds.saturating_mul(4)
+        });
         let mut client = Self {
             root,
             config,
@@ -956,7 +954,7 @@ impl Client {
 
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         if args.command == "run-watch" {
-            return run_watch::watch(
+            return run_watch::query(
                 self,
                 args.run_id()?,
                 args.values.get("--head-sha").map(String::as_str),

@@ -48,7 +48,7 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 主检出的维护执行者可调用 `mise exec -- chrono-pr pr-reminders`，在本地读取提醒并删除过期行。检查原件的窗口和维护入口见[开发机检查原件](.chrono-harness/USAGE.md)。
 
-`pr-watch` 先查询 GitHub 上的目标 PR、head、base 与合并状态。固定 head 上已有冲突时直接返回 `conflict`（退出 1）。必需检查仍在运行时，向标准输入逐行发送原始 GitHub webhook JSON。支持 `workflow_run.completed`、`pull_request.closed`、`pull_request.synchronize` 和 head 或 base 分支的 `push`。来自 fork 的 head 推送需要该 fork 的事件通道，目标仓的 synchronize 事件也可唤醒。无关仓库、无关分支或旧提交的事件会被略过。命令在匹配事件到达后重新读取 PR；head 已变返回 `stale`（退出 4），base 已变且确认冲突返回 `conflict`，base 已变且合并状态仍待计算时返回 `changed`（退出 3）。JSON 的 `observed_base`、`observed_head`、`head_repository` 和 `mergeable` 给出 GitHub 本次观察值。通知通道关闭、超时或查询失败时返回 `unknown`。等待通知的单调时钟到期时，`pr-watch` 和 `run-watch` 的 JSON 含 `notification_deadline_reached: true`。初始查询超时、通道关闭或回读失败时该字段缺省。
+`pr-watch` 先查询 GitHub 上的目标 PR、head、base 与合并状态。固定 head 上已有冲突时直接返回 `conflict`（退出 1）。必需检查仍在运行时，向标准输入逐行发送原始 GitHub webhook JSON。支持 `workflow_run.completed`、`pull_request.closed`、`pull_request.synchronize` 和 head 或 base 分支的 `push`。来自 fork 的 head 推送需要该 fork 的事件通道，目标仓的 synchronize 事件也可唤醒。无关仓库、无关分支或旧提交的事件会被略过。命令在匹配事件到达后重新读取 PR；head 已变返回 `stale`（退出 4），base 已变且确认冲突返回 `conflict`，base 已变且合并状态仍待计算时返回 `changed`（退出 3）。JSON 的 `observed_base`、`observed_head`、`head_repository` 和 `mergeable` 给出 GitHub 本次观察值。通知通道关闭、超时或查询失败时返回 `unknown`。等待通知的单调时钟到期时，`pr-watch` 的 JSON 含 `notification_deadline_reached: true`。初始查询超时、通道关闭或回读失败时该字段缺省。
 
 `--protected-receipt` 从指定受保护分支读取必需检查，持续消费通知，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查或通知输入关闭返回 69，已观察到待定检查后到达通知截止时间返回 124。
 
@@ -59,17 +59,16 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 旧预览版 v0.1.0-alpha.1 使用 v2 配置与操作账本。升级时将配置改为 v3，删除 `state_directory`、`state_producer`，重新查询指定 PR。旧预览版及其原校验文件仍可从对应标签取得。
 
-### 等待 GitHub Actions 运行进展
+### 在本地查看 GitHub Actions 运行结果
 
-用 GitHub Actions 运行页面中的数字 ID 启动一次等待。可用 `--head-sha SHA` 同时核对本次运行的提交。
+从 Actions 运行页面取得 run ID。要核对某一次执行，给 GitHub CLI 指定仓库、run ID 和 attempt。以下示例用 Actions 读取权限查询运行及各作业的结论。
 
 ```sh
-chrono-pr run-watch --run 857 --head-sha "$head_sha" < github-events.jsonl
+gh run view 46544716462 --attempt 1 -R the-omega-institute/trureturing \
+  --json status,conclusion,jobs --jq '{status, conclusion, jobs: [.jobs[] | {name, conclusion}]}'
 ```
 
-调用方先接入已有的 GitHub 通知流，以每行一个原始 JSON 正文向 stdin 送入 `workflow_run` 和 `workflow_job` 事件。客户端先读取指定 run 的原始触发事件、工作流 ID、分支和提交。支持 push、pull_request、workflow_dispatch、workflow_run、schedule 等有有效 head 分支和提交的运行。已经完成时直接返回，进行中时阻塞，workflow_run 通知必须与原始触发事件相同。workflow_job 按仓库、run ID、提交、作业 ID 和可用的 attempt 匹配。客户端收到匹配通知后回读原 run 并再次核对其身份。当前 attempt、运行状态、作业或步骤的观察发生变化即返回。无关、重复且未造成新观察的事件继续等待。GitHub 提供作业级通知，步骤进展在这些通知触发回读时可见。
-
-输出 `chrono-run-result/v1` 包含 run ID、提交、attempt、作业、步骤及原始查询回执。`changed`（3）表示本次等待已经取得进展，CI 可以仍在运行；需要下一次变化时，用同一 run ID 再次调用并连接仍在接收事件的通道。`passed`（0）与 `failed`（1）给出 CI 的终态，`stale`（4）表示所给 SHA 不同。通道丢失或期限届满返回 `unknown`（2）。
+要在本仓脚本中同时核对提交，使用 `chrono-pr run-watch --run ID --head-sha SHA`。命令对配置的仓库调用一次 `gh run view`，以 `chrono-run-result/v1` 返回当前 attempt、提交、作业、步骤和查询回执。进行中的运行立即返回 `pending`（退出 3）。已完成时返回 `passed`（0）或 `failed`（1），提交不符返回 `stale`（4），读取失败或结果无效返回 `unknown`（2）。
 
 每次调用为 gh 建立专属进程组。启动器退出后，macOS 通过 kqueue、Linux 通过 pidfd 等候组内仍在工作的成员，包括已关闭标准流的成员。收到退出事件后重新核对组内成员，调用超时会取消原进程组。无法确认进程组已经结束时，该次请求返回 unknown。
 
