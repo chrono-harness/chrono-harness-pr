@@ -77,6 +77,7 @@ mod native {
                     base: "dev".into(),
                     gh: "chrono-pr-test-gh".into(),
                     gh_app: None,
+                    worktree_origin: None,
                     required_checks: vec!["check".into()],
                     api_timeout_seconds: 5,
                     watch_timeout_seconds: 10,

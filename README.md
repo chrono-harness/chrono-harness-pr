@@ -40,6 +40,19 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 `pr-open --message-file FILE` 读取首行作为标题，允许标题后用一个空行分隔正文。正文中后续空行和行尾按原字节提交。与 `--resolve-head` 搭配时，用远端分支首次回读的提交绑定本次操作。
 
+需要在 CI 采用本地工作树来源的宿主，在 `.chrono-harness/pr.json` 增加以下可选字段。选择支持 `worktree-origin` 子命令的 `chrono-ci`，并登记本地检查生成的上下文路径。
+
+```json
+{
+  "worktree_origin": {
+    "program": "chrono-ci",
+    "context": ".chrono-harness/state/local/context.json"
+  }
+}
+```
+
+仅当 `pr-open` 需要创建 PR 时，它才从工作树根运行 `PROGRAM worktree-origin --context PATH`。相对路径以工作树为准，裸程序名通过 `PATH` 查找。程序使用 `api_timeout_seconds` 和 `output_limit_bytes`，仅继承 `PATH`。`pr-open` 核对来源行中的分支与 `--head` 的分支部分一致，然后将来源行和一个空行放到正文前面。两种消息输入都保留正文与末尾的 agent 记录。程序无法运行、返回失败或输出无效时，创建在调用 GitHub 前终止，结果为 `unknown`，已启动程序的原始回执随 JSON 返回。已有匹配 PR 直接复用。省略此字段的宿主按原样提交正文。
+
 `pr-status --base BRANCH` 将本次查询绑定到指定目标分支，继续使用配置中的必需检查列表。用于其他分支时，先确认这组检查适用于该分支。分支不符返回 unknown（2），head 变化返回 stale（4）。不传此参数时使用配置的 base。
 
 `pr-open` 支持 `--draft`，复用已有匹配的 PR。显式传入 `--auto-merge` 时，CLI 在核对打开的 PR 及 head 后，对非草稿调用 GitHub 的自动合并接口并绑定该提交。成功请求写入 `auto_merge_requested: true`；实际合并从 GitHub 回读。通过 `--head OWNER:BRANCH` 指定同名仓库的 fork，按该来源仓解析分支与提交，并在目标仓查找、创建与回读 PR。创建得到有效编号后即保存提醒，回读失败也可按编号重新查询。远端命令的标准输出为 `chrono-pr-result/v3` JSON，含提交、检查、合并身份及实际子进程的 argv、退出状态和有界输出字节。收到信号时，进程回执的 `exit_signal` 记录实际信号，`exit_code` 为 `null`。命令退出码分别为 0（成功）、1（检查失败或关闭）、2（错误或未知）、3（待定）、4（提交已变化）。如出现 `reminder_error`，远端结果仍可使用，本次本地提醒更新失败。
