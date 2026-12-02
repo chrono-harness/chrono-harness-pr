@@ -100,12 +100,14 @@
         "建单、查询和等待在固定 head 确认合并冲突时立即退出 1，保留 PR 身份，停止自动合并请求和后续等待。仅当本次命令显式指定 --allow-conflict 时继续按必需检查处理，保留冲突观察，CI 失败仍退出 1。",
         "显式 base 与 GitHub 返回的分支失配时为 unknown。目标分支匹配时仍按宿主登记的必需检查和调用方指定的 head 判定。",
         "stdout 的版本化 JSON 包含仓库、期望与实际提交、逐项检查和进程回执。能分别识别创建成功、检查通过与合并。",
-        "受保护的 pr-watch 和 ready pr-open 可显式用 --subscribe 等待。首次读到 pending 时创建本调用的 GitHub CLI webhook，连接并激活后再次读取固定 PR 和 head，收到匹配通知再回读。命令在时限内等待 API、通知和 DNS，关闭本调用的 hook。缺凭据、通道中断或清理失败返回 69；已观察到 pending 后等到通知截止且清理成功时返回 124。"
+        "受保护的 pr-watch 和 ready pr-open 可显式用 --subscribe 等待。首次读到 pending 时创建本调用的 GitHub CLI webhook，连接并激活后再次读取固定 PR 和 head，收到匹配通知再回读。命令在时限内等待 API、通知和 DNS，关闭本调用的 hook。缺凭据、通道中断或清理失败返回 69；已观察到 pending 后等到通知截止且清理成功时返回 124。",
+        "配置 worktree_origin 的宿主创建 PR 时，调用登记的 chrono-ci 兼容程序，从指定本地上下文取得一行来源记录。来源分支须匹配请求的 head 分支。两种消息输入都在原正文前加同一来源行并保留末尾的 agent 记录。输入或程序失败时终止创建并保留已有回执。复用已有 PR 时跳过来源程序，省略配置的宿主按原样提交正文。"
       ],
       "details": "pr-watch 先读取同一 PR 和提交，在 pending 时读取 stdin 的 GitHub 事件，仅在匹配事件到达后回读。可选 --until-terminal 在回读仍为 pending 时保留同一事件读取器与截止时间，继续等待终态。缺省模式报告检查或分支进展。等待通知到期时结果含 notification_deadline_reached=true。通道中断、查询失败或超时均返回 unknown 并保留相应诊断。创建或回读失败时保存回执，再次调用先查询已有 PR。工具使用现有 gh 凭据，推送、合并、落地核验属于调用方。",
       "requires": [],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/131"
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/131",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/155"
       ]
     },
     {

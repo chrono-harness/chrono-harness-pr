@@ -165,6 +165,12 @@ impl Host {
         )
         .unwrap();
     }
+    fn worktree_origin(&self, program: &str, context: &str) {
+        let path = self.root.path().join(".chrono-harness/pr.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        config["worktree_origin"] = json!({"program": program, "context": context});
+        self.write_config(config);
+    }
     fn run(&self, args: &[&str]) -> (i32, Value) {
         self.run_with_input(args, &[], false)
     }
@@ -1451,6 +1457,165 @@ fn opens_from_one_message_and_binds_its_first_remote_observation() {
         assert_eq!(invalid.run(&mixed).0, 2);
     }
     assert!(invalid.calls().is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+const ORIGIN_CONTEXT: &str = ".chrono-harness/state/local/native context.json";
+
+#[cfg(not(verus_keep_ghost))]
+fn origin_line(branch: &str) -> String {
+    format!(
+        r#"<!-- chrono-ci-worktree-origin/v1 {{"branch_ref":"{branch}","branch_started_at":"2026-12-02T10:11:12Z","fork_point":"{OTHER}","source_head":"{HEAD}","run_kind":"integration","source_context_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}} -->"#
+    )
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn opted_in_open_prepends_the_same_origin_to_both_message_modes() {
+    let branch = "integration/change";
+    let title = "literal title 中文";
+    let line = origin_line(branch);
+    let body = concat!(
+        "\nReview this.\r\n\r\n",
+        "<!-- chrono-agent:v4 event=aa56cea0-a549-4f54-bc63-76c3002a9fef parent=- task=d4cfb0be-c054-4e94-bfd8-51909df40ef2 -->\n",
+        "**Agent** `codex/root` · **session** `00135bdd-b458-4bd3-aa80-2480e2526ff2` · **model** `unknown` · **action** `pr` · **state** `started` · **target** `self`\n",
+        "<!-- /chrono-agent:v4 event=aa56cea0-a549-4f54-bc63-76c3002a9fef -->"
+    );
+    for message_file in [false, true] {
+        let resolved = api(json!({
+            "data":{"repository":{"nameWithOwner":"contributor/host","ref":{"target":{"oid":HEAD}}}}
+        }));
+        let mut readback = snapshot();
+        readback["data"]["repository"]["pullRequest"]["headRepository"]["nameWithOwner"] =
+            json!("contributor/host");
+        let host = Host::new(vec![
+            resolved,
+            list(json!([])),
+            json!({"prefix":["worktree-origin","--context"],"stdin":"","stdout":format!("{line}\n"),"credential":"native"}),
+            json!({"prefix":["pr","create"],"stdin":format!("{line}\n\n{body}"),"stdout":"https://github.com/example/host/pull/42\n"}),
+            api(readback),
+        ]);
+        let root = host.root.path();
+        fs::create_dir_all(root.join(ORIGIN_CONTEXT).parent().unwrap()).unwrap();
+        fs::write(root.join(ORIGIN_CONTEXT), "{}").unwrap();
+        host.worktree_origin(env!("CARGO_BIN_EXE_chrono-pr-test-gh"), ORIGIN_CONTEXT);
+        let mut args = vec!["pr-open", "--head", "contributor:integration/change"];
+        if message_file {
+            fs::write(root.join("message.md"), format!("{title}\r\n\n{body}")).unwrap();
+            args.extend(["--resolve-head", "--message-file", "message.md"]);
+        } else {
+            fs::write(root.join("body.md"), body).unwrap();
+            args.extend([
+                "--head-sha",
+                HEAD,
+                "--title",
+                title,
+                "--body-file",
+                "body.md",
+            ]);
+        }
+        let (code, result) = host.run(&args);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "opened");
+        let calls = host.calls();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(
+            calls[2]["args"],
+            json!(["worktree-origin", "--context", ORIGIN_CONTEXT])
+        );
+        assert!(
+            calls[3]["args"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|args| { args == [json!("--title"), json!(title)] })
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn opted_in_reuse_does_not_require_the_origin_producer_or_context() {
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(snapshot()),
+    ]);
+    host.worktree_origin("./absent-producer", ORIGIN_CONTEXT);
+    let (code, result) = host.run(&open_args());
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["outcome"], "existing");
+    assert_eq!(host.calls().len(), 3);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn invalid_worktree_origin_stops_before_create_and_retains_process_output() {
+    let other_branch = format!("{}\n", origin_line("integration/other"));
+    let two_lines = format!("{0}\n{0}\n", origin_line("integration/change"));
+    let cases = [
+        (
+            "",
+            "read local worktree context: file not found\n",
+            1,
+            "exited 1",
+        ),
+        ("", "", 0, "invalid worktree origin header"),
+        (
+            "<!-- chrono-ci-worktree-origin/v1 {} -->\n",
+            "",
+            0,
+            "invalid worktree origin header",
+        ),
+        (&two_lines, "", 0, "invalid worktree origin header"),
+        (&other_branch, "", 0, "does not match"),
+    ];
+    for (out, err, exit, expected) in cases {
+        let host = Host::new(vec![
+            resolve(),
+            list(json!([])),
+            json!({"prefix":["worktree-origin","--context"],"stdout":out,"stderr":err,"exit":exit}),
+            json!({"prefix":["pr","create"],"stdout":"unexpected create"}),
+        ]);
+        host.worktree_origin(env!("CARGO_BIN_EXE_chrono-pr-test-gh"), ORIGIN_CONTEXT);
+        let (code, result) = host.run(&open_args());
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert!(
+            result["error"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+        assert_eq!(host.calls().len(), 3);
+        assert_eq!(
+            host.calls()[2]["args"],
+            json!(["worktree-origin", "--context", ORIGIN_CONTEXT])
+        );
+        let receipt = &result["receipts"][2];
+        assert_eq!(receipt["exit_code"], exit);
+        assert_eq!(receipt["stdout_bytes"], json!(out.as_bytes()));
+        assert_eq!(receipt["stderr_bytes"], json!(err.as_bytes()));
+        assert!(result["pr"].is_null());
+        assert!(
+            !host
+                .root
+                .path()
+                .join(".chrono-harness/pr-reminders.sqlite3")
+                .exists()
+        );
+    }
+
+    let host = Host::new(vec![resolve(), list(json!([]))]);
+    host.worktree_origin("./absent-producer", ORIGIN_CONTEXT);
+    let (code, result) = host.run(&open_args());
+    assert_eq!(code, 2, "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("absent-producer"),
+        "{result}"
+    );
+    assert_eq!(host.calls().len(), 2);
 }
 
 #[test]

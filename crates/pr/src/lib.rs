@@ -47,11 +47,20 @@ struct Config {
     base: String,
     gh: String,
     gh_app: Option<String>,
+    worktree_origin: Option<WorktreeOriginConfig>,
     required_checks: Vec<String>,
     api_timeout_seconds: u64,
     watch_timeout_seconds: u64,
     watch_interval_seconds: Option<u64>,
     output_limit_bytes: usize,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorktreeOriginConfig {
+    program: String,
+    context: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -351,6 +360,47 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn process_receipt(executable: &Path, argv: &[String], process: &gh_process::Call) -> Value {
+    let executable = executable.to_string_lossy();
+    let argv = std::iter::once(executable.as_ref())
+        .chain(argv.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    json!({
+        "argv":argv, "child_pid":process.child_pid, "exit_code":process.exit_code,"exit_signal":process.signal,
+        "timed_out":process.timed_out,"failure":process.failure, "stdout_bytes":process.stdout,"stderr_bytes":process.stderr
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn worktree_origin_line<'a>(bytes: &'a [u8], branch: &str) -> Result<&'a str, String> {
+    #[derive(Deserialize)]
+    struct OriginBranch {
+        branch_ref: String,
+    }
+
+    let invalid = "invalid worktree origin header; see original receipt";
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid)?;
+    let mut lines = text.lines();
+    let line = lines.next().ok_or(invalid)?;
+    if lines.next().is_some() {
+        return Err(invalid.into());
+    }
+    let payload = line
+        .strip_prefix("<!-- chrono-ci-worktree-origin/v1 ")
+        .and_then(|value| value.strip_suffix(" -->"))
+        .filter(|value| value.starts_with('{') && !value.contains(['<', '>', '\r']))
+        .ok_or(invalid)?;
+    let origin: OriginBranch = serde_json::from_str(payload).map_err(|_| invalid)?;
+    if origin.branch_ref != branch {
+        return Err(format!(
+            "worktree origin branch {:?} does not match requested branch {branch:?}",
+            origin.branch_ref
+        ));
+    }
+    Ok(line)
+}
+
+#[cfg(not(verus_keep_ghost))]
 struct Client {
     root: PathBuf,
     config: Config,
@@ -455,8 +505,8 @@ impl Client {
             budget,
             result,
         };
-        if let Err(err) = reminders::expire(&client.root) {
-            client.result["reminder_error"] = json!(err.to_string());
+        if args.command != "pr-open" || client.config.worktree_origin.is_none() {
+            client.expire_reminders();
         }
         client.result["repository"] = json!(client.config.repository);
         client.result["base"] = json!(client.config.base);
@@ -538,13 +588,7 @@ impl Client {
         .map_err(|err| format!("gh process: {err}"))?;
         let merge = argv.first().map(String::as_str) == Some("pr")
             && argv.get(1).map(String::as_str) == Some("merge");
-        let argv = std::iter::once(&self.executable)
-            .chain(argv.iter())
-            .collect::<Vec<_>>();
-        let mut receipt = json!({
-            "argv":argv, "child_pid":process.child_pid, "exit_code":process.exit_code,"exit_signal":process.signal,
-            "timed_out":process.timed_out,"failure":process.failure, "stdout_bytes":process.stdout,"stderr_bytes":process.stderr
-        });
+        let mut receipt = process_receipt(Path::new(&self.executable), &argv, &process);
         if watching_run {
             receipt["stdout_discarded"] = json!(true);
         }
@@ -578,6 +622,12 @@ impl Client {
             }
             CommandReply::Json if merge || watching_run => Ok(Value::Null),
             CommandReply::Json => snapshot::response(&process.stdout),
+        }
+    }
+
+    fn expire_reminders(&mut self) {
+        if let Err(err) = reminders::expire(&self.root) {
+            self.result["reminder_error"] = json!(err.to_string());
         }
     }
 
@@ -689,6 +739,78 @@ impl Client {
         Ok((title, body))
     }
 
+    fn creation_body(&mut self, branch: &str, body: String) -> Result<String, String> {
+        let Some(config) = &self.config.worktree_origin else {
+            return Ok(body);
+        };
+        if [&config.program, &config.context]
+            .iter()
+            .any(|value| value.trim().is_empty() || value.contains('\0'))
+        {
+            return Err("worktree_origin requires a program and a context path".into());
+        }
+        let path = self.env.get("PATH");
+        let executable = which::which_in(&config.program, path, &self.root).map_err(|err| {
+            format!(
+                "cannot resolve worktree origin program {}: {err}",
+                config.program
+            )
+        })?;
+        let argv = vec![
+            "worktree-origin".into(),
+            "--context".into(),
+            config.context.clone(),
+        ];
+        let env = path
+            .map(|value| ("PATH".to_owned(), value.clone()))
+            .into_iter()
+            .collect();
+        let remaining = self.budget.saturating_sub(self.started.elapsed());
+        if remaining.is_zero() {
+            return Err("operation deadline reached before worktree origin production".into());
+        }
+        let process = gh_process::run(
+            &self.root,
+            &executable,
+            &argv,
+            &env,
+            &[],
+            remaining.min(Duration::from_secs(self.config.api_timeout_seconds)),
+            self.config.output_limit_bytes,
+        )
+        .map_err(|err| format!("worktree origin process: {err}"))?;
+        self.result["receipts"]
+            .as_array_mut()
+            .unwrap()
+            .push(process_receipt(&executable, &argv, &process));
+        if let Some(failure) = process.failure {
+            return Err(format!(
+                "worktree origin process: {failure}; see original receipt"
+            ));
+        }
+        match (process.exit_code, process.signal) {
+            (Some(0), None) => {}
+            (Some(code), _) => {
+                return Err(format!(
+                    "worktree origin process exited {code}; see original receipt"
+                ));
+            }
+            (_, Some(signal)) => {
+                return Err(format!(
+                    "worktree origin process terminated by signal {signal}; see original receipt"
+                ));
+            }
+            _ => {
+                return Err(
+                    "worktree origin process ended without an exit status; see original receipt"
+                        .into(),
+                );
+            }
+        }
+        let line = worktree_origin_line(&process.stdout, branch)?;
+        Ok(format!("{line}\n\n{body}"))
+    }
+
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -751,8 +873,16 @@ impl Client {
             items.push(item);
         }
         let first_number = items.first().and_then(|item| item["number"].as_u64());
-        let (number, outcome) = match verified_snapshot::open_candidate(items.len(), first_number)?
-        {
+        let candidate = verified_snapshot::open_candidate(items.len(), first_number)?;
+        let body = if matches!(candidate, verified_snapshot::OpenCandidate::Create) {
+            self.creation_body(branch, body)?
+        } else {
+            body
+        };
+        if self.config.worktree_origin.is_some() {
+            self.expire_reminders();
+        }
+        let (number, outcome) = match candidate {
             verified_snapshot::OpenCandidate::Create => {
                 let mut argv = vec![
                     "pr".into(),
