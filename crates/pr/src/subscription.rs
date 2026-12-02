@@ -151,8 +151,9 @@ mod native {
             } else {
                 args.get(2).map(String::as_str).unwrap_or("api")
             };
-            let status = serde_json::from_slice::<Value>(&data.stdout)
-                .ok()
+            let response = serde_json::from_slice::<Value>(&data.stdout).ok();
+            let status = response
+                .as_ref()
                 .and_then(|r| r["status"].as_str()?.parse::<u16>().ok());
             if super::already_removed_hook(
                 operation == "DELETE",
@@ -162,9 +163,26 @@ mod native {
             ) {
                 return Ok(Vec::new());
             }
-            return Err(format!(
-                "subscription {operation} unavailable (HTTP {status:?})"
-            ));
+            let mut message = format!("subscription {operation} unavailable (HTTP {status:?})");
+            if status == Some(422) {
+                // A hook error may echo its secret or WebSocket URL. Only publish
+                // recognized GitHub validation fields and codes, never their values.
+                if let Some(errors) = response.as_ref().and_then(|r| r["errors"].as_array()) {
+                    for error in errors {
+                        if let (
+                            Some(field @ ("active" | "name" | "events" | "config" | "url")),
+                            Some(
+                                code @ ("missing" | "missing_field" | "invalid" | "already_exists"
+                                | "unprocessable" | "custom"),
+                            ),
+                        ) = (error["field"].as_str(), error["code"].as_str())
+                        {
+                            message.push_str(&format!("; {field}: {code}"));
+                        }
+                    }
+                }
+            }
+            return Err(message);
         }
         Ok(data.stdout)
     }
@@ -326,7 +344,7 @@ mod native {
             return Err("no GitHub notification credential".into());
         }
         let body = json!({"name":"cli","active":false,"events":["workflow_run","pull_request","push"],
-                    "config":{"content_type":"json","insecure_ssl":"0","secret":secret}});
+                    "config":{"url":"","content_type":"json","insecure_ssl":"0","secret":secret}});
         let args = [
             "api".into(),
             "-X".into(),
@@ -373,10 +391,15 @@ mod native {
                 "-X".into(),
                 "PATCH".into(),
                 item.clone(),
-                "-F".into(),
-                "active=true".into(),
+                "--input".into(),
+                "-".into(),
             ];
-            let activated = snapshot::response(&private_call(client, &args, &[], bound()?)?)?;
+            let activated = snapshot::response(&private_call(
+                client,
+                &args,
+                br#"{"active":true}"#,
+                bound()?,
+            )?)?;
             if activated["id"] != id || activated["active"] != true {
                 return Err("GitHub subscription activation failed".into());
             }
