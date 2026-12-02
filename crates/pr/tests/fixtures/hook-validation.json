@@ -1,0 +1,17 @@
+{
+  "message": "Validation Failed",
+  "status": "422",
+  "errors": [
+    {
+      "resource": "Hook",
+      "field": "active",
+      "code": "invalid",
+      "value": "private-fixture"
+    },
+    {
+      "resource": "Hook",
+      "field": "private-fixture",
+      "code": "custom"
+    }
+  ]
+}
