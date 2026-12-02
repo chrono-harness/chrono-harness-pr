@@ -1671,6 +1671,10 @@ fn invalid_arguments_and_config_do_no_remote_work() {
         assert!(h.calls().is_empty());
     }
     for (key, value) in [
+        ("repository", json!("/.github")),
+        ("repository", json!("example/.")),
+        ("repository", json!("example/..")),
+        ("repository", json!("example/.github/extra")),
         ("required_checks", json!([])),
         ("api_timeout_seconds", json!(0)),
         ("watch_interval_seconds", json!(1)),
@@ -1686,6 +1690,23 @@ fn invalid_arguments_and_config_do_no_remote_work() {
         assert_eq!(h.status().0, 2, "{key}");
         assert!(h.calls().is_empty());
     }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn community_repository_reaches_the_configured_remote() {
+    let host = Host::new(vec![api(snapshot())]);
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
+    )
+    .unwrap();
+    config["repository"] = json!("example/.github");
+    host.write_config(config);
+    host.status();
+    let calls = host.calls();
+    assert_eq!(calls.len(), 1);
+    let args = calls[0]["args"].as_array().unwrap();
+    assert!(args.contains(&json!("name=.github")), "{args:?}");
 }
 
 #[test]

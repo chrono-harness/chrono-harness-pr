@@ -57,11 +57,13 @@ struct Config {
 #[cfg(not(verus_keep_ghost))]
 impl Config {
     fn validate(&self) -> Result<(), String> {
-        let parts = self.repository.split('/').collect::<Vec<_>>();
-        if self.schema != "chrono-pr-config/v3"
-            || parts.len() != 2
-            || parts.iter().any(|s| !repository_part(s))
-        {
+        let valid_repository = self
+            .repository
+            .split_once('/')
+            .is_some_and(|(owner, name)| {
+                repository_part(owner) && (name == ".github" || repository_part(name))
+            });
+        if self.schema != "chrono-pr-config/v3" || !valid_repository {
             return Err("invalid config schema or owner/repository".into());
         }
         if !branch(&self.base)
