@@ -354,7 +354,6 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 struct Client {
     root: PathBuf,
     config: Config,
-    allow_conflict: bool,
     executable: String,
     env: BTreeMap<String, String>,
     started: Instant,
@@ -450,7 +449,6 @@ impl Client {
         let mut client = Self {
             root,
             config,
-            allow_conflict: args.allow_conflict,
             executable: executable.to_str().ok_or("gh path must be UTF-8")?.into(),
             env,
             started: Instant::now(),
@@ -623,7 +621,12 @@ impl Client {
         self.call(argv, &[])
     }
 
-    fn snapshot(&mut self, number: u64, head: &str) -> Result<snapshot::Snapshot, String> {
+    fn snapshot(
+        &mut self,
+        number: u64,
+        head: &str,
+        allow_conflict: bool,
+    ) -> Result<snapshot::Snapshot, String> {
         let raw = self.graphql(
             snapshot::QUERY,
             vec![("number", number.to_string()), ("head", head.into())],
@@ -636,7 +639,7 @@ impl Client {
             &mut parsed,
             head,
             &self.config.required_checks,
-            self.allow_conflict,
+            allow_conflict,
         );
         if record_pr_observation(active, checks.is_ok()) {
             // A verified terminal PR ends object custody even if this commit's
@@ -779,7 +782,7 @@ impl Client {
             verified_snapshot::OpenCandidate::Reuse(number) => (number, "existing"),
         };
         self.result["pr"] = json!(number);
-        let parsed = self.snapshot(number, head)?;
+        let parsed = self.snapshot(number, head, args.allow_conflict)?;
         if verified_snapshot::accept_open_readback(
             &parsed.branch,
             branch,
@@ -1004,13 +1007,13 @@ impl Client {
         }
         let number = args.number()?;
         let head = args.get("--head-sha")?;
-        let current = self.snapshot(number, head)?;
+        let current = self.snapshot(number, head, args.allow_conflict)?;
         if args.command == "pr-status" || !verified_snapshot::wait_for_pr(current.outcome) {
             return Ok(());
         }
         if args.subscribe {
             return subscription::with_subscription(self, |client, stream| {
-                let synced = client.snapshot(number, head)?;
+                let synced = client.snapshot(number, head, args.allow_conflict)?;
                 if !verified_snapshot::wait_for_pr(synced.outcome) {
                     return Ok(());
                 }
@@ -1048,7 +1051,7 @@ impl Client {
             self.result["receipts"].as_array_mut().unwrap().truncate(1);
             readbacks += 1;
             self.result["notification_readbacks"] = json!(readbacks);
-            let next = self.snapshot(number, head)?;
+            let next = self.snapshot(number, head, args.allow_conflict)?;
             let base_changed = verified_snapshot::report_base_change(
                 &next.state,
                 &current.head,
