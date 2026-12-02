@@ -167,6 +167,7 @@ pub(crate) fn evaluate_checks(
     result: &mut Snapshot,
     head: &str,
     required: &[String],
+    allow_conflict: bool,
 ) -> Result<(), String> {
     let observed = result.head.as_str();
     let state = result.state.as_str();
@@ -178,7 +179,7 @@ pub(crate) fn evaluate_checks(
         result.outcome = "closed";
         return Ok(());
     }
-    if verified_snapshot::open_conflict(state, &result.mergeable) {
+    if verified_snapshot::open_conflict(state, &result.mergeable, allow_conflict) {
         result.outcome = "conflict";
         return Ok(());
     }

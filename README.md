@@ -48,6 +48,8 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 主检出的维护执行者可调用 `mise exec -- chrono-pr pr-reminders`，在本地读取提醒并删除过期行。检查原件的窗口和维护入口见[开发机检查原件](.chrono-harness/USAGE.md)。
 
+当 GitHub 确认指定提交的 PR 有合并冲突时，`pr-open`、`pr-status` 和 `pr-watch` 默认立即返回 `conflict`，退出码为 1。建单回读遇到冲突会保留 PR 编号，并在请求自动合并前返回。要继续处理这个 PR，可在本次命令显式传入 `--allow-conflict`。例如 `chrono-pr pr-status --pr 42 --head-sha "$head_sha" --allow-conflict` 会报告必需检查的结果，JSON 的 `mergeable` 仍显示 `CONFLICTING`。检查失败退出 1。等待模式会将这个选项用于后续每次通知回读。
+
 `pr-watch` 先查询 GitHub 上的目标 PR、head、base 与合并状态。固定 head 上已有冲突时直接返回 `conflict`（退出 1）。必需检查仍在运行时，向标准输入逐行发送原始 GitHub webhook JSON。支持 `workflow_run.completed`、`pull_request.closed`、`pull_request.synchronize` 和 head 或 base 分支的 `push`。来自 fork 的 head 推送需要该 fork 的事件通道，目标仓的 synchronize 事件也可唤醒。无关仓库、无关分支或旧提交的事件会被略过。命令在匹配事件到达后重新读取 PR；head 已变返回 `stale`（退出 4），base 已变且确认冲突返回 `conflict`，base 已变且合并状态仍待计算时返回 `changed`（退出 3）。JSON 的 `observed_base`、`observed_head`、`head_repository` 和 `mergeable` 给出 GitHub 本次观察值。通知通道关闭、超时或查询失败时返回 `unknown`。等待通知的单调时钟到期时，`pr-watch` 的 JSON 含 `notification_deadline_reached: true`。初始查询超时、通道关闭或回读失败时该字段缺省。
 
 `--protected-receipt` 从指定受保护分支读取必需检查，持续消费通知，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查或通知输入关闭返回 69，已观察到待定检查后到达通知截止时间返回 124。

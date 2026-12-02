@@ -1011,6 +1011,106 @@ fn conflict_wins_over_checks_and_unknown_mergeability_is_exposed() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn conflict_during_open_stops_before_auto_merge_unless_explicitly_allowed() {
+    let mut reply = snapshot();
+    reply["data"]["repository"]["pullRequest"]["mergeable"] = json!("CONFLICTING");
+    for allow in [false, true] {
+        let mut args = open_args();
+        args.push("--auto-merge");
+        let mut steps = vec![resolve(), list(json!([{"number":42}])), api(reply.clone())];
+        if allow {
+            args.push("--allow-conflict");
+            steps.push(json!({"prefix":["pr","merge"],"stdout":""}));
+        }
+        let count = steps.len();
+        let host = Host::new(steps);
+        let (code, result) = host.run(&args);
+        let expected = if allow {
+            (0, "existing")
+        } else {
+            (1, "conflict")
+        };
+        assert_eq!(
+            (code, result["outcome"].as_str().unwrap()),
+            expected,
+            "{result}"
+        );
+        assert_eq!(result["pr"], 42);
+        assert_eq!(result["mergeable"], "CONFLICTING");
+        assert_eq!(host.calls().len(), count);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn open_receipt_publishes_new_number_and_confirmed_conflict_before_waiting() {
+    let mut reply = pending();
+    reply["data"]["repository"]["pullRequest"]["mergeable"] = json!("CONFLICTING");
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([])),
+        json!({"prefix":["pr","create"],"stdout":"https://github.com/example/host/pull/42\n"}),
+        api(reply),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args(open_args())
+        .args(["--watch-receipt", "--auto-merge", "--host-root"])
+        .arg(host.root.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "42\nPR_WATCH_RESULT pr=42 outcome=red check=mergeability state=CONFLICTING head_sha={HEAD}\n"
+        )
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(host.calls().len(), 4);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn allow_conflict_evaluates_required_checks_on_initial_and_later_observations() {
+    for (conclusion, expected) in [("SUCCESS", (0, "passed")), ("FAILURE", (1, "failed"))] {
+        let mut reply = snapshot();
+        reply["data"]["repository"]["pullRequest"]["mergeable"] = json!("CONFLICTING");
+        reply["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] =
+            json!(conclusion);
+        for command in ["pr-status", "pr-watch"] {
+            let mut steps = Vec::new();
+            if command == "pr-watch" {
+                let mut first = pending();
+                first["data"]["repository"]["pullRequest"]["mergeable"] = json!("CONFLICTING");
+                steps.push(api(first));
+            }
+            steps.push(api(reply.clone()));
+            let host = Host::new(steps);
+            let (code, result) = host.run_with_input(
+                &[
+                    command,
+                    "--pr",
+                    "42",
+                    "--head-sha",
+                    HEAD,
+                    "--allow-conflict",
+                ],
+                format!("{}\n", completed_event()).as_bytes(),
+                false,
+            );
+            assert_eq!(
+                (code, result["outcome"].as_str().unwrap()),
+                expected,
+                "{result}"
+            );
+            assert_eq!(result["mergeable"], "CONFLICTING");
+            assert_eq!(result["checks"][0]["state"], conclusion);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn open_pr_uses_the_live_head_before_reporting_conflict() {
     let watch = |base, head| {
         let mut reply = pending();
