@@ -1595,13 +1595,7 @@ fn invalid_worktree_origin_stops_before_create_and_retains_process_output() {
         assert_eq!(receipt["stdout_bytes"], json!(out.as_bytes()));
         assert_eq!(receipt["stderr_bytes"], json!(err.as_bytes()));
         assert!(result["pr"].is_null());
-        assert!(
-            !host
-                .root
-                .path()
-                .join(".chrono-harness/pr-reminders.sqlite3")
-                .exists()
-        );
+        assert!(reminders(&host).is_empty());
     }
 
     let host = Host::new(vec![resolve(), list(json!([]))]);

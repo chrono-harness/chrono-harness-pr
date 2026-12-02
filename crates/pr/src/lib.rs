@@ -505,8 +505,8 @@ impl Client {
             budget,
             result,
         };
-        if args.command != "pr-open" || client.config.worktree_origin.is_none() {
-            client.expire_reminders();
+        if let Err(err) = reminders::expire(&client.root) {
+            client.result["reminder_error"] = json!(err.to_string());
         }
         client.result["repository"] = json!(client.config.repository);
         client.result["base"] = json!(client.config.base);
@@ -622,12 +622,6 @@ impl Client {
             }
             CommandReply::Json if merge || watching_run => Ok(Value::Null),
             CommandReply::Json => snapshot::response(&process.stdout),
-        }
-    }
-
-    fn expire_reminders(&mut self) {
-        if let Err(err) = reminders::expire(&self.root) {
-            self.result["reminder_error"] = json!(err.to_string());
         }
     }
 
@@ -873,17 +867,10 @@ impl Client {
             items.push(item);
         }
         let first_number = items.first().and_then(|item| item["number"].as_u64());
-        let candidate = verified_snapshot::open_candidate(items.len(), first_number)?;
-        let body = if matches!(candidate, verified_snapshot::OpenCandidate::Create) {
-            self.creation_body(branch, body)?
-        } else {
-            body
-        };
-        if self.config.worktree_origin.is_some() {
-            self.expire_reminders();
-        }
-        let (number, outcome) = match candidate {
+        let (number, outcome) = match verified_snapshot::open_candidate(items.len(), first_number)?
+        {
             verified_snapshot::OpenCandidate::Create => {
+                let body = self.creation_body(branch, body)?;
                 let mut argv = vec![
                     "pr".into(),
                     "create".into(),
