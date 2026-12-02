@@ -380,12 +380,12 @@ pub fn accept_open_readback(branch: &str, requested_branch: &str, repo: &str, re
     ensures
         match decision {
             Ok(accept) => branch@ == requested_branch@ && repo@ == requested_repo@ &&
-                if outcome@ == "stale"@ || outcome@ == "closed"@ { !accept }
+                if outcome@ == "stale"@ || outcome@ == "closed"@ || outcome@ == "conflict"@ { !accept }
                 else { accept && state@ == "OPEN"@ && (!requested_draft || draft) },
             Err(message) => if branch@ != requested_branch@ || repo@ != requested_repo@ {
                 message@ == "PR head branch mismatch"@
             } else {
-                outcome@ != "stale"@ && outcome@ != "closed"@ &&
+                outcome@ != "stale"@ && outcome@ != "closed"@ && outcome@ != "conflict"@ &&
                 if state@ != "OPEN"@ {
                     message@ == "PR merged during open; creation result is no longer open"@
                 } else {
@@ -397,7 +397,7 @@ pub fn accept_open_readback(branch: &str, requested_branch: &str, repo: &str, re
 {
     if !same_text(branch, requested_branch) || !same_text(repo, requested_repo) {
         Err("PR head branch mismatch")
-    } else if same_text(outcome, "stale") || same_text(outcome, "closed") {
+    } else if same_text(outcome, "stale") || same_text(outcome, "closed") || same_text(outcome, "conflict") {
         Ok(false)
     } else if !pull_request_open(state) {
         Err("PR merged during open; creation result is no longer open")
@@ -675,12 +675,10 @@ pub fn pull_request_open(state: &str) -> (open: bool)
     ensures open == (state@ == "OPEN"@),
 { same_text(state, "OPEN") }
 
-/// GitHub can omit the associated PR list. The selected check suite then
-/// binds this completion to the original GitHub snapshot of the requested PR.
-pub fn open_conflict(state: &str, mergeable: &str) -> (conflict: bool)
-    ensures conflict == (state@ == "OPEN"@ && mergeable@ == "CONFLICTING"@),
+pub fn open_conflict(state: &str, mergeable: &str, allow_conflict: bool) -> (conflict: bool)
+    ensures conflict == (!allow_conflict && state@ == "OPEN"@ && mergeable@ == "CONFLICTING"@),
 {
-    same_text(state, "OPEN") && same_text(mergeable, "CONFLICTING")
+    !allow_conflict && same_text(state, "OPEN") && same_text(mergeable, "CONFLICTING")
 }
 
 /// The two registered endpoints of one pending pull request.

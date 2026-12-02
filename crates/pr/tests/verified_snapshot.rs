@@ -519,6 +519,13 @@ fn open_readback_checks_identity_before_preserving_a_stale_snapshot() {
         assert("stale"@[0] == 's');
         assert("OPEN"@.len() == 4); assert("MERGED"@.len() == 6);
     }
+    proof {
+        reveal_strlit("conflict");
+        assert("conflict"@.len() == 8);
+    }
+    expect_snapshot_true(matches!(policy::accept_open_readback("a","a","a","a","conflict","OPEN",false,false), Ok(false)));
+    expect_snapshot_true(policy::open_conflict("OPEN", "CONFLICTING", false));
+    expect_snapshot_true(!policy::open_conflict("OPEN", "CONFLICTING", true));
     expect_snapshot_true(matches!(policy::accept_open_readback("a","b","a","a","stale","MERGED",true,false), Err(_)));
     expect_snapshot_true(matches!(policy::accept_open_readback("a","a","b","a","closed","MERGED",true,false), Err(_)));
     expect_snapshot_true(matches!(policy::accept_open_readback("a","a","a","a","stale","OPEN",true,false), Ok(false)));

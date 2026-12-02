@@ -36,7 +36,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--draft] [--auto-merge] [--watch-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--until-terminal] [--protected-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -103,6 +103,7 @@ struct Args {
     values: BTreeMap<String, String>,
     draft: bool,
     auto_merge: bool,
+    allow_conflict: bool,
     resolve_head: bool,
     watch_receipt: bool,
     until_terminal: bool,
@@ -125,6 +126,7 @@ impl Args {
             values: BTreeMap::new(),
             draft: false,
             auto_merge: false,
+            allow_conflict: false,
             resolve_head: false,
             watch_receipt: false,
             until_terminal: false,
@@ -134,6 +136,14 @@ impl Args {
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
+            if flag == "--allow-conflict" && command != "run-watch" {
+                if result.allow_conflict {
+                    return Err("duplicate --allow-conflict".into());
+                }
+                result.allow_conflict = true;
+                index += 1;
+                continue;
+            }
             if flag == "--subscribe" && matches!(command, "pr-watch" | "pr-open") {
                 if result.subscribe {
                     return Err("duplicate --subscribe".into());
@@ -344,6 +354,7 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 struct Client {
     root: PathBuf,
     config: Config,
+    allow_conflict: bool,
     executable: String,
     env: BTreeMap<String, String>,
     started: Instant,
@@ -439,6 +450,7 @@ impl Client {
         let mut client = Self {
             root,
             config,
+            allow_conflict: args.allow_conflict,
             executable: executable.to_str().ok_or("gh path must be UTF-8")?.into(),
             env,
             started: Instant::now(),
@@ -619,8 +631,13 @@ impl Client {
         let mut parsed =
             snapshot::pull_request(&raw, &self.config.repository, &self.config.base, number)?;
         let active = verified_snapshot::pull_request_open(&parsed.state);
-        let checks =
-            snapshot::evaluate_checks(&raw, &mut parsed, head, &self.config.required_checks);
+        let checks = snapshot::evaluate_checks(
+            &raw,
+            &mut parsed,
+            head,
+            &self.config.required_checks,
+            self.allow_conflict,
+        );
         if record_pr_observation(active, checks.is_ok()) {
             // A verified terminal PR ends object custody even if this commit's
             // checks cannot be interpreted. The check result still fails below.
@@ -773,6 +790,12 @@ impl Client {
             args.draft,
             parsed.draft,
         )? {
+            if parsed.mergeable == "CONFLICTING"
+                && parsed.outcome == "failed"
+                && (!args.watch_receipt || parsed.draft)
+            {
+                return Ok(());
+            }
             match verified_snapshot::open_auto_merge(
                 args.auto_merge,
                 args.draft,
@@ -1110,9 +1133,10 @@ pub fn run_with_open_number(
                         client.result["outcome"] = json!("unknown");
                         client.result["error"] = json!(error);
                     } else if args.watch_receipt
-                        && verified_snapshot::opened_or_existing(
-                            client.result["outcome"].as_str().unwrap_or("unknown"),
-                        )
+                        && (client.result["outcome"] == "conflict"
+                            || verified_snapshot::opened_or_existing(
+                                client.result["outcome"].as_str().unwrap_or("unknown"),
+                            ))
                     {
                         let number = client.result["pr"].as_u64().expect("accepted PR number");
                         if let Err(error) = publish(number) {
@@ -1122,6 +1146,18 @@ pub fn run_with_open_number(
                                 stderr: format!("cannot publish opened PR number: {error}\n"),
                             };
                         }
+                        let head = client.result["expected_head"]
+                            .as_str()
+                            .expect("accepted PR head");
+                        args.values.insert("--pr".into(), number.to_string());
+                        args.values.insert("--head-sha".into(), head.into());
+                        if client.result["outcome"] == "conflict" {
+                            return protected_receipt(
+                                &args,
+                                "red",
+                                " check=mergeability state=CONFLICTING",
+                            );
+                        }
                         if args.draft || client.result["draft"] == true {
                             return CliOutput {
                                 exit_code: 0,
@@ -1129,13 +1165,8 @@ pub fn run_with_open_number(
                                 stderr: String::new(),
                             };
                         }
-                        let head = client.result["expected_head"]
-                            .as_str()
-                            .expect("accepted PR head");
                         args.command = "pr-watch".into();
                         args.protected_receipt = true;
-                        args.values.insert("--pr".into(), number.to_string());
-                        args.values.insert("--head-sha".into(), head.into());
                         client.started = Instant::now();
                         client.budget = Duration::from_secs(client.config.watch_timeout_seconds);
                         return client.protected_watch(&args);
