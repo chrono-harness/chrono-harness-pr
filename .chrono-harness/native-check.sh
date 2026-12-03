@@ -113,14 +113,8 @@ for name in sorted(system_libraries) if sdk else []:
         for install_name in re.findall(r"/usr/lib/system/lib[A-Za-z0-9_+.\-]+[.]dylib", path.read_text()):
             member = sdk / (install_name[1:-len(".dylib")] + ".tbd")
             paths.add(str(member))
-verus = Path(shutil.which('verus')).resolve()
-bundle = ['verus','rust_verify','z3','vstd.vir','libvstd.rlib','libverus_builtin.rlib']
-bundle += ['libverus_builtin_macros','libverus_state_machines_macros']
-suffix = '.dylib' if sdk else '.so'
-bundle = [item + suffix if item.endswith('macros') else item for item in bundle]
-paths.update(str(verus.parent / item) for item in bundle)
 paths.update(str(path) for path in (sysroot / 'lib').glob('librustc_driver-*'))
-print(json.dumps({'verus_dir':str(verus.parent),'versions':{tool:command(tool,'--version') for tool in ('/bin/bash','cargo','rustc','rustfmt','rustup','verus')}}))
+print(json.dumps({'native_versions':{tool:command(tool,'--version') for tool in ('/bin/bash','cargo','rustc','rustfmt','rustup')}}))
 for path in sorted(paths):
     observe(path)
 OBSERVE
