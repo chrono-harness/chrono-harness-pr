@@ -143,35 +143,55 @@
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/judges-linux-x86_64.json",
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/config-macos-aarch64-ci.json",
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/judges-macos-aarch64.json",
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/config-macos-aarch64-workstation.json",
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/maintain-checks.json",
