@@ -1981,6 +1981,11 @@
       "kind": "test-execution",
       "from": "project:pr",
       "to": "test:pr-tests"
+    },
+    {
+      "kind": "test-execution",
+      "from": "project:pr",
+      "to": "test:pr-linux-process-group"
     }
   ],
   "cost_models": {
