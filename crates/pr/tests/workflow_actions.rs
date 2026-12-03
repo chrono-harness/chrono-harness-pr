@@ -45,12 +45,25 @@ mod native {
     use super::*;
     use serde_yaml::Value;
 
-    fn check_job(workflow: &Value, name: &str, expected: &[&str]) {
+    fn check_job(workflow: &Value, path: &str, name: &str, expected: &[&str]) {
+        let lock: Value =
+            serde_yaml::from_str(include_str!("../../../.github/workflows/actions.lock")).unwrap();
+        let registered = lock["workflows"][path].as_sequence().unwrap();
         let steps = workflow["jobs"][name]["steps"].as_sequence().unwrap();
         let actions: Vec<_> = steps.iter().filter_map(|step| step.get("uses")).collect();
         assert_eq!(actions.len(), expected.len(), "{name}");
         for (action, expected) in actions.iter().zip(expected) {
-            let (repository, commit) = action.as_str().unwrap().split_once('@').unwrap();
+            let reference = action.as_str().unwrap();
+            assert!(
+                registered.contains(action),
+                "{name}: {reference} absent from workflow lock"
+            );
+            let (repository, _) = reference.split_once('@').unwrap();
+            let commit = lock["dependencies"][reference]["commit"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("sha1-")
+                .unwrap();
             assert!(
                 accepts_reference(
                     &expected.to_string(),
@@ -67,6 +80,7 @@ mod native {
         let release: Value = serde_yaml::from_str(deployed_release()).unwrap();
         check_job(
             &release,
+            ".github/workflows/release.yml",
             "source",
             &[
                 "actions/checkout",
@@ -75,11 +89,13 @@ mod native {
         );
         check_job(
             &release,
+            ".github/workflows/release.yml",
             "build",
             &["actions/checkout", "actions/upload-artifact"],
         );
         check_job(
             &release,
+            ".github/workflows/release.yml",
             "publish",
             &[
                 "actions/checkout",
@@ -92,6 +108,7 @@ mod native {
         for job in ["release-issue", "reconcile"] {
             check_job(
                 &roadmap,
+                ".github/workflows/issue-roadmap.yml",
                 job,
                 &[
                     "actions/checkout",
@@ -122,7 +139,7 @@ mod native {
         };
         assert_eq!(
             digest(deployed_installer()),
-            "7c3b470444ca2a376129ae03d69c466d6290484dae4d85ff14d41d7d41d9445f"
+            "5b497d1214c2a78a6d6722e964517a7b0a22f09f0d1646b83722f9b4f53489fa"
         );
         assert_eq!(
             digest(deployed_roadmap_script()),
