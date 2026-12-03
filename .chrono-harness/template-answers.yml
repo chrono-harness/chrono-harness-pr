@@ -108,6 +108,8 @@ roadmap_actions_lock: false
 strict_host_adapters: {}
 tool_install_channels: pinned
 tool_versions:
+    chrono-diagnostics: v0.1.8
+    chrono-host-bootstrap: v0.1.14
     chrono-ci: v0.1.16-alpha.1
     chrono-harness: v0.1.34
     chrono-inputs: v0.1.12-alpha.2
