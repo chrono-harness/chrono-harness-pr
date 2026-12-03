@@ -1,4 +1,4 @@
-//! Per-checkout reminders for PRs created by this tool. GitHub owns PR status.
+//! Per-checkout reminders retain the creation head until the recorded deadline. GitHub owns PR status.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]

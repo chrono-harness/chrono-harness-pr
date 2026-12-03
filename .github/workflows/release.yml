@@ -25,7 +25,7 @@ jobs:
       preview: ${{ steps.plan.outputs.preview }}
       proof: ${{ steps.plan.outputs.proof }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install the release verifier
@@ -55,7 +55,7 @@ jobs:
             output: linux
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: refs/heads/dev
           fetch-depth: 0
@@ -82,7 +82,7 @@ jobs:
           "./$build" "$PLATFORM" "$RUNNER_TEMP/dist"
       - name: Upload the exercised binary
         id: archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.platform }}-${{ needs.source.outputs.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dist/
@@ -117,11 +117,11 @@ jobs:
       group: publish-${{ needs.source.outputs.tag }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - if: needs.source.outputs.mode == 'preview'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           path: ${{ runner.temp }}/dist
           artifact-ids: ${{ fromJSON(needs.build.outputs.linux).id }},${{ fromJSON(needs.build.outputs.macos).id }}

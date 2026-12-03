@@ -48,20 +48,21 @@ unavailable)
     ;;
 esac
 
-set -- chrono-harness chrono-worktree chrono-diagnostics chrono-ci chrono-judge-ci chrono-judge-routes chrono-judge-registration chrono-judge-projects chrono-judge-filemap chrono-host-bootstrap verus
+set -- chrono-harness chrono-worktree chrono-diagnostics chrono-ci chrono-judge-ci chrono-judge-routes chrono-judge-registration chrono-judge-projects chrono-judge-filemap chrono-host-bootstrap verus chrono-inputs chrono-judge-cost chrono-judge-mixed chrono-judge-workflow
 mkdir -p .chrono-harness/bin
 for tool do
     executable=
     if [ "$hosted" = 1 ]; then
         case $tool in
-            chrono-ci) executable=${CHRONO_CI_EXECUTABLE:?missing fixed chrono-ci from the installation Action} ;;
+            chrono-judge-cost) executable=${CHRONO_CI_JUDGE_COST_EXECUTABLE:?missing fixed executable from the installation Action} ;;
+            chrono-judge-mixed) executable=${CHRONO_CI_JUDGE_MIXED_EXECUTABLE:?missing fixed executable from the installation Action} ;;
+            chrono-judge-workflow) executable=${CHRONO_CI_JUDGE_WORKFLOW_EXECUTABLE:?missing fixed executable from the installation Action} ;;
             chrono-host-bootstrap) executable=${CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE:?missing fixed chrono-host-bootstrap from the installation Action} ;;
             chrono-harness) executable=${CHRONO_CI_HARNESS_EXECUTABLE:?missing fixed chrono-harness from the installation Action} ;;
             chrono-worktree) executable=${CHRONO_CI_WORKTREE_EXECUTABLE:?missing fixed chrono-worktree from the installation Action} ;;
             chrono-diagnostics) executable=${CHRONO_CI_DIAGNOSTICS_EXECUTABLE:?missing fixed chrono-diagnostics from the installation Action} ;;
             chrono-judge-ci) executable=${CHRONO_CI_JUDGE_CI_EXECUTABLE:?missing fixed chrono-judge-ci from the installation Action} ;;
             chrono-judge-routes) executable=${CHRONO_CI_JUDGE_ROUTES_EXECUTABLE:?missing fixed chrono-judge-routes from the installation Action} ;;
-            chrono-judge-registration) executable=${CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE:?missing fixed chrono-judge-registration from the installation Action} ;;
             chrono-judge-projects) executable=${CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE:?missing fixed chrono-judge-projects from the installation Action} ;;
             chrono-judge-filemap) executable=${CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE:?missing fixed chrono-judge-filemap from the installation Action} ;;
         esac
@@ -80,3 +81,7 @@ for tool do
         dirname "$executable" >> "$GITHUB_PATH"
     fi
 done
+
+# Bind the repository-selected native compiler separately from the proof compiler.
+rustc_path=$(unset RUSTUP_TOOLCHAIN; rustup which rustc)
+ln -sfn "$rustc_path" .chrono-harness/bin/rustc
