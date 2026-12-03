@@ -17,7 +17,8 @@
     "timeout_minutes": 45,
     "bootstrap": [
       "/bin/sh",
-      ".chrono-harness/ci/install.sh"
+      "-ec",
+      "/bin/sh .chrono-harness/ci/install.sh && rustup run --install 1.95.0 rustc --version"
     ],
     "runner": ".chrono-harness/bin/chrono-harness",
     "generator": ".chrono-harness/bin/chrono-ci",
