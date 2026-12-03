@@ -14,13 +14,13 @@ runs:
     - id: component-diagnostics
       uses: chrono-harness/chrono-harness-diagnostics@d4e99ea00dc68209104bf9bebbcd4d59a396554a
     - id: component-judge-ci
-      uses: chrono-harness/chrono-harness-judge-ci@5bfbc9ce10dee7c048ee942df477f71da4877d80
+      uses: chrono-harness/chrono-harness-judge-ci@55c8ba63e5ccfc2688163b87d50b5ee5d466a436
     - id: component-judge-routes
       uses: chrono-harness/chrono-harness-judge-routes@27876a5fabef78037bc07ae7c6dd72d23b2cc76e
     - id: component-judge-registration
-      uses: chrono-harness/chrono-harness-judge-registration@cba5a658e045a9fb7d78eb2462fdab43811b7363
+      uses: chrono-harness/chrono-harness-judge-registration@ee9dd3656a47314d97ecad7b067970b8013dc239
     - id: component-judge-projects
-      uses: chrono-harness/chrono-harness-judge-projects@67e5a4dcdcc0ee7b4183e80a10c90d4b7f38359d
+      uses: chrono-harness/chrono-harness-judge-projects@2a966d36b4eda41f893b3008e0238adaabbbfd68
     - id: component-judge-filemap
       uses: chrono-harness/chrono-harness-judge-filemap@4642a355babeb084c21463af12242abc04b9c017
     - shell: bash
