@@ -241,7 +241,7 @@ chrono-judge-cost chrono-harness/chrono-harness-judge-cost v0.1.8
 chrono-judge-filemap chrono-harness/chrono-harness-judge-filemap v0.1.15
 chrono-judge-mixed chrono-harness/chrono-harness-judge-mixed v0.1.11
 chrono-judge-projects chrono-harness/chrono-harness-judge-projects v0.1.20-alpha.3
-chrono-judge-registration chrono-harness/chrono-harness-judge-registration v0.1.25-alpha.1
+chrono-judge-registration chrono-harness/chrono-harness-judge-registration v0.1.25
 chrono-judge-routes chrono-harness/chrono-harness-judge-routes v0.1.14
 chrono-judge-workflow chrono-harness/chrono-harness-judge-workflow v0.1.12
 chrono-pr chrono-harness/chrono-harness-pr v0.1.27

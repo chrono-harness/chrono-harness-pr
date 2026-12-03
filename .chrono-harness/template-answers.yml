@@ -118,7 +118,7 @@ tool_versions:
     chrono-judge-filemap: v0.1.15
     chrono-judge-mixed: v0.1.11
     chrono-judge-projects: v0.1.20-alpha.3
-    chrono-judge-registration: v0.1.25-alpha.1
+    chrono-judge-registration: v0.1.25
     chrono-judge-routes: v0.1.14
     chrono-judge-workflow: v0.1.12
     chrono-pr: v0.1.27
