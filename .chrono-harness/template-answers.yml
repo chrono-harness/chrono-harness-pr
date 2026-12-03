@@ -1,6 +1,55 @@
-# Copier v0.1.54 commit b35a249028e59891333fedbeaef02fdce898c1c8
-_commit: v0.1.56
+_commit: v0.1.71
 _src_path: gh:chrono-harness/chrono-harness-copier
+check_landed_dependencies: false
+dependabot_auto_merge: true
+dependabot_updates:
+-   directories:
+    - /
+    - /.chrono-harness/ci/fixed-components
+    groups:
+        chrono-ci:
+            patterns:
+            - chrono-harness/chrono-harness-ci
+        chrono-diagnostics:
+            patterns:
+            - chrono-harness/chrono-harness-diagnostics
+        chrono-harness:
+            patterns:
+            - chrono-harness/chrono-harness-runner
+        chrono-host-bootstrap:
+            patterns:
+            - chrono-harness/chrono-harness-host-bootstrap
+        chrono-host-release:
+            patterns:
+            - chrono-harness/chrono-harness-host-release
+        chrono-judge-ci:
+            patterns:
+            - chrono-harness/chrono-harness-judge-ci
+        chrono-judge-filemap:
+            patterns:
+            - chrono-harness/chrono-harness-judge-filemap
+        chrono-judge-projects:
+            patterns:
+            - chrono-harness/chrono-harness-judge-projects
+        chrono-judge-registration:
+            patterns:
+            - chrono-harness/chrono-harness-judge-registration
+        chrono-judge-routes:
+            patterns:
+            - chrono-harness/chrono-harness-judge-routes
+        chrono-worktree:
+            patterns:
+            - chrono-harness/chrono-harness-worktree
+        github-actions:
+            patterns:
+            - '*'
+    package-ecosystem: github-actions
+    schedule:
+        interval: daily
+-   directory: /crates/pr
+    package-ecosystem: cargo
+    schedule:
+        interval: daily
 dev_branch: dev
 expire_local_check_slots:
 - .chrono-harness/state/collection/check.json
@@ -28,9 +77,11 @@ features:
 - verus
 generate_check: false
 github_templates: true
+language: zh-CN
 local_check_retention: true
 manage_roadmap: true
 native_check_keep_seconds: 86400
+portable_guides: false
 project_guide: ''
 publisher_workflow: Release
 release_plan:
@@ -53,12 +104,22 @@ release_plan:
     version: 0.1.27
 repository: chrono-harness/chrono-harness-pr
 required_check: check
+roadmap_actions_lock: false
 strict_host_adapters: {}
 tool_install_channels: pinned
 tool_versions:
-  chrono-ci: v0.1.11
-install_resolver_artifact: {"version": "0.1.4", "linux_sha256": "e955b761c6d1819c3710faef74746ecac84d9ee5e9a051c09a67aafe82cde595", "macos_sha256": "01b08b48bf432e21c8f53be131f9320b008a125344bc8b56a4b30a3fd9c3ae0b"}
-dependabot_auto_merge: true
-dependabot_updates:
-- {"package-ecosystem": "github-actions", "directories": ["/", "/.chrono-harness/ci/fixed-components"], "schedule": {"interval": "daily"}, "groups": {"chrono-ci": {"patterns": ["chrono-harness/chrono-harness-ci"]}, "chrono-diagnostics": {"patterns": ["chrono-harness/chrono-harness-diagnostics"]}, "chrono-host-bootstrap": {"patterns": ["chrono-harness/chrono-harness-host-bootstrap"]}, "chrono-judge-ci": {"patterns": ["chrono-harness/chrono-harness-judge-ci"]}, "chrono-judge-filemap": {"patterns": ["chrono-harness/chrono-harness-judge-filemap"]}, "chrono-judge-projects": {"patterns": ["chrono-harness/chrono-harness-judge-projects"]}, "chrono-judge-registration": {"patterns": ["chrono-harness/chrono-harness-judge-registration"]}, "chrono-judge-routes": {"patterns": ["chrono-harness/chrono-harness-judge-routes"]}, "chrono-harness": {"patterns": ["chrono-harness/chrono-harness-runner"]}, "chrono-worktree": {"patterns": ["chrono-harness/chrono-harness-worktree"]}, "chrono-host-release": {"patterns": ["chrono-harness/chrono-harness-host-release"]}, "github-actions": {"patterns": ["*"]}}}
-- {"package-ecosystem": "cargo", "schedule": {"interval": "daily"}, "directory": "/crates/pr"}
+    chrono-diagnostics: v0.1.8
+    chrono-host-bootstrap: v0.1.14
+    chrono-ci: v0.1.17-alpha.2
+    chrono-harness: v0.1.35-alpha.2
+    chrono-inputs: v0.1.13-alpha.1
+    chrono-judge-ci: v0.1.21
+    chrono-judge-cost: v0.1.8
+    chrono-judge-filemap: v0.1.16-alpha.1
+    chrono-judge-mixed: v0.1.11
+    chrono-judge-projects: v0.1.21-alpha.1
+    chrono-judge-registration: v0.1.26-alpha.1
+    chrono-judge-routes: v0.1.14
+    chrono-judge-workflow: v0.1.12
+    chrono-pr: v0.1.27
+    chrono-worktree: v0.1.25

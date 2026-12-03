@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Cargo uses this checkout's rust-toolchain.toml for both native jobs.
+unset RUSTUP_TOOLCHAIN
 scratch=${CHRONO_NATIVE_SCRATCH:?expected the directory allocated by chrono-host-bootstrap}
 if [[ $1 == --linux-process-group ]]; then
   export CARGO_TARGET_DIR="$scratch/cargo"

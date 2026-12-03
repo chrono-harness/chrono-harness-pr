@@ -1,5 +1,5 @@
 {
-  "schema": "chrono-github-units/v1",
+  "schema": "chrono-github-units/v2",
   "collection": {
     "schema": "chrono-github-ci/v4",
     "workflow_path": ".github/workflows/check.yml",
@@ -17,14 +17,16 @@
     "timeout_minutes": 45,
     "bootstrap": [
       "/bin/sh",
-      ".chrono-harness/ci/install.sh"
+      "-ec",
+      "/bin/sh .chrono-harness/ci/install.sh && rustup run --install 1.95.0 rustc --version"
     ],
     "runner": ".chrono-harness/bin/chrono-harness",
     "generator": ".chrono-harness/bin/chrono-ci",
-    "check_config": ".chrono-harness/ci/check.json",
+    "check_config": ".chrono-harness/config.json",
     "context_path": ".chrono-harness/state/collection/event.json",
     "artifact_directory": ".chrono-harness/state/collection/",
-    "facts_config": ".chrono-harness/config.json"
+    "facts_config": ".chrono-harness/config.json",
+    "include_hidden_files": true
   },
   "units": {
     "pr": {
@@ -48,7 +50,8 @@
         ".chrono-harness/ci/install.sh"
       ],
       "context_path": ".chrono-harness/state/linux-process-group/event.json",
-      "artifact_directory": ".chrono-harness/state/linux-process-group/"
+      "artifact_directory": ".chrono-harness/state/linux-process-group/",
+      "judge_config": ".chrono-harness/config-linux-x86_64-ci.json"
     }
   },
   "gather": {
@@ -80,8 +83,10 @@
       "sparse_checkout": [
         ".chrono-harness/",
         ".github/workflows/check.yml",
-        ".config/mise/conf.d/"
-      ]
+        ".config/mise/conf.d/",
+        "rust-toolchain.toml"
+      ],
+      "evidence_directory": ".chrono-harness/state/detection/"
     },
     "evidence_retention_days": 1,
     "component_actions": {
@@ -91,5 +96,17 @@
       "aggregate": "$/.chrono-harness/ci/fixed-components"
     }
   },
-  "actions_lock": ".github/workflows/actions.lock"
+  "actions_lock": ".github/workflows/actions.lock",
+  "standalone_profile": ".chrono-harness/ci/check.json",
+  "requirements_program": ".chrono-harness/bin/chrono-judge-ci",
+  "full_contexts": {
+    "collection": ".chrono-harness/state/collection/full-context.json",
+    "units": {
+      "pr": ".chrono-harness/state/pr/full-context.json",
+      "linux_process_group": ".chrono-harness/state/linux-process-group/full-context.json"
+    },
+    "worktree_origin": {
+      "retained_inputs": ".chrono-harness/state/inputs/retained.json"
+    }
+  }
 }
