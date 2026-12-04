@@ -1,6 +1,6 @@
 [package]
 name = "chrono-pr"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2024"
 publish = false
 description = "Head-bound pull request operations for AI callers"
@@ -39,8 +39,6 @@ json-syntax = "0.13.1"
 rusqlite = { version = "0.43", features = ["bundled", "functions", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tungstenite = { version = "0.30.0", features = ["native-tls"] }
-base64 = "0.23"
 
 [profile.dev]
 opt-level = 1

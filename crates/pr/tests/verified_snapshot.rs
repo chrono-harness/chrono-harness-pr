@@ -6,10 +6,6 @@
 mod gh_fixture;
 
 #[cfg(verus_keep_ghost)]
-#[path = "support/subscription.rs"]
-mod subscription_fixture;
-
-#[cfg(verus_keep_ghost)]
 #[path = "workflow_actions.rs"]
 mod workflow_actions;
 
@@ -39,23 +35,6 @@ mod publication;
 verus! {
 fn deployed_native_check() -> &'static str {
     include_str!("../../../.chrono-harness/native-check.sh")
-}
-
-#[cfg_attr(not(verus_keep_ghost), test)]
-fn subscription_cleanup_requires_the_created_identity() {
-    proof {
-        reveal_strlit("a"); reveal_strlit("ab"); reveal_strlit("cli"); reveal_strlit("web");
-        assert("a"@.len() == 1 && "ab"@.len() == 2);
-        assert("cli"@[0] == 'c' && "web"@[0] == 'w');
-    }
-    expect_snapshot_true(policy::report_pending_deadline(true, None));
-    expect_snapshot_true(!policy::report_pending_deadline(false, None));
-    expect_snapshot_true(!policy::report_pending_deadline(true, Some(23)));
-    expect_snapshot_true(!policy::report_pending_deadline(false, Some(23)));
-    expect_snapshot_true(policy::created_subscription("cli", "a", "a", 23));
-    expect_snapshot_true(!policy::created_subscription("cli", "a", "ab", 23));
-    expect_snapshot_true(!policy::created_subscription("web", "a", "a", 23));
-    expect_snapshot_true(!policy::created_subscription("cli", "a", "a", 0));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

@@ -1,4 +1,4 @@
-//! One existing GitHub webhook delivery may wake a pending query. The final
+//! One GitHub event on the caller's input stream may wake a pending query. The final
 //! state is read independently from GitHub for the original PR and commit.
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
@@ -144,7 +144,10 @@ impl Frames {
                     return Err("notification channel closed before a complete frame".into());
                 }
                 FramePart::AboveLimit => {
-                    return Err("completion notification exceeds configured byte limit".into());
+                    return Err(format!(
+                        "completion notification exceeds output_limit_bytes={}",
+                        self.limit
+                    ));
                 }
                 FramePart::Bytes {
                     payload,

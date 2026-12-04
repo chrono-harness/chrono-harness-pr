@@ -11,8 +11,6 @@ pub(crate) mod run_watch;
 #[path = "snapshot.rs"]
 pub(crate) mod snapshot;
 #[cfg(not(verus_keep_ghost))]
-mod subscription;
-#[cfg(not(verus_keep_ghost))]
 pub mod verified_snapshot;
 
 #[cfg(not(verus_keep_ghost))]
@@ -36,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt [--subscribe]] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -117,7 +115,6 @@ struct Args {
     watch_receipt: bool,
     until_terminal: bool,
     protected_receipt: bool,
-    subscribe: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
@@ -140,7 +137,6 @@ impl Args {
             watch_receipt: false,
             until_terminal: false,
             protected_receipt: false,
-            subscribe: false,
         };
         let mut index = 1;
         while index < raw.len() {
@@ -150,14 +146,6 @@ impl Args {
                     return Err("duplicate --allow-conflict".into());
                 }
                 result.allow_conflict = true;
-                index += 1;
-                continue;
-            }
-            if flag == "--subscribe" && matches!(command, "pr-watch" | "pr-open") {
-                if result.subscribe {
-                    return Err("duplicate --subscribe".into());
-                }
-                result.subscribe = true;
                 index += 1;
                 continue;
             }
@@ -248,9 +236,6 @@ impl Args {
             {
                 return Err("--interval-seconds requires a positive integer".into());
             }
-        }
-        if result.subscribe && !result.protected_receipt && !result.watch_receipt {
-            return Err("--subscribe requires a protected watch receipt".into());
         }
         if command == "run-watch" {
             result.run_id()?;
@@ -997,10 +982,7 @@ impl Client {
             self.config.required_checks = self.protected_checks()?;
             step = "snapshot";
             let run = self.execute(args);
-            let deadline = subscription::report_pending_deadline(
-                self.result["notification_deadline_reached"] == true,
-                self.result["subscription_cleanup_hook_id"].as_u64(),
-            );
+            let deadline = self.result["notification_deadline_reached"] == true;
             if !deadline {
                 run?;
             }
@@ -1095,13 +1077,6 @@ impl Client {
             Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),
             Err(error) => {
                 eprintln!("watch unavailable: {error}");
-                if let Some(id) = self.result["subscription_cleanup_hook_id"].as_u64() {
-                    return protected_receipt(
-                        args,
-                        "query-unavailable",
-                        &format!(" step=subscription-cleanup attempts=1 hook_id={id}"),
-                    );
-                }
                 protected_receipt(
                     args,
                     "query-unavailable",
@@ -1124,38 +1099,18 @@ impl Client {
         }
         let number = args.number()?;
         let head = args.get("--head-sha")?;
-        let current = self.snapshot(number, head, args.allow_conflict)?;
+        let mut current = self.snapshot(number, head, args.allow_conflict)?;
         if args.command == "pr-status" || !verified_snapshot::wait_for_pr(current.outcome) {
             return Ok(());
-        }
-        if args.subscribe {
-            return subscription::with_subscription(self, |client, stream| {
-                let synced = client.snapshot(number, head, args.allow_conflict)?;
-                if !verified_snapshot::wait_for_pr(synced.outcome) {
-                    return Ok(());
-                }
-                client.wait_events(args, synced, |receipt| stream.next(receipt))
-            });
         }
         let mut frames = notification::Frames::stdin(
             self.started + self.budget,
             self.config.output_limit_bytes,
         )?;
-        self.wait_events(args, current, |receipt| frames.next(receipt))
-    }
-
-    fn wait_events(
-        &mut self,
-        args: &Args,
-        mut current: snapshot::Snapshot,
-        mut next_event: impl FnMut(&mut Value) -> Result<Value, String>,
-    ) -> Result<(), String> {
-        let number = args.number()?;
-        let head = args.get("--head-sha")?;
         let mut seen_events = Vec::new();
         let mut readbacks = 0u64;
         loop {
-            let body = next_event(&mut self.result)?;
+            let body = frames.next(&mut self.result)?;
             let Some(event) =
                 notification::pr_event(&body, &self.config.repository, &self.config.base, &current)
             else {
@@ -1215,9 +1170,6 @@ pub fn run_with_open_number(
     raw: &[OsString],
     mut publish: impl FnMut(u64) -> std::io::Result<()>,
 ) -> CliOutput {
-    if raw.len() == 1 && raw[0] == "--internal-resolve-notification-service" {
-        return subscription::resolve_service();
-    }
     if raw.len() == 1 && (raw[0] == "--help" || raw[0] == "-h") {
         return CliOutput {
             exit_code: 0,
