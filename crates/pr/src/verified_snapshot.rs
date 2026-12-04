@@ -28,13 +28,6 @@ pub use client::{record_pr_observation, snapshot::pull_request_merged};
 #[path = "gh_process.rs"]
 mod gh_process;
 #[cfg(verus_keep_ghost)]
-#[path = "subscription.rs"]
-mod subscription;
-#[cfg(verus_keep_ghost)]
-pub use self::subscription::{created_subscription, report_pending_deadline};
-#[cfg(not(verus_keep_ghost))]
-pub use crate::subscription::{created_subscription, report_pending_deadline};
-#[cfg(verus_keep_ghost)]
 #[path = "notification.rs"]
 mod notification;
 #[cfg(verus_keep_ghost)]

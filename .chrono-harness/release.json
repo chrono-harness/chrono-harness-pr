@@ -1,7 +1,7 @@
 {
   "kind": "binary",
   "dependabot_pin": true,
-  "version": "0.1.28",
+  "version": "0.1.29",
   "binary": "chrono-pr",
   "consumer": {
     "repository": "chrono-harness/chrono-harness-example",
