@@ -779,6 +779,28 @@ fn failed_readback_and_missing_or_mismatched_notification_remain_unknown() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn stdin_event_limit_reports_the_configured_bound_without_another_query() {
+    let host = Host::new(vec![api(pending())]);
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
+    )
+    .unwrap();
+    config["output_limit_bytes"] = json!(4096);
+    host.write_config(config);
+    let mut event = completed_event();
+    event["padding"] = json!("x".repeat(4096));
+    let (code, result) = host.watch(&event);
+    assert_eq!(code, 2);
+    assert_eq!(result["outcome"], "unknown");
+    assert_eq!(
+        result["error"],
+        "completion notification exceeds output_limit_bytes=4096"
+    );
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn one_matching_event_wakes_one_factual_readback() {
     let host = Host::new(vec![api(pending()), api(snapshot())]);
     let (code, result) = host.watch(&completed_event());
@@ -1797,6 +1819,16 @@ fn invalid_arguments_and_config_do_no_remote_work() {
         vec!["pr-status", "--pr", "42", "--head-sha", HEAD, "--unknown"],
         vec!["pr-status", "--pr", "42", "--pr", "43", "--head-sha", HEAD],
         vec!["pr-open", "--head", "--base", "--head-sha", HEAD],
+        vec![
+            "pr-watch",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--protected-receipt",
+            "--subscribe",
+        ],
+        vec!["pr-open", "--watch-receipt", "--subscribe"],
         vec!["pr-watch", "--pr", "42", "--head-sha", HEAD, "--draft"],
     ] {
         let h = Host::new(vec![]);
