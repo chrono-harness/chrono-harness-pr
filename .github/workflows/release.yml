@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the release verifier
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        uses: chrono-harness/chrono-harness-host-release@60cf65e4486e02c95835dfc3183f6e6ff406e07f
         with:
           add-to-path: 'true'
 
@@ -127,7 +127,7 @@ jobs:
           artifact-ids: ${{ fromJSON(needs.build.outputs.linux).id }},${{ fromJSON(needs.build.outputs.macos).id }}
           merge-multiple: true
       - name: Install the release verifier
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        uses: chrono-harness/chrono-harness-host-release@60cf65e4486e02c95835dfc3183f6e6ff406e07f
         with:
           add-to-path: 'true'
 
@@ -145,7 +145,7 @@ jobs:
 
       - name: Install the release verifier for the stable Action publisher
         if: needs.source.outputs.mode == 'stable'
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        uses: chrono-harness/chrono-harness-host-release@60cf65e4486e02c95835dfc3183f6e6ff406e07f
         with:
           add-to-path: 'true'
 
