@@ -168,6 +168,7 @@ pub(crate) fn evaluate_checks(
     head: &str,
     required: &[String],
     allow_conflict: bool,
+    legacy_receipt: bool,
 ) -> Result<(), String> {
     let observed = result.head.as_str();
     let state = result.state.as_str();
@@ -320,7 +321,7 @@ pub(crate) fn evaluate_checks(
         if let CheckClass::Unknown = verified_snapshot::classify_check(state) {
             return Err(format!("unknown check conclusion {state}"));
         }
-        states.push(state);
+        states.push(verified_snapshot::receipt_state(state, legacy_receipt));
         result.checks.push(json!({"name":name,"state":state}));
     }
     result.required_suite_ids = required_suites

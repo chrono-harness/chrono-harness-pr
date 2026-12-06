@@ -1055,6 +1055,21 @@ pub fn missing_check_state(observed: Option<&str>) -> (state: &str)
     match observed { Some(state) => state, None => "MISSING" }
 }
 
+/// The legacy consumer accepts GitHub's two non-failing completed check conclusions.
+pub fn receipt_state(state: &str, legacy: bool) -> (effective: &str)
+    ensures effective@ == (if legacy && (state@ == "NEUTRAL"@ || state@ == "SKIPPED"@)
+        { "SUCCESS"@ } else { state@ }),
+{
+    if legacy && (same_text(state, "NEUTRAL") || same_text(state, "SKIPPED")) { "SUCCESS" } else { state }
+}
+
+/// A legacy wait can resume when a notification restores the requested PR revision.
+pub fn receipt_wait_outcome(outcome: &str, legacy: bool) -> (effective: &str)
+    ensures effective@ == (if legacy && outcome@ == "stale"@ { "pending"@ } else { outcome@ }),
+{
+    if legacy && same_text(outcome, "stale") { "pending" } else { outcome }
+}
+
 pub fn watch_green(outcome: &str, expected: &str, observed: &str, complete: bool, states: &[&str])
     -> (green: bool)
     ensures green == (outcome@ == "passed"@ && expected@ == observed@ && complete

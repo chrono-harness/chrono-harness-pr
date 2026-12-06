@@ -264,12 +264,23 @@ fn receipt_interval_validates_without_scheduling_queries() {
 
 #[cfg(not(verus_keep_ghost))]
 fn protected_case(steps: Vec<Value>, expected: &str, hold: bool) -> (i32, String) {
+    receipt_case("--protected-receipt", steps, expected, hold, &[])
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn receipt_case(
+    mode: &str,
+    steps: Vec<Value>,
+    expected: &str,
+    hold: bool,
+    events: &[Value],
+) -> (i32, String) {
     use std::process::Stdio;
     let host = Host::new(steps);
     let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
         .args([
             "pr-watch",
-            "--protected-receipt",
+            mode,
             "--base",
             "dev",
             "--repository",
@@ -287,7 +298,10 @@ fn protected_case(steps: Vec<Value>, expected: &str, hold: bool) -> (i32, String
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let input = child.stdin.take().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for event in events {
+        writeln!(input, "{event}").unwrap();
+    }
     let _keep = hold.then_some(input);
     let output = child.wait_with_output().unwrap();
     (
@@ -376,6 +390,85 @@ fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
         true,
         124,
         "timeout pending=0 missing=1",
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn legacy_receipt_accepts_neutral_and_skipped_and_confirms_the_required_set() {
+    let name = "chrono / collection";
+    for state in ["NEUTRAL", "SKIPPED"] {
+        let mut response = snapshot();
+        response["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] =
+            json!(state);
+        for (last, code, outcome) in [(name, 0, "green"), ("changed", 69, "query-unavailable")] {
+            let steps = vec![
+                branch_protection(&[name]),
+                api(response.clone()),
+                branch_protection(&[last]),
+            ];
+            let (exit, receipt) = receipt_case("--legacy-receipt", steps, HEAD, false, &[]);
+            assert_eq!(exit, code);
+            assert!(receipt.contains(&format!("outcome={outcome}")));
+        }
+        let other = "independent";
+        let missing = vec![branch_protection(&[other, name]), api(response.clone())];
+        let (exit, receipt) = receipt_case("--legacy-receipt", missing, HEAD, true, &[]);
+        assert_eq!(exit, 124);
+        assert!(receipt.contains("outcome=timeout pending=0 missing=1"));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn legacy_wait_only_rechecks_a_stale_snapshot_after_a_matching_event() {
+    let name = "chrono / collection";
+    let mut old = snapshot();
+    let pr = &mut old["data"]["repository"]["pullRequest"];
+    pr["headRefOid"] = json!(OTHER);
+    pr["headRef"]["target"]["oid"] = json!(OTHER);
+    let waiting = || vec![branch_protection(&[name]), api(old.clone())];
+    for (hold, expected, detail) in [(false, 69, "query-unavailable"), (true, 124, "timeout")] {
+        let (code, receipt) = receipt_case("--legacy-receipt", waiting(), HEAD, hold, &[]);
+        assert_eq!(code, expected);
+        assert!(receipt.contains(&format!("outcome={detail}")));
+    }
+    let event = json!({"repository":{"full_name":"example/host"},"ref":"refs/heads/integration/change","before":OTHER,"after":HEAD});
+    let mut unrelated = event.clone();
+    unrelated["repository"]["full_name"] = json!("unrelated/host");
+    let mut moved = event.clone();
+    moved["before"] = json!(HEAD);
+    moved["after"] = json!(OTHER);
+    let moving = vec![
+        branch_protection(&[name]),
+        api(pending()),
+        api(old.clone()),
+        api(snapshot()),
+        branch_protection(&[name]),
+    ];
+    let (code, receipt) = receipt_case(
+        "--legacy-receipt",
+        moving,
+        HEAD,
+        false,
+        &[moved, event.clone()],
+    );
+    assert_eq!(
+        (code, receipt),
+        (
+            0,
+            format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+        )
+    );
+    let mut steps = waiting();
+    steps.extend([api(snapshot()), branch_protection(&[name])]);
+    let (code, receipt) = receipt_case("--legacy-receipt", steps, HEAD, false, &[unrelated, event]);
+    assert_eq!(
+        (code, receipt),
+        (
+            0,
+            format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+        )
     );
 }
 
