@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -115,6 +115,7 @@ struct Args {
     watch_receipt: bool,
     until_terminal: bool,
     protected_receipt: bool,
+    legacy_receipt: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
@@ -137,6 +138,7 @@ impl Args {
             watch_receipt: false,
             until_terminal: false,
             protected_receipt: false,
+            legacy_receipt: false,
         };
         let mut index = 1;
         while index < raw.len() {
@@ -157,11 +159,12 @@ impl Args {
                 index += 1;
                 continue;
             }
-            if flag == "--protected-receipt" && command == "pr-watch" {
+            if matches!(flag, "--protected-receipt" | "--legacy-receipt") && command == "pr-watch" {
                 if result.protected_receipt {
-                    return Err("duplicate --protected-receipt".into());
+                    return Err("select exactly one receipt mode".into());
                 }
                 result.protected_receipt = true;
+                result.legacy_receipt = flag == "--legacy-receipt";
                 index += 1;
                 continue;
             }
@@ -654,7 +657,7 @@ impl Client {
         &mut self,
         number: u64,
         head: &str,
-        allow_conflict: bool,
+        args: &Args,
     ) -> Result<snapshot::Snapshot, String> {
         let raw = self.graphql(
             snapshot::QUERY,
@@ -668,7 +671,8 @@ impl Client {
             &mut parsed,
             head,
             &self.config.required_checks,
-            allow_conflict,
+            args.allow_conflict,
+            args.legacy_receipt,
         );
         if record_pr_observation(active, checks.is_ok()) {
             // A verified terminal PR ends object custody even if this commit's
@@ -884,7 +888,7 @@ impl Client {
             verified_snapshot::OpenCandidate::Reuse(number) => (number, "existing"),
         };
         self.result["pr"] = json!(number);
-        let parsed = self.snapshot(number, head, args.allow_conflict)?;
+        let parsed = self.snapshot(number, head, args)?;
         if verified_snapshot::accept_open_readback(
             &parsed.branch,
             branch,
@@ -1023,54 +1027,65 @@ impl Client {
                 .ok_or("missing observed head")?;
             let expected = args.get("--head-sha")?;
             let complete = observed_names == required && states.len() == required.len();
-            let detail =
-                if verified_snapshot::watch_green(&outcome, expected, head, complete, &states) {
-                    ("green", String::new())
-                } else if outcome == "stale" && head != expected {
-                    ("stale", format!(" observed_head={head}"))
-                } else if head != expected {
-                    return Err("head mismatch".into());
-                } else {
-                    match outcome.as_str() {
-                        "closed" => ("closed", String::new()),
-                        "conflict" => ("red", " check=mergeability state=CONFLICTING".into()),
-                        "failed" if complete => {
-                            let i = states
-                                .iter()
-                                .position(|s| {
-                                    matches!(
-                                        verified_snapshot::classify_check(s),
-                                        verified_snapshot::CheckClass::Failed
-                                    )
-                                })
-                                .ok_or("no failed context")?;
-                            (
-                                "red",
-                                format!(" check={} state={}", observed_names[i], states[i]),
-                            )
-                        }
-                        "timeout" if complete => {
-                            let missing = states.iter().filter(|s| **s == "MISSING").count();
-                            let unfinished = states
-                                .iter()
-                                .filter(|s| {
-                                    matches!(
-                                        verified_snapshot::classify_check(s),
-                                        verified_snapshot::CheckClass::Pending
-                                    )
-                                })
-                                .count();
-                            if unfinished == 0 {
-                                return Err("missing pending observation".into());
-                            }
-                            (
-                                "timeout",
-                                format!(" pending={} missing={missing}", unfinished - missing),
-                            )
-                        }
-                        _ => return Err("incomplete terminal evidence".into()),
+            let policy_states: Vec<_> = states
+                .iter()
+                .map(|state| verified_snapshot::receipt_state(state, args.legacy_receipt))
+                .collect();
+            let detail = if verified_snapshot::watch_green(
+                &outcome,
+                expected,
+                head,
+                complete,
+                &policy_states,
+            ) {
+                ("green", String::new())
+            } else if deadline && args.legacy_receipt && head != expected {
+                ("timeout", format!(" observed_head={head}"))
+            } else if outcome == "stale" && head != expected {
+                ("stale", format!(" observed_head={head}"))
+            } else if head != expected {
+                return Err("head mismatch".into());
+            } else {
+                match outcome.as_str() {
+                    "closed" => ("closed", String::new()),
+                    "conflict" => ("red", " check=mergeability state=CONFLICTING".into()),
+                    "failed" if complete => {
+                        let i = policy_states
+                            .iter()
+                            .position(|s| {
+                                matches!(
+                                    verified_snapshot::classify_check(s),
+                                    verified_snapshot::CheckClass::Failed
+                                )
+                            })
+                            .ok_or("no failed context")?;
+                        (
+                            "red",
+                            format!(" check={} state={}", observed_names[i], states[i]),
+                        )
                     }
-                };
+                    "timeout" if complete => {
+                        let missing = states.iter().filter(|s| **s == "MISSING").count();
+                        let unfinished = states
+                            .iter()
+                            .filter(|s| {
+                                matches!(
+                                    verified_snapshot::classify_check(s),
+                                    verified_snapshot::CheckClass::Pending
+                                )
+                            })
+                            .count();
+                        if unfinished == 0 {
+                            return Err("missing pending observation".into());
+                        }
+                        (
+                            "timeout",
+                            format!(" pending={} missing={missing}", unfinished - missing),
+                        )
+                    }
+                    _ => return Err("incomplete terminal evidence".into()),
+                }
+            };
             Ok(detail)
         })();
         match verdict {
@@ -1099,8 +1114,12 @@ impl Client {
         }
         let number = args.number()?;
         let head = args.get("--head-sha")?;
-        let mut current = self.snapshot(number, head, args.allow_conflict)?;
-        if args.command == "pr-status" || !verified_snapshot::wait_for_pr(current.outcome) {
+        let mut current = self.snapshot(number, head, args)?;
+        let wait_outcome =
+            |value| verified_snapshot::receipt_wait_outcome(value, args.legacy_receipt);
+        if args.command == "pr-status"
+            || !verified_snapshot::wait_for_pr(wait_outcome(current.outcome))
+        {
             return Ok(());
         }
         let mut frames = notification::Frames::stdin(
@@ -1123,7 +1142,7 @@ impl Client {
             self.result["receipts"].as_array_mut().unwrap().truncate(1);
             readbacks += 1;
             self.result["notification_readbacks"] = json!(readbacks);
-            let next = self.snapshot(number, head, args.allow_conflict)?;
+            let next = self.snapshot(number, head, args)?;
             let base_changed = verified_snapshot::report_base_change(
                 &next.state,
                 &current.head,
@@ -1140,7 +1159,7 @@ impl Client {
             );
             if verified_snapshot::finish_watch_mode(
                 args.until_terminal || args.protected_receipt,
-                next.outcome,
+                wait_outcome(next.outcome),
                 base_changed,
                 progress,
             ) {

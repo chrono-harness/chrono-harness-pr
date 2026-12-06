@@ -49,6 +49,24 @@ fn protected_receipt_green_binds_head_and_all_required_states() {
         assert("green"@.len() == 5 && "red"@.len() == 3 && "closed"@.len() == 6);
         assert("stale"@.len() == 5 && "query-unavailable"@.len() == 17 && "timeout"@.len() == 7);
     }
+    let neutral = [policy::receipt_state("NEUTRAL", true)];
+    let skipped_legacy = [policy::receipt_state("SKIPPED", true)];
+    let skipped_strict = [policy::receipt_state("SKIPPED", false)];
+    let failure = [policy::receipt_state("FAILURE", true)];
+    proof {
+        reveal_strlit("NEUTRAL"); reveal_strlit("SKIPPED"); reveal_strlit("FAILURE");
+        reveal_strlit("SUCCESS"); reveal_strlit("pending"); reveal_strlit("stale");
+        assert(skipped_strict@[0]@ != "SUCCESS"@);
+        assert("FAILURE"@[0] == 'F' && "NEUTRAL"@[0] == 'N' && "SKIPPED"@[0] == 'S' && "SUCCESS"@[0] == 'S');
+        assert("FAILURE"@ != "NEUTRAL"@ && "FAILURE"@ != "SKIPPED"@);
+        assert(failure@[0]@ == "FAILURE"@ && failure@[0]@ != "SUCCESS"@);
+    }
+    expect_snapshot_true(policy::watch_green("passed","a","a",true,&neutral));
+    expect_snapshot_true(policy::watch_green("passed","a","a",true,&skipped_legacy));
+    expect_snapshot_true(!policy::watch_green("passed","a","a",true,&skipped_strict));
+    expect_snapshot_true(!policy::watch_green("passed","a","a",true,&failure));
+    expect_snapshot_true(policy::wait_for_pr(policy::receipt_wait_outcome("stale", true)));
+    expect_snapshot_true(!policy::wait_for_pr(policy::receipt_wait_outcome("stale", false)));
     let success = ["SUCCESS","SUCCESS"];
     let skipped = ["SUCCESS","SKIPPED"];
     proof { assert(skipped@[1]@ != "SUCCESS"@); }
