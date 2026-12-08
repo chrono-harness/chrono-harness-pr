@@ -1050,7 +1050,11 @@
           "kind": "test-execution",
           "to": "test:pr-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "crates/pr/tests/fixtures/snapshot.json",

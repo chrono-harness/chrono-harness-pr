@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(verus_keep_ghost)]
+#[path = "contribution_queue.rs"]
+mod contribution_queue;
+
+#[cfg(verus_keep_ghost)]
 #[path = "support/gh.rs"]
 mod gh_fixture;
 
@@ -33,24 +37,7 @@ use vstd::vpanic as panic;
 mod publication;
 
 verus! {
-#[cfg_attr(not(verus_keep_ghost), test)]
-fn contribution_queue_requires_refreshed_identity_and_bound_evidence() {
-    let value = policy::queue_checks_supported(true, true, true, true);
-    assert(value);
-    let value = policy::queue_checks_supported(true, false, true, true);
-    assert(!value);
-    let value = policy::queue_rule_supported(true, false, true, true);
-    assert(!value);
-    let value = policy::queue_check_passed(true, false);
-    assert(!value);
-    let (policy_changed, checks_changed, identity_changed, ready) =
-        policy::queue_refresh(false, false, true);
-    assert(policy_changed && !checks_changed && !identity_changed && !ready);
-    let (_, _, changed, eligible) = policy::queue_refresh(true, true, false);
-    assert(changed && !eligible);
-    let (_, _, _, passed) = policy::queue_refresh(true, true, true);
-    assert(passed);
-}
+
 
 fn deployed_native_check() -> &'static str {
     include_str!("../../../.chrono-harness/native-check.sh")

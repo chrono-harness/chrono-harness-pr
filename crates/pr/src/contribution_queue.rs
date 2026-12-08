@@ -1,20 +1,50 @@
-mod evidence;
-mod transport;
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+verus! {
+/// Invalidate the previously eligible PR for exactly the evidence that changed.
+pub fn queue_refresh(policy_stable: bool, checks_stable: bool, identity_stable: bool) -> (flags: (bool,bool,bool,bool))
+    ensures
+        flags.0 == !policy_stable,
+        flags.1 == (policy_stable && !checks_stable),
+        flags.2 == !identity_stable,
+        flags.3 == (policy_stable && checks_stable && identity_stable),
+        flags.3 == !(flags.0 || flags.1 || flags.2),
+{
+    (!policy_stable, policy_stable && !checks_stable, !identity_stable,
+        policy_stable && checks_stable && identity_stable)
+}
+}
+
+#[path = "contribution_queue/evidence.rs"]
+pub(crate) mod evidence;
+#[path = "contribution_queue/transport.rs"]
+pub(crate) mod transport;
+
+#[cfg(not(verus_keep_ghost))]
 use crate::CliOutput;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
 };
+#[cfg(not(verus_keep_ghost))]
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+#[cfg(not(verus_keep_ghost))]
 use transport::GitHub;
 
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Error>;
+#[cfg(not(verus_keep_ghost))]
 struct Error {
     code: &'static str,
     message: String,
 }
+#[cfg(not(verus_keep_ghost))]
 impl Error {
     fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
@@ -30,17 +60,21 @@ impl Error {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .expect("UTC timestamp")
 }
+#[cfg(not(verus_keep_ghost))]
 fn text(value: &Value) -> Result<&str> {
     value.as_str().ok_or_else(Error::response)
 }
+#[cfg(not(verus_keep_ghost))]
 fn positive(value: &Value) -> bool {
     value.as_u64().is_some_and(|v| v > 0)
 }
+#[cfg(not(verus_keep_ghost))]
 fn login(user: &Value) -> Result<&str> {
     user["login"]
         .as_str()
@@ -56,6 +90,7 @@ fn login(user: &Value) -> Result<&str> {
             )
         })
 }
+#[cfg(not(verus_keep_ghost))]
 fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
     let actor = login(&api.get("/user", &[])?)?.to_ascii_lowercase();
     let membership = api.get(&format!("/user/memberships/orgs/{org}"), &[])?;
@@ -84,9 +119,11 @@ fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
     }
     Ok(roster)
 }
+#[cfg(not(verus_keep_ghost))]
 fn valid_sha(value: &Value) -> bool {
     value.as_str().is_some_and(crate::snapshot::sha)
 }
+#[cfg(not(verus_keep_ghost))]
 fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
     let mut reasons = Vec::new();
     let mut add = |code| reasons.push(json!({"code":code}));
@@ -112,6 +149,7 @@ fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
     }
     reasons
 }
+#[cfg(not(verus_keep_ghost))]
 fn pr_identity(pr: &Value) -> Result<Value> {
     Ok(json!([
         pr["number"],
@@ -126,11 +164,13 @@ fn pr_identity(pr: &Value) -> Result<Value> {
         pr["merge_commit_sha"]
     ]))
 }
+#[cfg(not(verus_keep_ghost))]
 fn snapshot(repo: &str, number: Option<i64>) -> Value {
     json!({"schema_version":"contribution-queue.v1","status":"ok","repo":repo,
         "snapshot":{"started_at":now(),"completed_at":null,"focused_pr":number,"atomic":false,"owner_visibility":"unverified","issues_scanned":number.is_none()},
         "prs":{"ready":[],"waiting":[]},"issues":{"triage":[]},"excluded_owners":{"prs":0,"issues":0}})
 }
+#[cfg(not(verus_keep_ghost))]
 fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
     let (org, project) = repo.split_once('/').unwrap_or(("", ""));
     let valid_org = org
@@ -285,7 +325,7 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
         let identity_stable =
             pr_identity(&updated)? == pr_identity(&pr)? && pr_reasons(&updated, repo_id).is_empty();
         let (policy_changed, checks_changed, snapshot_changed, accepted) =
-            crate::verified_snapshot::queue_refresh(policy_stable, checks_stable, identity_stable);
+            queue_refresh(policy_stable, checks_stable, identity_stable);
         if policy_changed {
             reasons.push(json!({"code":"policy_changed"}));
         }
@@ -322,6 +362,7 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
     Ok(result)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn run(args: &[OsString]) -> CliOutput {
     const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nRead a fresh external contribution snapshot. Use --pr to select one pull request without listing issues.\n";
     if args.iter().any(|s| s == "--help" || s == "-h") {

@@ -1,15 +1,42 @@
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+/// Distinguish a complete page from overrun and short-page truncation.
+pub fn queue_page_state(length: u64, count: Option<u64>, short: bool) -> (state: (bool,bool,bool))
+    ensures
+        state.0 == (count.is_some() && length > count.unwrap()),
+        state.1 == (short && count.is_some() && length < count.unwrap()),
+        state.2 == (if count.is_some() {length == count.unwrap()} else {short}),
+{
+    match count {
+        Some(total) => (length > total, short && length < total, length == total),
+        None => (false, false, short),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::{Error, Result};
+#[cfg(not(verus_keep_ghost))]
 use crate::gh_process;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     path::PathBuf,
     time::Duration,
 };
+#[cfg(not(verus_keep_ghost))]
 use uuid::Uuid;
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn encoded(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -23,6 +50,7 @@ pub(super) fn encoded(text: &str) -> String {
     out
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn fingerprint(value: &Value) -> String {
     // The original fingerprint uses sorted compact JSON with Python's ensure_ascii.
     let serialized = serde_json::to_string(value).expect("JSON value");
@@ -43,11 +71,13 @@ pub(super) fn fingerprint(value: &Value) -> String {
         .collect()
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct GitHub {
     root: PathBuf,
     environment: BTreeMap<String, String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl GitHub {
     pub fn new() -> Result<Self> {
         let root = env::current_dir().map_err(|_| Error::response())?;
@@ -166,22 +196,21 @@ impl GitHub {
                 }
             }
             rows.extend_from_slice(batch);
-            if expected.is_some_and(|n| rows.len() as u64 > n) {
+            let (grew, incomplete, complete) =
+                queue_page_state(rows.len() as u64, expected, batch.len() < 100);
+            if grew {
                 return Err(Error::new(
                     "pagination_changed",
                     format!("List grew while paginating {path}; retry scan"),
                 ));
             }
-            if batch.len() < 100 {
-                if expected.is_some_and(|n| rows.len() as u64 != n) {
-                    return Err(Error::new(
-                        "pagination_incomplete",
-                        format!("Incomplete list from {path}; retry scan"),
-                    ));
-                }
-                return Ok(rows);
+            if incomplete {
+                return Err(Error::new(
+                    "pagination_incomplete",
+                    format!("Incomplete list from {path}; retry scan"),
+                ));
             }
-            if Some(rows.len() as u64) == expected {
+            if complete {
                 return Ok(rows);
             }
         }

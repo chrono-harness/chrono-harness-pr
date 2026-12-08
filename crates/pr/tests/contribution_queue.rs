@@ -1,14 +1,55 @@
-#![cfg(feature = "test-gh")]
+#![allow(unexpected_cfgs)]
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::policy;
+#[cfg(not(verus_keep_ghost))]
+use chrono_pr::verified_snapshot as policy;
+
+verus! {
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn contribution_queue_requires_refreshed_identity_and_bound_evidence() {
+    let value = policy::queue_checks_supported(true, true, true, true);
+    assert(value);
+    let value = policy::queue_checks_supported(true, false, true, true);
+    assert(!value);
+    let value = policy::queue_rule_supported(true, false, true, true);
+    assert(!value);
+    let value = policy::queue_check_passed(true, false);
+    assert(!value);
+    let (policy_changed, checks_changed, identity_changed, ready) =
+        policy::queue_refresh(false, false, true);
+    assert(policy_changed && !checks_changed && !identity_changed && !ready);
+    let (_, _, changed, eligible) = policy::queue_refresh(true, true, false);
+    assert(changed && !eligible);
+    let (_, _, _, passed) = policy::queue_refresh(true, true, true);
+    assert(passed);
+    let (grew, incomplete, complete) = policy::queue_page_state(99, Some(100), true);
+    assert(!grew && incomplete && !complete);
+    let (_, _, exact) = policy::queue_page_state(100, Some(100), false);
+    assert(exact);
+}
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 use serde_json::{Value, json};
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 use std::{collections::BTreeSet, fs, os::unix::fs::symlink, path::Path, process::Command};
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 use tempfile::tempdir;
 
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 const REPO: &str = "the-omega-institute/trureturing";
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 const ROOT: &str = "/repos/the-omega-institute/trureturing";
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/contribution-queue.json")).unwrap()
 }
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value, Vec<String>) {
     let tmp = tempdir().unwrap();
     let data = fixture();
@@ -93,6 +134,7 @@ fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value,
     assert_eq!(calls, paths);
     (result.status.code().unwrap(), report, calls)
 }
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
 fn full_snapshot_separates_external_issues_and_ready_prs() {
     let (code, v, _) = run(|_, _, _| {}, false);
@@ -103,6 +145,7 @@ fn full_snapshot_separates_external_issues_and_ready_prs() {
     assert_eq!(v["prs"]["waiting"], json!([]));
     assert_eq!(v["issues"]["triage"][0]["number"], 11);
 }
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
 fn focused_snapshot_invalidates_an_identity_change() {
     let (code, v, calls) = run(
@@ -122,6 +165,7 @@ fn focused_snapshot_invalidates_an_identity_change() {
     assert_eq!(v["snapshot"]["issues_scanned"], false);
     assert!(!calls.iter().any(|p| p.ends_with("/issues")));
 }
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
 fn changed_owner_roster_discards_completed_classifications() {
     let (code, v, _) = run(

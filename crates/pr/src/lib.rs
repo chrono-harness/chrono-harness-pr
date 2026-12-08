@@ -1,7 +1,7 @@
 #![allow(unexpected_cfgs)]
 
-#[cfg(not(verus_keep_ghost))]
-mod contribution_queue;
+#[path = "contribution_queue.rs"]
+pub(crate) mod contribution_queue;
 #[cfg(not(verus_keep_ghost))]
 mod gh_process;
 #[cfg(not(verus_keep_ghost))]

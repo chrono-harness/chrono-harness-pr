@@ -47,6 +47,19 @@ pub use crate::{
     notification::{FramePart, frame_part},
 };
 
+#[cfg(not(verus_keep_ghost))]
+pub use crate::contribution_queue::{
+    evidence::{queue_check_passed, queue_checks_supported, queue_rule_supported},
+    queue_refresh,
+    transport::queue_page_state,
+};
+#[cfg(verus_keep_ghost)]
+pub use client::contribution_queue::{
+    evidence::{queue_check_passed, queue_checks_supported, queue_rule_supported},
+    queue_refresh,
+    transport::queue_page_state,
+};
+
 /// Bind the standard UTF-8 and whitespace observations to the creation policy.
 #[cfg(not(verus_keep_ghost))]
 pub fn decode_creation_receipt(stdout: &[u8], repository: &str) -> Result<u64, &'static str> {
@@ -57,37 +70,7 @@ pub fn decode_creation_receipt(stdout: &[u8], repository: &str) -> Result<u64, &
 }
 
 verus! {
-/// Invalidate the previously eligible PR for exactly the evidence that changed.
-pub fn queue_refresh(policy_stable: bool, checks_stable: bool, identity_stable: bool) -> (flags: (bool,bool,bool,bool))
-    ensures
-        flags.0 == !policy_stable,
-        flags.1 == (policy_stable && !checks_stable),
-        flags.2 == !identity_stable,
-        flags.3 == (policy_stable && checks_stable && identity_stable),
-        flags.3 == !(flags.0 || flags.1 || flags.2),
-{
-    (!policy_stable, policy_stable && !checks_stable, !identity_stable,
-        policy_stable && checks_stable && identity_stable)
-}
 
-/// The queue models only an exact, nonempty set of protected Actions checks.
-pub fn queue_checks_supported(nonempty: bool, actions_bound: bool, same_contexts: bool, unique: bool) -> (accepted: bool)
-    ensures accepted == (nonempty && actions_bound && same_contexts && unique),
-{
-    nonempty && actions_bound && same_contexts && unique
-}
-
-pub fn queue_rule_supported(check_rule: bool, non_strict: bool, actions_bound: bool, same_contexts: bool) -> (accepted: bool)
-    ensures accepted == (check_rule && non_strict && actions_bound && same_contexts),
-{
-    check_rule && non_strict && actions_bound && same_contexts
-}
-
-pub fn queue_check_passed(completed: bool, success: bool) -> (accepted: bool)
-    ensures accepted == (completed && success),
-{
-    completed && success
-}
 
 
 /// Only a successfully completed gh invocation supplies bytes for an operation response.

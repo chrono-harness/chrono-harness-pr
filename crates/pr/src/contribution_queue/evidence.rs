@@ -1,11 +1,42 @@
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+/// The queue models only an exact, nonempty set of protected Actions checks.
+pub fn queue_checks_supported(nonempty: bool, actions_bound: bool, same_contexts: bool, unique: bool) -> (accepted: bool)
+    ensures accepted == (nonempty && actions_bound && same_contexts && unique),
+{
+    nonempty && actions_bound && same_contexts && unique
+}
+
+pub fn queue_rule_supported(check_rule: bool, non_strict: bool, actions_bound: bool, same_contexts: bool) -> (accepted: bool)
+    ensures accepted == (check_rule && non_strict && actions_bound && same_contexts),
+{
+    check_rule && non_strict && actions_bound && same_contexts
+}
+
+pub fn queue_check_passed(completed: bool, success: bool) -> (accepted: bool)
+    ensures accepted == (completed && success),
+{
+    completed && success
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::transport::{GitHub, encoded, fingerprint};
+#[cfg(not(verus_keep_ghost))]
 use super::{Error, Result, text};
-use crate::verified_snapshot::{queue_check_passed, queue_checks_supported, queue_rule_supported};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeSet;
 
+#[cfg(not(verus_keep_ghost))]
 const ACTIONS: u64 = 15368;
 
+#[cfg(not(verus_keep_ghost))]
 fn contexts(checks: &[Value]) -> Option<Vec<&str>> {
     checks
         .iter()
@@ -13,6 +44,7 @@ fn contexts(checks: &[Value]) -> Option<Vec<&str>> {
         .collect()
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn policy(api: &GitHub, root: &str, branch: &str) -> Result<Value> {
     let branch = encoded(branch);
     let protection = api.get(&format!("{root}/branches/{branch}/protection"), &[])?;
@@ -78,6 +110,7 @@ pub(super) fn policy(api: &GitHub, root: &str, branch: &str) -> Result<Value> {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn ci(
     api: &GitHub,
     root: &str,
@@ -132,7 +165,7 @@ pub(super) fn ci(
             .iter()
             .filter(|s| s["context"] == context)
             .max_by_key(|s| s["id"].as_u64().unwrap_or(0))
-            && latest["state"] != "success"
+            .filter(|s| s["state"] != "success")
         {
             reasons.push(json!({"code":"required_status_not_successful","context":context,"status_id":latest["id"],"state":latest["state"]}));
         }
