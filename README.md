@@ -29,6 +29,8 @@ chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --bod
 chrono-pr pr-open --head my-branch --resolve-head --message-file message.md
 chrono-pr pr-status --pr 42 --head-sha "$head_sha"
 chrono-pr pr-status --pr 42 --head-sha "$head_sha" --base integration/topic
+chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY
+chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY --pr 42
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.jsonl
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev < completion.jsonl
@@ -85,6 +87,8 @@ gh run view 46544716462 --attempt 1 -R the-omega-institute/trureturing \
 脚本或 LLM 可以调用一次 `chrono-pr run-watch --run ID --head-sha SHA` 等待 CI。命令先用 `gh run view` 核对提交。运行仍在进行时，它调用 `gh run watch` 阻塞等待，由 GitHub CLI 按 `watch_interval_seconds` 轮询（缺省 60 秒）。等待结束后按首次观察的 attempt 读取作业和步骤。已完成的运行在首次查询后直接返回。
 
 输出为 `chrono-run-result/v1`。成功返回 `passed`（退出 0），CI 失败返回 `failed`（1），提交不符返回 `stale`（4）。总时限由 `watch_timeout_seconds` 控制。超时、GitHub CLI 报错或无法确认终态时返回 `unknown`（2），附已有快照和查询回执。
+
+贡献队列使用当前 GitHub CLI 凭据，只发送 GitHub.com GET 请求。组织成员需要能枚举所有管理员。全量快照将外部 issue 列入分诊，排除组织管理员的提交；传入 `--pr` 仅检查指定 PR。输出 `contribution-queue.v1`，分别列出有资格评审和仍需等待的 PR。候选在输出前复核保护规则、同一 head 的检查、PR 身份和管理员名单。权限不足或证据无效时返回错误快照并退出 2。
 
 每次调用为 gh 建立专属进程组。启动器退出后，macOS 通过 kqueue、Linux 通过 pidfd 等候组内仍在工作的成员，包括已关闭标准流的成员。收到退出事件后重新核对组内成员，调用超时会取消原进程组。无法确认进程组已经结束时，该次请求返回 unknown。
 

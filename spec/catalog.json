@@ -243,6 +243,21 @@
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921",
         "https://github.com/chrono-harness/chrono-harness-pr/issues/12#issuecomment-7126490597"
       ]
+    },
+    {
+      "id": "pr/contribution-queue",
+      "title": "只读观察外部贡献的评审资格",
+      "behavior": "通过完整或单个 PR 的 GitHub 快照为维护者报告分诊和评审资格。",
+      "acceptance": [
+        "排除组织管理员，单 PR 保持独立，完整模式区分待评审、等待和 issue 分诊。",
+        "重新核实 GitHub Actions 绑定的保护检查、规则、PR 身份和管理员可见性。失败时返回版本化空分类与非零状态。"
+      ],
+      "requires": [
+        "pr/remote-result-and-child-exit"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/177"
+      ]
     }
   ],
   "deliveries": [
