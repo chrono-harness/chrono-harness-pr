@@ -1,5 +1,7 @@
 #![allow(unexpected_cfgs)]
 
+#[path = "contribution_queue.rs"]
+pub(crate) mod contribution_queue;
 #[cfg(not(verus_keep_ghost))]
 mod gh_process;
 #[cfg(not(verus_keep_ghost))]
@@ -34,7 +36,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -1195,6 +1197,9 @@ pub fn run_with_open_number(
             stdout: HELP.into(),
             stderr: String::new(),
         };
+    }
+    if raw.first().is_some_and(|arg| arg == "contribution-queue") {
+        return contribution_queue::run(&raw[1..]);
     }
     if raw.first().is_some_and(|arg| arg == "pr-reminders") {
         return reminders::list(raw);

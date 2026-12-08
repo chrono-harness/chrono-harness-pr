@@ -36,4 +36,5 @@ coverage_failure() {
 stem=$(chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$scratch/build.jsonl") ||
   coverage_failure "native library was not identified"
 chrono-host-bootstrap check-compiler-sources native "$stem" \
+  src/contribution_queue.rs src/contribution_queue/evidence.rs src/contribution_queue/transport.rs \
   src/verified_snapshot.rs src/snapshot.rs src/notification.rs src/run_watch.rs src/reminders.rs src/lib.rs || coverage_failure "native library differs from required sources"

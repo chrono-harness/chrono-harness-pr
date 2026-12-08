@@ -47,6 +47,19 @@ pub use crate::{
     notification::{FramePart, frame_part},
 };
 
+#[cfg(not(verus_keep_ghost))]
+pub use crate::contribution_queue::{
+    evidence::{queue_check_passed, queue_checks_supported, queue_rule_supported},
+    queue_refresh,
+    transport::queue_page_state,
+};
+#[cfg(verus_keep_ghost)]
+pub use client::contribution_queue::{
+    evidence::{queue_check_passed, queue_checks_supported, queue_rule_supported},
+    queue_refresh,
+    transport::queue_page_state,
+};
+
 /// Bind the standard UTF-8 and whitespace observations to the creation policy.
 #[cfg(not(verus_keep_ghost))]
 pub fn decode_creation_receipt(stdout: &[u8], repository: &str) -> Result<u64, &'static str> {
@@ -57,6 +70,8 @@ pub fn decode_creation_receipt(stdout: &[u8], repository: &str) -> Result<u64, &
 }
 
 verus! {
+
+
 
 /// Only a successfully completed gh invocation supplies bytes for an operation response.
 pub enum CommandReply<E> {

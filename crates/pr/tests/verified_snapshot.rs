@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(verus_keep_ghost)]
+#[path = "contribution_queue.rs"]
+mod contribution_queue;
+
+#[cfg(verus_keep_ghost)]
 #[path = "support/gh.rs"]
 mod gh_fixture;
 
@@ -33,6 +37,8 @@ use vstd::vpanic as panic;
 mod publication;
 
 verus! {
+
+
 fn deployed_native_check() -> &'static str {
     include_str!("../../../.chrono-harness/native-check.sh")
 }
