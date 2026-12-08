@@ -25,6 +25,7 @@ export CARGO_NET_OFFLINE=true
 cargo fmt --check --manifest-path crates/pr/Cargo.toml
 product=crates/pr/Cargo.toml
 cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl"
+python3 -I -B crates/pr/tests/contribution_queue_contract/contract.py "$CARGO_TARGET_DIR/debug/chrono-pr"
 cargo test --locked --features test-gh --manifest-path crates/pr/Cargo.toml -- --test-threads=2
 
 coverage_failure() {

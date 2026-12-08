@@ -96,6 +96,14 @@ gh run view 46544716462 --attempt 1 -R the-omega-institute/trureturing \
 
 安装本仓固定的 Rust 工具链和 Verus `0.2026.04.24.f8e1704`，运行 `VERUS=/path/to/verus ./check.sh`。所有测试、命令替身和证明根都位于本仓的 `crates/pr` 产品内。构建发行二进制使用 `cargo build --release --locked --manifest-path crates/pr/Cargo.toml`。
 
+贡献队列 CLI 的离线契约位于 `crates/pr/tests/contribution_queue_contract/`。下游可从发行对应的完整源码提交取得该目录的 `contract.py` 与 `historical.json`，保持两个文件相邻，并从任意工作目录调用已安装的二进制。
+
+```sh
+python3 -I -B /absolute/path/to/contract.py /absolute/path/to/chrono-pr
+```
+
+测试只使用 Python 标准库，隔离进程环境并模拟 GitHub GET 响应。原生检查也执行同一入口。
+
 ## 预览和正式发布
 
 `.chrono-harness/release.json` 登记目标版本、消费仓库的分支、安装清单和实际验收作业。dev 的 push 检查成功后，Release chrono-pr 工作流为该提交创建 `v<version>-alpha.<check run_number>`，在 macOS arm64 和 Linux x86_64 编译并运行程序，发布两个二进制及 SHA256SUMS。
