@@ -44,18 +44,6 @@
       }
     },
     {
-      "path": ".chrono-harness/build-release.sh",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:pr-tests"
-        }
-      ]
-    },
-    {
       "path": ".chrono-harness/ci/check.json",
       "owner": "host",
       "surface": "product",

@@ -120,14 +120,20 @@ mod native {
 
     #[test]
     fn binary_release_has_its_host_build_and_checked_workflow() {
-        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+        use std::path::Path;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let plan: serde_json::Value =
             serde_json::from_str(include_str!("../../../.chrono-harness/release.json")).unwrap();
         assert_eq!(plan["kind"], "binary");
         assert_eq!(plan["binary"], env!("CARGO_PKG_NAME"));
-        let build = root.join(plan["build"].as_str().unwrap());
-        assert_ne!(fs::metadata(build).unwrap().permissions().mode() & 0o111, 0);
+        let manifest = root.join(plan["build"]["cargo_manifest"].as_str().unwrap());
+        assert_eq!(
+            manifest.canonicalize().unwrap(),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("Cargo.toml")
+                .canonicalize()
+                .unwrap()
+        );
         assert!(
             root.join(".github/workflows")
                 .join(plan["check"]["file"].as_str().unwrap())
