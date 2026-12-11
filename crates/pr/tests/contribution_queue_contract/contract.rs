@@ -33,6 +33,48 @@ pub fn observation_nonce(bytes: &[u8]) -> (valid: bool)
     }
     true
 }
+/// Each UTC timestamp has a whole second or one to nine fractional digits.
+pub open spec fn timestamp_byte(i: int, size: int, b: u8) -> bool {
+    if i == size - 1 { b == 90 }
+    else if i == 4 || i == 7 { b == 45 }
+    else if i == 10 { b == 84 }
+    else if i == 13 || i == 16 { b == 58 }
+    else if i == 19 { b == 46 }
+    else { 48 <= b && b <= 57 }
+}
+
+pub fn timestamp_shape(bytes: &[u8]) -> (valid: bool)
+    ensures valid == ((bytes.len() == 20 || 22 <= bytes.len() <= 30)
+        && forall|i: int| 0 <= i < bytes.len() ==> timestamp_byte(i, bytes.len() as int, #[trigger] bytes@[i]))
+{
+    let size = bytes.len();
+    if size != 20 && (size < 22 || size > 30) { return false; }
+    let mut i = 0;
+    while i < size
+        invariant i <= size, size == bytes.len(), 20 <= size <= 30,
+            forall|j: int| 0 <= j < i ==> timestamp_byte(j, size as int, #[trigger] bytes@[j]),
+        decreases size - i,
+    {
+        let b = bytes[i];
+        let accepted = if i == size - 1 { b == 90u8 }
+            else if i == 4 || i == 7 { b == 45u8 }
+            else if i == 10 { b == 84u8 }
+            else if i == 13 || i == 16 { b == 58u8 }
+            else if i == 19 { b == 46u8 }
+            else { 48u8 <= b && b <= 57u8 };
+        if !accepted { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn observation_time_field(key: &String) -> (yes: bool)
+    ensures yes == (key@ == "started_at"@ || key@ == "completed_at"@
+        || key@ == "observed_at"@ || key@ == "validated_at"@)
+{
+    *key == "started_at".to_string() || *key == "completed_at".to_string() || *key == "observed_at".to_string() || *key == "validated_at".to_string()
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -107,30 +149,13 @@ mod offline {
     }
 
     fn valid_time(s: &str) -> bool {
-        let b = s.as_bytes();
-        if !(20..=30).contains(&b.len()) || !s.is_ascii() || !s.ends_with('Z') {
+        if !super::timestamp_shape(s.as_bytes()) {
             return false;
         }
-        if [4, 7, 10, 13, 16].into_iter().map(|i| b[i]).ne(*b"--T::") {
-            return false;
-        }
-        if b.len() != 20
-            && (b.len() < 22 || b[19] != b'.' || !b[20..b.len() - 1].iter().all(u8::is_ascii_digit))
-        {
-            return false;
-        }
-        let number = |start, end| -> Option<u8> {
-            let digits = &s[start..end];
-            digits
-                .as_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-                .then(|| digits.parse().ok())
-                .flatten()
-        };
+        let number = |start: usize, end: usize| s[start..end].parse::<u8>().ok();
         let date_time = || {
             let year: i32 = s[..4].parse().ok()?;
-            if year < 1 || !b[..4].iter().all(u8::is_ascii_digit) {
+            if year < 1 {
                 return None;
             }
             Date::from_calendar_date(year, Month::try_from(number(5, 7)?).ok()?, number(8, 10)?)
@@ -144,10 +169,7 @@ mod offline {
         match value {
             Value::Object(fields) => {
                 for (key, item) in fields {
-                    if matches!(
-                        key.as_str(),
-                        "started_at" | "completed_at" | "observed_at" | "validated_at"
-                    ) {
+                    if super::observation_time_field(key) {
                         assert!(item.as_str().is_some_and(valid_time), "{key}: {item}");
                         *item = json!("<observation-time>");
                     } else {
