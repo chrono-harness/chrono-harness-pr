@@ -115,7 +115,7 @@ cargo build --locked --manifest-path crates/pr/Cargo.toml --example contribution
 python3 -I -B /absolute/path/to/contract.py /absolute/path/to/chrono-pr
 ```
 
-`contract.py` 是标准 Python zipapp。`launcher/__main__.py` 是可读的启动源码，负责参数、选择平台和临时目录。归档内的两个原生程序来自 [`v0.1.31-alpha.323`](https://github.com/chrono-harness/chrono-harness-pr/releases/tag/v0.1.31-alpha.323)，按该发行的 `SHA256SUMS` 核对。Rust 验收器使用调用方相邻的历史样本，逐场景输出结果，完成 75 个场景后退出 0。重新打包时，将已核对摘要的两个发行文件和 `launcher/__main__.py` 平放在同一暂存目录，再运行 `python3 -m zipapp --compress STAGE -o contract.py`。
+`contract.py` 是标准 Python zipapp。`launcher/__main__.py` 是可读的启动源码，负责参数、选择平台和临时目录。归档内的两个原生程序来自 [`v0.1.31-alpha.335`](https://github.com/chrono-harness/chrono-harness-pr/releases/tag/v0.1.31-alpha.335)，按该发行的 `SHA256SUMS` 核对。Rust 验收器使用调用方相邻的历史样本，逐场景输出结果，完成 75 个场景后退出 0。旧驱动的 `contract.py --mock-gh ...` 也由同一 Rust 程序执行。它从当前目录读取 `tape.json`，先追加 `calls.jsonl`，成功送出响应后追加 `delivered.jsonl`。重新打包时，将已核对摘要的两个发行文件和 `launcher/__main__.py` 平放在同一暂存目录，再运行 `python3 -m zipapp --compress STAGE -o contract.py`。
 
 ## 预览和正式发布
 
