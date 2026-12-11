@@ -25,7 +25,7 @@ export CARGO_NET_OFFLINE=true
 cargo fmt --check --manifest-path crates/pr/Cargo.toml
 product=crates/pr/Cargo.toml
 cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl"
-cargo run --locked --quiet --manifest-path "$product" --example contribution-queue-contract -- "$CARGO_TARGET_DIR/debug/chrono-pr"
+"$CARGO_TARGET_DIR/debug/chrono-pr" verify-contribution-queue "$CARGO_TARGET_DIR/debug/chrono-pr"
 cargo test --locked --features test-gh --manifest-path crates/pr/Cargo.toml -- --test-threads=2
 
 coverage_failure() {
@@ -37,5 +37,5 @@ coverage_failure() {
 stem=$(chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$scratch/build.jsonl") ||
   coverage_failure "native library was not identified"
 chrono-host-bootstrap check-compiler-sources native "$stem" \
-  src/contribution_queue.rs src/contribution_queue/evidence.rs src/contribution_queue/transport.rs \
+  src/contract_replay.rs src/offline_contract.rs src/contribution_queue.rs src/contribution_queue/evidence.rs src/contribution_queue/transport.rs \
   src/verified_snapshot.rs src/snapshot.rs src/notification.rs src/run_watch.rs src/reminders.rs src/lib.rs || coverage_failure "native library differs from required sources"

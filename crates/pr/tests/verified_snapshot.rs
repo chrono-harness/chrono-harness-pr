@@ -3,7 +3,7 @@
 
 #[cfg(verus_keep_ghost)]
 #[path = "contribution_queue_contract/contract.rs"]
-mod offline_contract;
+mod standalone_contract;
 
 #[cfg(verus_keep_ghost)]
 #[path = "contribution_queue.rs"]

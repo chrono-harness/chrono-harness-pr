@@ -59,7 +59,21 @@ fn main() -> std::process::ExitCode {
     use std::os::fd::AsFd;
     use std::process::ExitCode;
 
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let mut argv = std::env::args_os();
+    chrono_pr::offline_contract::dispatch_fixture(&argv.next().unwrap());
+    let args = argv.collect::<Vec<_>>();
+    if args
+        .first()
+        .is_some_and(|name| name == "verify-contribution-queue")
+    {
+        return match chrono_pr::offline_contract::verify(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let result = chrono_pr::run_with_open_number(&args, |number| {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "{number}")?;
