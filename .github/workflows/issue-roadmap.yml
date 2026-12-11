@@ -9,7 +9,7 @@ on:
     types: [completed]
   push:
     branches: ["dev"]
-    paths: [.chrono-harness/release.json, .github/roadmap.cjs, .github/workflows/issue-roadmap.yml]
+    paths: [.chrono-harness/release.json, .github/workflows/issue-roadmap.yml]
   workflow_dispatch:
 permissions:
   contents: read
