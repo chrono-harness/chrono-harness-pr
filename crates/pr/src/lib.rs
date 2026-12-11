@@ -1,5 +1,10 @@
 #![allow(unexpected_cfgs)]
 
+#[path = "contract_replay.rs"]
+mod contract_replay;
+#[path = "offline_contract.rs"]
+pub mod offline_contract;
+
 #[path = "contribution_queue.rs"]
 pub(crate) mod contribution_queue;
 #[cfg(not(verus_keep_ghost))]

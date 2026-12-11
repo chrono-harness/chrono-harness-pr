@@ -48,6 +48,24 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[test]
+#[cfg(not(verus_keep_ghost))]
+fn offline_verifier_reports_failed_scenario_with_exit_one() {
+    let rejected = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .arg("verify-contribution-queue")
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    let diagnostic = std::str::from_utf8(&rejected.stderr).unwrap();
+    assert!(
+        diagnostic
+            .contains("test_combined_latest_success_and_unrequired_legacy_status_are_eligible [0]")
+    );
+    assert!(diagnostic.contains("expected exit 0, observed Some(17)"));
+}
+
+#[test]
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
 fn cli_read_only_stdout_returns_native_publication_failure() {

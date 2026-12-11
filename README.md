@@ -96,6 +96,12 @@ gh run view 46544716462 --attempt 1 -R the-omega-institute/trureturing \
 
 安装本仓固定的 Rust 工具链和 Verus `0.2026.04.24.f8e1704`，运行 `VERUS=/path/to/verus ./check.sh`。所有测试、命令替身和证明根都位于本仓的 `crates/pr` 产品内。构建发行二进制使用 `cargo build --release --locked --manifest-path crates/pr/Cargo.toml`。
 
+安装包含离线验收入口的 chrono-pr 后，可在任意工作目录用它检查另一个已安装的版本。两个文件都可复制到没有 Cargo、没有网络的机器。命令在临时目录使用 Rust 的 gh 替身回放 50 个历史场景与 25 个边界场景，每个通过的场景占一行，全部通过后退出 0。
+
+```sh
+/absolute/path/to/verifier/chrono-pr verify-contribution-queue /absolute/path/to/product/chrono-pr
+```
+
 贡献队列 CLI 的离线契约随本产品的固定源码发行。开发者在源码检出中构建一次 Rust 驱动，再从任意工作目录给它传入独立安装的 chrono-pr 绝对路径。驱动内含 50 组历史回执和 25 组边界场景，在临时目录使用 Rust 的 gh 替身回放请求。
 
 ```sh
