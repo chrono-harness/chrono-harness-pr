@@ -739,6 +739,62 @@ fn rejects_incomplete_or_ambiguous_remote_facts() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn paginated_required_failure_and_suite_members_are_read_from_the_fixed_commit() {
+    let mut first = snapshot();
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    let mut first_run = first.pointer(path).unwrap()["nodes"][0].clone();
+    first_run["name"] = json!("other");
+    first_run["checkSuite"]["id"] = json!("suite-200");
+    first_run["checkSuite"]["checkRuns"] = json!({"totalCount":2, "pageInfo":{"hasNextPage":true,"endCursor":"s1"},"nodes":[{"databaseId":100}]});
+    *first.pointer_mut(path).unwrap() = json!({"totalCount":2, "pageInfo":{"hasNextPage":true,"endCursor":"c1"},"nodes":[first_run]});
+    let mut last_run = first_run.clone();
+    last_run["databaseId"] = json!(101);
+    last_run["name"] = json!("chrono / collection");
+    last_run["conclusion"] = json!("FAILURE");
+    let mut last = first.clone();
+    *last.pointer_mut(path).unwrap() =
+        json!({"totalCount":2,"pageInfo":{"hasNextPage":false},"nodes":[last_run]});
+    let suite = json!({"data":{"repository":{"nameWithOwner":"example/host"},"node":{"id":"suite-200","databaseId":200,
+        "commit":{"oid":HEAD,"repository":{"nameWithOwner":"example/host"}},
+        "checkRuns":{"totalCount":2,"pageInfo":{"hasNextPage":false},"nodes":[{"databaseId":101}]}}}});
+    let host = Host::new(vec![
+        api(first.clone()),
+        api(last.clone()),
+        api(suite.clone()),
+    ]);
+    let (code, result) = host.status();
+    assert_eq!(code, 1, "{result}");
+    assert_eq!(result["checks"][0]["state"], "FAILURE");
+    assert_eq!(host.calls().len(), 3);
+    for (pointer, bad) in [
+        ("/data/node/commit/oid", json!("b".repeat(40))),
+        ("/data/node/id", json!("other-suite")),
+        ("/data/node/checkRuns/totalCount", json!(3)),
+        ("/data/node/checkRuns/nodes", json!([])),
+    ] {
+        let mut broken = suite.clone();
+        *broken.pointer_mut(pointer).unwrap() = bad;
+        assert_eq!(
+            Host::new(vec![api(first.clone()), api(last.clone()), api(broken)])
+                .status()
+                .0,
+            2,
+            "{pointer}"
+        );
+    }
+    let mut repeated = first.clone();
+    repeated.pointer_mut(path).unwrap()["totalCount"] = json!(3);
+    assert_eq!(
+        Host::new(vec![api(repeated.clone()), api(repeated)])
+            .status()
+            .0,
+        2
+    );
+    assert_eq!(Host::new(vec![api(first), api(last)]).status().0, 2);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn repeated_success_requires_distinct_suites_of_the_same_workflow() {
     for (workflow, second_suite, conclusion, expected_exit) in [
         (Some(7), 201, "SUCCESS", 0),

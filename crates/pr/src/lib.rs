@@ -551,6 +551,16 @@ impl Client {
     }
 
     fn call(&mut self, argv: Vec<String>, input: &[u8]) -> Result<Value, String> {
+        self.call_bounded(argv, input, self.config.output_limit_bytes)
+            .map(|(value, _)| value)
+    }
+
+    fn call_bounded(
+        &mut self,
+        argv: Vec<String>,
+        input: &[u8],
+        limit: usize,
+    ) -> Result<(Value, usize), String> {
         let remaining = self.budget.saturating_sub(self.started.elapsed());
         if remaining.is_zero() {
             return Err("operation deadline reached; remote result remains unverified".into());
@@ -576,7 +586,7 @@ impl Client {
             &env,
             input,
             remaining,
-            self.config.output_limit_bytes,
+            limit,
         )
         .map_err(|err| format!("gh process: {err}"))?;
         let merge = argv.first().map(String::as_str) == Some("pr")
@@ -589,8 +599,9 @@ impl Client {
             .as_array_mut()
             .unwrap()
             .push(receipt);
+        let bytes = process.stdout.len().saturating_add(process.stderr.len());
         use verified_snapshot::CommandReply;
-        match verified_snapshot::command_reply(
+        let value = match verified_snapshot::command_reply(
             process.failure,
             process.exit_code,
             process.signal,
@@ -615,7 +626,8 @@ impl Client {
             }
             CommandReply::Json if merge || watching_run => Ok(Value::Null),
             CommandReply::Json => snapshot::response(&process.stdout),
-        }
+        }?;
+        Ok((value, bytes))
     }
 
     fn update_reminder(&mut self, number: u64, head: Option<&str>) {
@@ -624,16 +636,23 @@ impl Client {
         }
     }
 
-    fn graphql(&mut self, query: &str, variables: Vec<(&str, String)>) -> Result<Value, String> {
-        self.graphql_in(&self.config.repository.clone(), query, variables)
-    }
-
     fn graphql_in(
         &mut self,
         repository: &str,
         query: &str,
         variables: Vec<(&str, String)>,
     ) -> Result<Value, String> {
+        self.graphql_bounded(repository, query, variables, self.config.output_limit_bytes)
+            .map(|(value, _)| value)
+    }
+
+    fn graphql_bounded(
+        &mut self,
+        repository: &str,
+        query: &str,
+        variables: Vec<(&str, String)>,
+        limit: usize,
+    ) -> Result<(Value, usize), String> {
         let (owner, name) = repository
             .split_once('/')
             .ok_or("invalid query repository")?;
@@ -655,7 +674,7 @@ impl Client {
             });
             argv.push(format!("{key}={value}"));
         }
-        self.call(argv, &[])
+        self.call_bounded(argv, &[], limit)
     }
 
     fn snapshot(
@@ -664,20 +683,36 @@ impl Client {
         head: &str,
         args: &Args,
     ) -> Result<snapshot::Snapshot, String> {
-        let raw = self.graphql(
+        let repo = self.config.repository.clone();
+        let base = self.config.base.clone();
+        let required = self.config.required_checks.clone();
+        let mut remaining = self.config.output_limit_bytes;
+        let mut fetch = |query: &str, variables: Vec<(&'static str, String)>| {
+            if remaining == 0 {
+                return Err("check pages exceed the configured output limit".into());
+            }
+            let (value, used) = self.graphql_bounded(&repo, query, variables, remaining)?;
+            remaining = remaining
+                .checked_sub(used)
+                .ok_or("check pages exceed the configured output limit")?;
+            snapshot::repository(&value, &repo)?;
+            Ok(value)
+        };
+        let raw = fetch(
             snapshot::QUERY,
             vec![("number", number.to_string()), ("head", head.into())],
         )?;
-        let mut parsed =
-            snapshot::pull_request(&raw, &self.config.repository, &self.config.base, number)?;
+        let mut parsed = snapshot::pull_request(&raw, &repo, &base, number)?;
         let active = verified_snapshot::pull_request_open(&parsed.state);
         let checks = snapshot::evaluate_checks(
             &raw,
             &mut parsed,
             head,
-            &self.config.required_checks,
+            &required,
             args.allow_conflict,
             args.legacy_receipt,
+            &repo,
+            &mut fetch,
         );
         if record_pr_observation(active, checks.is_ok()) {
             // A verified terminal PR ends object custody even if this commit's
