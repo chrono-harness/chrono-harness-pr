@@ -12,17 +12,19 @@ use vstd::prelude::*;
 verus! {
 /// Decide which observation prevents the driver from accepting a subprocess result.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ProcessObservation { Collected, Unfinished, WrongExit, UnexpectedStderr, PrivateOutput }
+pub enum ProcessObservation { Collected, Unfinished, WrongRequestCount, WrongExit, UnexpectedStderr, PrivateOutput }
 
-pub fn process_observation(completed: bool, observed: Option<u64>, expected: u64,
+pub fn process_observation(completed: bool, calls: usize, requests: usize, observed: Option<u64>, expected: u64,
     empty_stderr: bool, contains_private: bool) -> (result: ProcessObservation)
     ensures result == if !completed { ProcessObservation::Unfinished }
+        else if calls != requests { ProcessObservation::WrongRequestCount }
         else if observed != Some(expected) { ProcessObservation::WrongExit }
         else if !empty_stderr { ProcessObservation::UnexpectedStderr }
         else if contains_private { ProcessObservation::PrivateOutput }
         else { ProcessObservation::Collected },
 {
     if !completed { ProcessObservation::Unfinished }
+    else if calls != requests { ProcessObservation::WrongRequestCount }
     else if !matches!(observed, Some(code) if code == expected) { ProcessObservation::WrongExit }
     else if !empty_stderr { ProcessObservation::UnexpectedStderr }
     else if contains_private { ProcessObservation::PrivateOutput }
@@ -137,6 +139,29 @@ mod offline {
     ];
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+    #[derive(Debug)]
+    struct RequestCountError {
+        observed: usize,
+        expected: usize,
+        stdout: String,
+        stderr: String,
+        observed_exit: Option<u64>,
+        expected_exit: u64,
+    }
+
+    impl std::fmt::Display for RequestCountError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "expected {} requests, observed {}; expected exit {}, observed {:?}",
+                self.expected, self.observed, self.expected_exit, self.observed_exit
+            )
+        }
+    }
+
+    impl Error for RequestCountError {}
+
     fn list(value: &Value) -> Result<&[Value]> {
         value
             .as_array()
@@ -314,18 +339,34 @@ mod offline {
         let stdout = std::str::from_utf8(&result.stdout)?;
         let expected = case["exit"].as_u64().ok_or("missing expected exit code")?;
         let observed = result.exit_code.map(u64::from);
+        let calls = if result.failure.is_none() {
+            lines(&dir.path().join("calls.jsonl"))?
+        } else {
+            Vec::new()
+        };
         let verdict = super::process_observation(
             result.failure.is_none(),
+            calls.len(),
+            tape.len(),
             observed,
             expected,
             result.stderr.is_empty(),
             stdout.contains(PRIVATE),
         );
+        if verdict == super::ProcessObservation::WrongRequestCount {
+            return Err(Box::new(RequestCountError {
+                observed: calls.len(),
+                expected: tape.len(),
+                stdout: stdout.to_owned(),
+                stderr: std::str::from_utf8(&result.stderr)?.to_owned(),
+                observed_exit: observed,
+                expected_exit: expected,
+            }));
+        }
         if verdict != super::ProcessObservation::Collected {
             return Err(format!("{verdict:?}: expected exit {expected}, observed {observed:?}, process failure {:?}", result.failure).into());
         }
-        let calls = lines(&dir.path().join("calls.jsonl"))?;
-        if calls.len() != tape.len() || lines(&dir.path().join("delivered.jsonl"))? != delivered {
+        if lines(&dir.path().join("delivered.jsonl"))? != delivered {
             return Err("request count or delivery log differs from fixture".into());
         }
         let mut nonces = BTreeSet::new();
@@ -345,7 +386,7 @@ mod offline {
         Ok(value)
     }
 
-    pub fn check(binary: &Path, fixture: Option<&Path>) -> Result<()> {
+    pub fn check(binary: &Path, fixture: Option<&Path>, python_errors: bool) -> Result<()> {
         let history: Value = match fixture {
             Some(path) => serde_json::from_slice(&fs::read(path)?)?,
             None => serde_json::from_str(include_str!(
@@ -415,8 +456,18 @@ mod offline {
                     }
                 })
                 .collect::<std::result::Result<_, _>>()?;
-            let actual =
-                run(binary, case, &tape, &args).map_err(|error| format!("{name}: {error}"))?;
+            let actual = run(binary, case, &tape, &args).map_err(|error| {
+                if let (true, Some(count)) =
+                    (python_errors, error.downcast_ref::<RequestCountError>())
+                {
+                    return json!({
+                        "case": name, "exception": "AssertionError",
+                        "tuple": [count.observed, count.expected, count.stdout, count.stderr]
+                    })
+                    .to_string();
+                }
+                format!("{name}: {error}")
+            })?;
             if let Some(digest) = case["digest"].as_str() {
                 let observed = Sha256::digest(historical_json(&actual))
                     .iter()
@@ -474,12 +525,15 @@ pub fn dispatch_fixture(program: &std::ffi::OsStr) {
 /// Run the offline suite against the binary selected by the caller.
 #[cfg(not(verus_keep_ghost))]
 pub fn verify(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    let (binary, fixture) = match args {
-        [binary] => (binary, None),
+    let (binary, fixture, python_errors) = match args {
+        [binary] => (binary, None, false),
         [flag, file, binary] if flag == "--historical" => {
-            (binary, Some(std::path::Path::new(file)))
+            (binary, Some(std::path::Path::new(file)), false)
+        }
+        [mode, flag, file, binary] if mode == "--python-errors" && flag == "--historical" => {
+            (binary, Some(std::path::Path::new(file)), true)
         }
         _ => return Err("expected one chrono-pr path".into()),
     };
-    offline::check(&std::fs::canonicalize(binary)?, fixture)
+    offline::check(&std::fs::canonicalize(binary)?, fixture, python_errors)
 }
