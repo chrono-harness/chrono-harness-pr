@@ -286,7 +286,7 @@ mod offline {
     }
 
     fn case_error(name: &str, error: Box<dyn Error>, python_errors: bool) -> Box<dyn Error> {
-        if python_errors && let Some(ex) = error.downcast_ref::<FixtureException>() {
+        if let (true, Some(ex)) = (python_errors, error.downcast_ref::<FixtureException>()) {
             if ex.0["exception"] == "AssertionError" && ex.0["tuple"] == true {
                 return json!({"case":name, "exception":"AssertionError", "tuple":ex.0["detail"]})
                     .to_string()
