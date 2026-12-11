@@ -67,6 +67,34 @@ fn offline_verifier_reports_failed_scenario_with_exit_one() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn python_contract_reports_the_first_failed_observation() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/contribution_queue_contract/historical.json");
+    let rejected = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args([
+            "verify-contribution-queue",
+            "--python-errors",
+            "--historical",
+        ])
+        .arg(fixture)
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    let message: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(
+        message,
+        json!({
+            "case": "test_combined_latest_success_and_unrequired_legacy_status_are_eligible [0]",
+            "exception": "AssertionError",
+            "tuple": [0, 21, "", ""]
+        })
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn offline_verifier_reads_the_callers_historical_fixture() {
     let dir = TempDir::new().unwrap();
     let fixture = dir.path().join("historical.json");
