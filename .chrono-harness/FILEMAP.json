@@ -443,7 +443,7 @@
       }
     },
     {
-      "path": ".github/release/plan.py",
+      "path": ".github/release/mise.toml",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
@@ -452,26 +452,11 @@
           "kind": "test-execution",
           "to": "test:pr-tests"
         }
-      ]
-    },
-    {
-      "path": ".github/release/publish.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": []
-    },
-    {
-      "path": ".github/release/test_plan.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:pr-tests"
-        }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".github/roadmap.cjs",

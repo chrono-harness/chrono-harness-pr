@@ -7,7 +7,6 @@ if [[ $1 == --linux-process-group ]]; then
   export CARGO_TARGET_DIR="$scratch/cargo"
   exec cargo test --locked --features test-gh --manifest-path crates/pr/Cargo.toml --test lifecycle quiet_descendant
 fi
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/release -p test_plan.py
 export TMPDIR="$scratch"
 export CARGO_TARGET_DIR="$scratch/cargo"
 # Only this product may come from a local path. Check the resolved graph used
