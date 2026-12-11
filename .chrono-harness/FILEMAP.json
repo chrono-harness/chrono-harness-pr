@@ -1091,6 +1091,56 @@
       ]
     },
     {
+      "path": "crates/pr/tests/contribution_queue_contract/contract.py",
+      "owner": "pr-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:pr-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:pr-linux-process-group"
+        }
+      ],
+      "verification": {
+        "role": "specification",
+        "roots": [
+          {
+            "path": "crates/pr/tests/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/pr/tests/contribution_queue_contract/launcher/__main__.py",
+      "owner": "pr-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:pr-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:pr-linux-process-group"
+        }
+      ],
+      "verification": {
+        "role": "specification",
+        "roots": [
+          {
+            "path": "crates/pr/tests/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/pr/tests/contribution_queue_contract/contract.rs",
       "owner": "pr-tests",
       "surface": "test",

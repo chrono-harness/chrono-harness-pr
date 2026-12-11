@@ -3,9 +3,19 @@ set -euo pipefail
 # Cargo uses this checkout's rust-toolchain.toml for both native jobs.
 unset RUSTUP_TOOLCHAIN
 scratch=${CHRONO_NATIVE_SCRATCH:?expected the directory allocated by chrono-host-bootstrap}
+# Execute the two public source files from a fresh consumer directory.
+check_portable_contract() {
+  local suite="$PWD/crates/pr/tests/contribution_queue_contract"
+  local offline="$scratch/offline-contract"
+  mkdir "$offline"
+  cp "$suite/contract.py" "$suite/historical.json" "$offline/"
+  (cd "$scratch" && python3 -I -B "$offline/contract.py" "$CARGO_TARGET_DIR/debug/chrono-pr")
+}
 if [[ $1 == --linux-process-group ]]; then
   export CARGO_TARGET_DIR="$scratch/cargo"
-  exec cargo test --locked --features test-gh --manifest-path crates/pr/Cargo.toml --test lifecycle quiet_descendant
+  cargo test --locked --features test-gh --manifest-path crates/pr/Cargo.toml --test lifecycle quiet_descendant
+  check_portable_contract
+  exit 0
 fi
 export TMPDIR="$scratch"
 export CARGO_TARGET_DIR="$scratch/cargo"
@@ -25,6 +35,7 @@ cargo fmt --check --manifest-path crates/pr/Cargo.toml
 product=crates/pr/Cargo.toml
 cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl"
 "$CARGO_TARGET_DIR/debug/chrono-pr" verify-contribution-queue "$CARGO_TARGET_DIR/debug/chrono-pr"
+check_portable_contract
 cargo test --locked --features test-gh --manifest-path crates/pr/Cargo.toml -- --test-threads=2
 
 coverage_failure() {
