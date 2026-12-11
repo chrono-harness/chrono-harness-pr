@@ -10,6 +10,15 @@ check_portable_contract() {
   mkdir "$offline"
   cp "$suite/contract.py" "$suite/historical.json" "$offline/"
   (cd "$scratch" && python3 -I -B "$offline/contract.py" "$CARGO_TARGET_DIR/debug/chrono-pr")
+  (
+    cd "$offline"
+    printf '[]\n' > tape.json
+    local status=0
+    python3 -I -B contract.py --mock-gh unrecorded </dev/null > response.out 2> response.err || status=$?
+    [[ $status == 1 && ! -s response.out && ! -e delivered.jsonl ]]
+    [[ $(tail -n 1 response.err) == "AssertionError: ('unexpected request', ['unrecorded'])" ]]
+    [[ $(cat calls.jsonl) == '{"args": ["unrecorded"], "stdin": ""}' ]]
+  )
 }
 if [[ $1 == --linux-process-group ]]; then
   export CARGO_TARGET_DIR="$scratch/cargo"
