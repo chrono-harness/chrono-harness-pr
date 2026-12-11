@@ -162,28 +162,6 @@ mod offline {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    #[derive(Debug)]
-    struct RequestCountError {
-        observed: usize,
-        expected: usize,
-        stdout: String,
-        stderr: String,
-        observed_exit: Option<u64>,
-        expected_exit: u64,
-    }
-
-    impl std::fmt::Display for RequestCountError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                f,
-                "expected {} requests, observed {}; expected exit {}, observed {:?}",
-                self.expected, self.observed, self.expected_exit, self.observed_exit
-            )
-        }
-    }
-
-    impl Error for RequestCountError {}
-
     fn list(value: &Value) -> Result<&[Value]> {
         value
             .as_array()
@@ -292,6 +270,33 @@ mod offline {
         Box::new(FixtureException(json!({
             "exception":"AssertionError", "detail":detail, "tuple":tuple
         })))
+    }
+
+    fn driver_assertion(
+        python_errors: bool,
+        message: String,
+        detail: Value,
+        tuple: bool,
+    ) -> Box<dyn Error> {
+        if python_errors {
+            assertion(detail, tuple)
+        } else {
+            message.into()
+        }
+    }
+
+    fn case_error(name: &str, error: Box<dyn Error>, python_errors: bool) -> Box<dyn Error> {
+        if python_errors && let Some(ex) = error.downcast_ref::<FixtureException>() {
+            if ex.0["exception"] == "AssertionError" && ex.0["tuple"] == true {
+                return json!({"case":name, "exception":"AssertionError", "tuple":ex.0["detail"]})
+                    .to_string()
+                    .into();
+            }
+            let mut receipt = ex.0.clone();
+            receipt["case"] = json!(name);
+            return receipt.to_string().into();
+        }
+        format!("{name}: {error}").into()
     }
 
     fn required_member<'a>(request: &'a Value, key: &str) -> Result<&'a Value> {
@@ -529,14 +534,19 @@ mod offline {
 
     fn validate_call(call: &Value, request: &Value) -> Result<String> {
         let args: Vec<String> = serde_json::from_value(call["args"].clone())?;
-        let nonce = validate_url(&args, request)?;
         if call["stdin"] != "" {
-            return Err("unexpected GET stdin".into());
+            return Err(assertion(call.clone(), false));
         }
-        Ok(nonce)
+        validate_url(&args, request)
     }
 
-    fn run(binary: &Path, case: &Value, tape: &[&Value], args: &[String]) -> Result<Value> {
+    fn run(
+        binary: &Path,
+        case: &Value,
+        tape: &[&Value],
+        args: &[String],
+        python_errors: bool,
+    ) -> Result<Value> {
         let dir = tempfile::Builder::new()
             .prefix("chrono-pr-contract-")
             .tempdir()?;
@@ -572,7 +582,12 @@ mod offline {
             Duration::from_secs(120),
             usize::MAX,
         )?;
-        let stdout = std::str::from_utf8(&result.stdout)?;
+        let stdout = std::str::from_utf8(&result.stdout)?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let stderr = std::str::from_utf8(&result.stderr)?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         let expected = case["exit"].as_u64().ok_or("missing expected exit code")?;
         let observed = result.exit_code.map(u64::from);
         let calls = if result.failure.is_none() {
@@ -589,35 +604,90 @@ mod offline {
             result.stderr.is_empty(),
             stdout.contains(PRIVATE),
         );
-        if verdict == super::ProcessObservation::WrongRequestCount {
-            return Err(Box::new(RequestCountError {
-                observed: calls.len(),
-                expected: tape.len(),
-                stdout: stdout.to_owned(),
-                stderr: std::str::from_utf8(&result.stderr)?.to_owned(),
-                observed_exit: observed,
-                expected_exit: expected,
-            }));
+        use super::ProcessObservation::*;
+        if verdict == Unfinished {
+            return Err(format!(
+                "Unfinished: expected exit {expected}, observed {observed:?}, process failure {:?}",
+                result.failure
+            )
+            .into());
         }
-        if verdict != super::ProcessObservation::Collected {
-            return Err(format!("{verdict:?}: expected exit {expected}, observed {observed:?}, process failure {:?}", result.failure).into());
+        if verdict == WrongRequestCount {
+            return Err(driver_assertion(
+                python_errors,
+                format!(
+                    "expected {} requests, observed {}; expected exit {expected}, observed {observed:?}",
+                    tape.len(),
+                    calls.len()
+                ),
+                json!([calls.len(), tape.len(), stdout, stderr]),
+                true,
+            ));
         }
-        if lines(&dir.path().join("delivered.jsonl"))? != delivered {
-            return Err("request count or delivery log differs from fixture".into());
+
+        let deliveries = lines(&dir.path().join("delivered.jsonl"))?;
+        if deliveries != delivered {
+            return Err(driver_assertion(
+                python_errors,
+                "request count or delivery log differs from fixture".into(),
+                json!(deliveries),
+                false,
+            ));
         }
         let mut nonces = BTreeSet::new();
         for (call, request) in calls.iter().zip(tape) {
-            if !nonces.insert(validate_call(call, request)?) {
-                return Err("reused nonce".into());
+            let nonce = validate_call(call, request)?;
+            if !nonces.insert(nonce.clone()) {
+                return Err(driver_assertion(
+                    python_errors,
+                    "reused nonce".into(),
+                    json!(["reused observation nonce", nonce]),
+                    true,
+                ));
             }
+        }
+
+        if verdict != Collected {
+            let exit = result
+                .exit_code
+                .map(i64::from)
+                .or_else(|| result.signal.map(|signal| -i64::from(signal)));
+            let (detail, tuple) = match verdict {
+                WrongExit => (json!([exit, expected, stdout, stderr]), true),
+                UnexpectedStderr => (json!(stderr), false),
+                PrivateOutput => (json!(stdout), false),
+                _ => unreachable!(),
+            };
+            return Err(driver_assertion(
+                python_errors,
+                format!(
+                    "{verdict:?}: expected exit {expected}, observed {observed:?}, process failure {:?}",
+                    result.failure
+                ),
+                detail,
+                tuple,
+            ));
         }
         if case["help_output"] == true {
             if !stdout.contains("--repo") || !stdout.contains("--pr") {
-                return Err("missing --repo or --pr in help output".into());
+                return Err(driver_assertion(
+                    python_errors,
+                    "missing --repo or --pr in help output".into(),
+                    json!(stdout),
+                    false,
+                ));
             }
             return Ok(Value::Null);
         }
-        let mut value = serde_json::from_str(stdout)?;
+        let mut value = serde_json::from_str(&stdout).map_err(|e| -> Box<dyn Error> {
+            if python_errors {
+                Box::new(FixtureException(
+                    json!({"exception":"JSONDecodeError", "document":stdout}),
+                ))
+            } else {
+                Box::new(e)
+            }
+        })?;
         normalize(&mut value)?;
         Ok(value)
     }
@@ -692,38 +762,51 @@ mod offline {
                     }
                 })
                 .collect::<std::result::Result<_, _>>()?;
-            let actual = run(binary, case, &tape, &args).map_err(|error| {
-                if let (true, Some(count)) =
-                    (python_errors, error.downcast_ref::<RequestCountError>())
-                {
-                    return json!({
-                        "case": name, "exception": "AssertionError",
-                        "tuple": [count.observed, count.expected, count.stdout, count.stderr]
-                    })
-                    .to_string();
-                }
-                format!("{name}: {error}")
-            })?;
+            let actual = run(binary, case, &tape, &args, python_errors)
+                .map_err(|error| case_error(&name, error, python_errors))?;
             if let Some(digest) = case["digest"].as_str() {
                 let observed = Sha256::digest(historical_json(&actual))
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
                 if observed != digest {
-                    return Err(
-                        format!("{name}: expected digest {digest}, observed {observed}").into(),
-                    );
+                    return Err(case_error(
+                        &name,
+                        driver_assertion(
+                            python_errors,
+                            format!("expected digest {digest}, observed {observed}"),
+                            json!([digest, actual]),
+                            true,
+                        ),
+                        python_errors,
+                    ));
                 }
             } else if let Some(branch) = case["focused_base_ref"].as_str() {
                 let mut expected: Value = baseline.clone().ok_or("missing focused baseline")?;
                 expected["prs"]["ready"][0]["base_ref"] = json!(branch);
                 if actual != expected {
-                    return Err(format!("{name}: expected {expected}, observed {actual}").into());
+                    return Err(case_error(
+                        &name,
+                        driver_assertion(
+                            python_errors,
+                            format!("expected {expected}, observed {actual}"),
+                            json!([expected, actual]),
+                            true,
+                        ),
+                        python_errors,
+                    ));
                 }
             } else if actual != case["expected"] {
-                return Err(
-                    format!("{name}: expected {}, observed {actual}", case["expected"]).into(),
-                );
+                return Err(case_error(
+                    &name,
+                    driver_assertion(
+                        python_errors,
+                        format!("expected {}, observed {actual}", case["expected"]),
+                        json!([case["expected"], actual]),
+                        true,
+                    ),
+                    python_errors,
+                ));
             }
             if i == 7 {
                 baseline = Some(actual);

@@ -95,6 +95,37 @@ fn python_contract_reports_the_first_failed_observation() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn python_contract_reports_wrong_exit_after_all_expected_calls() {
+    let directory = TempDir::new().unwrap();
+    let fixture = directory.path().join("historical.json");
+    let mut history: Value =
+        serde_json::from_str(include_str!("contribution_queue_contract/historical.json")).unwrap();
+    history["cases"][0]["requests"] = json!([]);
+    fs::write(&fixture, serde_json::to_vec(&history).unwrap()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args([
+            "verify-contribution-queue",
+            "--python-errors",
+            "--historical",
+        ])
+        .arg(fixture)
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let receipt: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(
+        receipt,
+        json!({
+            "case":"test_combined_latest_success_and_unrequired_legacy_status_are_eligible [0]",
+            "exception":"AssertionError", "tuple":[17,0,"",""]
+        })
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn offline_verifier_reads_the_callers_historical_fixture() {
     let dir = TempDir::new().unwrap();
     let fixture = dir.path().join("historical.json");
