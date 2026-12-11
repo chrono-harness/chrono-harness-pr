@@ -66,6 +66,26 @@ fn main() -> std::process::ExitCode {
         .first()
         .is_some_and(|name| name == "verify-contribution-queue")
     {
+        let mock = match &args[1..] {
+            [mode, receipt, arguments @ ..] if mode == "--mock-gh" => Some((receipt, arguments)),
+            _ => None,
+        };
+        if let Some((receipt, arguments)) = mock {
+            let forwarded: Vec<_> = arguments
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            return match chrono_pr::offline_contract::replay_mock(
+                &forwarded,
+                std::path::Path::new(receipt),
+            ) {
+                Ok(code) => ExitCode::from(code as u8),
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         return match chrono_pr::offline_contract::verify(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

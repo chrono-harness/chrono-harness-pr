@@ -62,6 +62,28 @@ pub fn observation_nonce(bytes: &[u8]) -> (valid: bool)
     }
     true
 }
+/// The legacy mock sends a fault on both streams, and invalid JSON only on stdout.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MockReply { ApiFault, InvalidJson, Body }
+
+pub fn mock_reply(fault: bool, invalid_json: bool) -> (reply: MockReply)
+    ensures reply == if fault { MockReply::ApiFault }
+        else if invalid_json { MockReply::InvalidJson } else { MockReply::Body },
+{
+    if fault { MockReply::ApiFault }
+    else if invalid_json { MockReply::InvalidJson }
+    else { MockReply::Body }
+}
+
+/// Python's query has exactly one observation nonce and the requested fields.
+pub fn accepts_mock_query(nonce_count: usize, first: &[u8], same_params: bool) -> (accepted: bool)
+    ensures accepted == (nonce_count == 1 && same_params && first.len() == 32
+        && forall|i: int| 0 <= i < first.len() ==>
+            (48 <= #[trigger] first@[i] <= 57 || 97 <= first@[i] <= 102)),
+{
+    nonce_count == 1 && same_params && observation_nonce(first)
+}
+
 /// Each UTC timestamp has a whole second or one to nine fractional digits.
 pub open spec fn timestamp_byte(i: int, size: int, b: u8) -> bool {
     if i == size - 1 { b == 90 }
@@ -230,38 +252,244 @@ mod offline {
         }
     }
 
-    fn validate_call(call: &Value, request: &Value) -> Result<String> {
-        let args: Vec<String> = serde_json::from_value(call["args"].clone())?;
-        let (url, prefix) = args.split_last().ok_or("missing GET arguments")?;
-        if prefix != GET || call["stdin"] != "" {
-            return Err(format!("unexpected GET arguments or stdin: {call}").into());
+    #[derive(Debug)]
+    struct FixtureException(Value);
+
+    impl std::fmt::Display for FixtureException {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
         }
-        let (path, query) = url.split_once('?').ok_or("missing query string")?;
-        if url.contains('#')
-            || !path.starts_with('/')
-            || path.starts_with("//")
-            || request["path"] != path
+    }
+
+    impl Error for FixtureException {}
+
+    fn assertion(detail: Value, tuple: bool) -> Box<dyn Error> {
+        Box::new(FixtureException(json!({
+            "exception":"AssertionError", "detail":detail, "tuple":tuple
+        })))
+    }
+
+    fn validate_url(args: &[String], request: &Value) -> Result<String> {
+        let Some((url, prefix)) = args.split_last() else {
+            return Err(assertion(json!(args), false));
+        };
+        if prefix != GET {
+            return Err(assertion(json!(args), false));
+        }
+        let url = url
+            .trim_start_matches(|c: char| c <= ' ')
+            .replace(['\t', '\n', '\r'], "");
+        let (url, fragment) = url.split_once('#').unwrap_or((&url, ""));
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let scheme = path.split_once(':').is_some_and(|(s, _)| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        });
+        if scheme
+            || !fragment.is_empty()
+            || path
+                .strip_prefix("//")
+                .is_some_and(|v| !v.is_empty() && !v.starts_with('/'))
         {
-            return Err(format!("unexpected request URL: {url}").into());
+            return Err(assertion(json!(args), false));
         }
-        if !query.split('&').all(|field| field.contains('=')) {
-            return Err("invalid query field".into());
+        let path = path.strip_prefix("//").unwrap_or(path);
+        if request["path"] != path {
+            return Err(assertion(json!([path, request["path"]]), true));
         }
-        let mut params = serde_json::Map::new();
-        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-            if params.insert(key.into_owned(), json!(value)).is_some() {
-                return Err("duplicate query parameter".into());
+        if !query.is_empty() {
+            if let Some(field) = query.split('&').find(|field| !field.contains('=')) {
+                return Err(Box::new(FixtureException(
+                    json!({"exception":"ValueError","field":field}),
+                )));
             }
         }
-        let nonce = params.remove("_cq_observation").ok_or("missing nonce")?;
-        let nonce = nonce.as_str().ok_or("invalid nonce")?;
-        if !super::observation_nonce(nonce.as_bytes()) {
-            return Err("invalid nonce".into());
+        let mut params: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            params
+                .entry(key.into_owned())
+                .or_default()
+                .push(value.into_owned());
         }
-        if Value::Object(params) != request["params"] {
-            return Err(format!("unexpected request parameters: {url}").into());
+        let nonces = params.remove("_cq_observation").unwrap_or_default();
+        let first = nonces.first().map(String::as_str).unwrap_or("");
+        let values = request["params"]
+            .as_object()
+            .ok_or("expected query parameter map")?;
+        let same_params = params.len() == values.len() && params.iter().all(|(key, observed)|
+            matches!(observed.as_slice(), [only] if values.get(key).and_then(Value::as_str) == Some(only)));
+        if !super::accepts_mock_query(nonces.len(), first.as_bytes(), same_params) {
+            return Err(assertion(json!(args), false));
         }
-        Ok(nonce.into())
+        Ok(first.to_owned())
+    }
+
+    fn ordered_json(value: &json_syntax::JsonValue) -> String {
+        use json_syntax::JsonValue;
+        match value {
+            JsonValue::Object(entries) => {
+                let mut keys = Vec::new();
+                let mut values = BTreeMap::new();
+                for (key, value) in entries.entries() {
+                    if values.insert(key.as_str(), value).is_none() {
+                        keys.push(key.as_str());
+                    }
+                }
+                let items = keys
+                    .iter()
+                    .map(|key| {
+                        format!(
+                            "{}: {}",
+                            historical_json(&json!(key)),
+                            ordered_json(values[key])
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!("{{{}}}", items.join(", "))
+            }
+            JsonValue::Array(items) => format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(ordered_json)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            JsonValue::String(text) => historical_json(&json!(text.as_str())),
+            JsonValue::Number(number) => {
+                let original = number.to_string();
+                if original.contains(['.', 'e', 'E']) {
+                    let repr = format!("{:?}", original.parse::<f64>().unwrap());
+                    if let Some((mantissa, exp)) = repr.split_once('e') {
+                        format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap())
+                    } else {
+                        repr
+                    }
+                } else if original == "-0" {
+                    "0".into()
+                } else {
+                    original
+                }
+            }
+            JsonValue::Boolean(value) => value.to_string(),
+            JsonValue::Null => "null".into(),
+        }
+    }
+
+    fn truthy(value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+        }
+    }
+
+    fn splitline_count(data: &str) -> usize {
+        let normalized = data.replace("\r\n", "\n");
+        normalized
+            .split_terminator([
+                '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+                '\u{2029}',
+            ])
+            .count()
+    }
+
+    fn append_line(path: &str, line: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(file, "{line}")
+    }
+
+    pub fn replay_mock(args: &[String], receipt: &Path) -> Result<i32> {
+        match consume_mock_request(args) {
+            Err(error) if error.is::<FixtureException>() => {
+                let detail = error.downcast::<FixtureException>().unwrap();
+                fs::write(receipt, serde_json::to_vec(&detail.0)?)?;
+                Ok(1)
+            }
+            result => result,
+        }
+    }
+
+    fn consume_mock_request(args: &[String]) -> Result<i32> {
+        use json_syntax::{JsonParse, JsonValue};
+        use std::io::{Read, Write};
+
+        let index = match fs::read_to_string("calls.jsonl") {
+            Ok(text) => splitline_count(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        let input = input.replace("\r\n", "\n").replace('\r', "\n");
+        append_line(
+            "calls.jsonl",
+            &historical_json(&json!({"args":args,"stdin":input})),
+        )?;
+        let tape = fs::read("tape.json")?;
+        let requests: Vec<Value> = serde_json::from_slice(&tape)?;
+        let request = requests
+            .get(index)
+            .ok_or_else(|| assertion(json!(["unexpected request", args]), true))?;
+        validate_url(args, request)?;
+        if !input.is_empty() {
+            return Err(assertion(json!(input), false));
+        }
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        let exit =
+            match super::mock_reply(truthy(&request["fault"]), truthy(&request["invalid_json"])) {
+                super::MockReply::ApiFault => {
+                    writeln!(stdout, "{PRIVATE}")?;
+                    writeln!(stderr, "{PRIVATE}")?;
+                    1
+                }
+                super::MockReply::InvalidJson => {
+                    writeln!(stdout, "{PRIVATE}")?;
+                    0
+                }
+                super::MockReply::Body => {
+                    let (ordered, _) = JsonValue::parse_slice(&tape)?;
+                    let body = ordered
+                        .as_array()
+                        .and_then(|a| a.get(index))
+                        .and_then(JsonValue::as_object)
+                        .and_then(|o| {
+                            o.entries()
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k.as_str() == "body")
+                                .map(|(_, v)| v)
+                        })
+                        .ok_or("missing body")?;
+                    writeln!(stdout, "{}", ordered_json(body))?;
+                    0
+                }
+            };
+        stdout.flush()?;
+        stderr.flush()?;
+        append_line(
+            "delivered.jsonl",
+            &format!("{{\"index\": {index}, \"exit\": {exit}}}"),
+        )?;
+        Ok(exit)
+    }
+
+    fn validate_call(call: &Value, request: &Value) -> Result<String> {
+        let args: Vec<String> = serde_json::from_value(call["args"].clone())?;
+        let nonce = validate_url(&args, request)?;
+        if call["stdin"] != "" {
+            return Err("unexpected GET stdin".into());
+        }
+        Ok(nonce)
     }
 
     fn run(binary: &Path, case: &Value, tape: &[&Value], args: &[String]) -> Result<Value> {
@@ -483,3 +711,6 @@ pub fn verify(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Err
     };
     offline::check(&std::fs::canonicalize(binary)?, fixture)
 }
+
+#[cfg(not(verus_keep_ghost))]
+pub use offline::replay_mock;

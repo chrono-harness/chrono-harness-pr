@@ -2515,3 +2515,68 @@ fn push_run_readback_rejects_invalid_headers_before_jobs_and_orders_valid_jobs()
     assert_eq!(result["run"]["jobs"][0]["databaseId"], 41);
     assert_eq!(result["run"]["jobs"][1]["databaseId"], 912);
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn mock_gh_preserves_tape_order_streams_and_delivery_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    fs::write(cwd.join("tape.json"),
+        r#"[{"path":"/r","params":{},"body":{"z":"树","a":2}},{"path":"/r","params":{},"fault":true},{"path":"/r","params":{},"invalid_json":true}]"#).unwrap();
+    let args = [
+        "api",
+        "--hostname",
+        "github.com",
+        "--method",
+        "GET",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        "Cache-Control: no-cache",
+        "/r?_cq_observation=00000000000000000000000000000000",
+    ];
+    let private = "private diagnostics and response body\n";
+    let expected_call = format!(
+        "{{\"args\": [{}], \"stdin\": \"\"}}\n",
+        args.iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (i, (code, stdout, stderr)) in [
+        (0, "{\"z\": \"\\u6811\", \"a\": 2}\n", ""),
+        (1, private, private),
+        (0, private, ""),
+        (1, "", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .current_dir(cwd)
+            .args(["verify-contribution-queue", "--mock-gh", "exception.json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout, stdout.as_bytes());
+        assert_eq!(output.stderr, stderr.as_bytes());
+        assert_eq!(
+            fs::read_to_string(cwd.join("calls.jsonl")).unwrap(),
+            expected_call.repeat(i + 1)
+        );
+        assert_eq!(cwd.join("exception.json").exists(), i == 3);
+    }
+    let error: Value =
+        serde_json::from_slice(&fs::read(cwd.join("exception.json")).unwrap()).unwrap();
+    assert_eq!(
+        error,
+        json!({"exception":"AssertionError","detail":["unexpected request",args],"tuple":true})
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("delivered.jsonl")).unwrap(),
+        "{\"index\": 0, \"exit\": 0}\n{\"index\": 1, \"exit\": 1}\n{\"index\": 2, \"exit\": 0}\n"
+    );
+}
