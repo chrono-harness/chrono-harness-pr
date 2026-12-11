@@ -86,8 +86,7 @@ project_guide: ''
 publisher_workflow: Release
 release_plan:
     binary: chrono-pr
-    build:
-        cargo_manifest: crates/pr/Cargo.toml
+    build: .chrono-harness/build-release.sh
     check:
         file: check.yml
         name: check
