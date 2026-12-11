@@ -82,16 +82,17 @@ mod native {
             &release,
             ".github/workflows/release.yml",
             "source",
-            &[
-                "actions/checkout",
-                "chrono-harness/chrono-harness-host-release",
-            ],
+            &["actions/checkout", "jdx/mise-action"],
         );
         check_job(
             &release,
             ".github/workflows/release.yml",
             "build",
-            &["actions/checkout", "actions/upload-artifact"],
+            &[
+                "actions/checkout",
+                "jdx/mise-action",
+                "actions/upload-artifact",
+            ],
         );
         check_job(
             &release,
@@ -100,8 +101,8 @@ mod native {
             &[
                 "actions/checkout",
                 "actions/download-artifact",
-                "chrono-harness/chrono-harness-host-release",
-                "chrono-harness/chrono-harness-host-release",
+                "jdx/mise-action",
+                "actions/checkout",
             ],
         );
         let roadmap: Value = serde_yaml::from_str(deployed_roadmap()).unwrap();
@@ -117,6 +118,23 @@ mod native {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn binary_release_has_its_host_build_and_checked_workflow() {
+        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let plan: serde_json::Value =
+            serde_json::from_str(include_str!("../../../.chrono-harness/release.json")).unwrap();
+        assert_eq!(plan["kind"], "binary");
+        assert_eq!(plan["binary"], env!("CARGO_PKG_NAME"));
+        let build = root.join(plan["build"].as_str().unwrap());
+        assert_ne!(fs::metadata(build).unwrap().permissions().mode() & 0o111, 0);
+        assert!(
+            root.join(".github/workflows")
+                .join(plan["check"]["file"].as_str().unwrap())
+                .is_file()
+        );
     }
 
     #[test]

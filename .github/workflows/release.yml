@@ -29,14 +29,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the release verifier
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        uses: jdx/mise-action@v5.5.0
         with:
-          add-to-path: 'true'
+          version: 2026.11.12
+          working_directory: .github/release
+          install_args: http:chrono-host-release
+          cache: false
 
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/release/plan.py
+        run: chrono-host-release plan-template-release
   build:
     needs: source
     if: needs.source.outputs.mode == 'preview'
@@ -60,26 +63,24 @@ jobs:
           ref: refs/heads/dev
           fetch-depth: 0
           persist-credentials: false
+      - name: Install the release verifier
+        uses: jdx/mise-action@v5.5.0
+        with:
+          version: 2026.11.12
+          working_directory: .github/release
+          install_args: http:chrono-host-release
+          cache: false
+
       - name: Bind the already checked commit from this repository's development branch
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
-          git checkout --detach "$SOURCE_SHA"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        run: chrono-host-release bind-template-source
       - name: Build and exercise the release binary
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
           CARGO_TARGET_DIR: ${{ runner.temp }}/target
-        run: |
-          set -euo pipefail
-          mkdir "$RUNNER_TEMP/dist"
-          build=$(jq -er .build .chrono-harness/release.json)
-          "./$build" "$PLATFORM" "$RUNNER_TEMP/dist"
+        run: chrono-host-release build-template-binary
       - name: Upload the exercised binary
         id: archive
         uses: actions/upload-artifact@v7.0.2
@@ -95,15 +96,7 @@ jobs:
           OUTPUT_KEY: ${{ matrix.output }}
           ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
           ARCHIVE_SHA: ${{ steps.archive.outputs.artifact-digest }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          binary=$(jq -er .binary .chrono-harness/release.json)
-          digest=$(shasum -a 256 "$RUNNER_TEMP/dist/$binary-$PLATFORM" | cut -d ' ' -f 1)
-          receipt=$(jq -cn --arg id "$ARTIFACT_ID" --arg archive "$ARCHIVE_SHA" --arg file "$digest" \
-            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            '{id:$id,archive:$archive,file:$file,run:$run,attempt:$attempt}')
-          echo "$OUTPUT_KEY=$receipt" >> "$GITHUB_OUTPUT"
+        run: chrono-host-release record-template-artifact
   publish:
     needs: [source, build]
     if: >-
@@ -127,9 +120,12 @@ jobs:
           artifact-ids: ${{ fromJSON(needs.build.outputs.linux).id }},${{ fromJSON(needs.build.outputs.macos).id }}
           merge-multiple: true
       - name: Install the release verifier
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        uses: jdx/mise-action@v5.5.0
         with:
-          add-to-path: 'true'
+          version: 2026.11.12
+          working_directory: .github/release
+          install_args: http:chrono-host-release
+          cache: false
 
       - name: Verify and publish the selected release
         env:
@@ -141,27 +137,20 @@ jobs:
           PROOF: ${{ needs.source.outputs.proof }}
           BUILD_RECEIPTS: ${{ toJSON(needs.build.outputs) }}
           DIST: ${{ runner.temp }}/dist
-        run: python3 .github/release/publish.py
+        run: chrono-host-release publish-template-release
 
-      - name: Install the release verifier for the stable Action publisher
+      - name: Check out the fixed installation Action template
         if: needs.source.outputs.mode == 'stable'
-        uses: chrono-harness/chrono-harness-host-release@8cea129e9105f363eb08642ec98e13e6561afe22
+        uses: actions/checkout@v7.0.1
         with:
-          add-to-path: 'true'
-
+          repository: chrono-harness/chrono-harness-copier
+          ref: feacacf9d405d476299c1040529a9ad19dccd904
+          path: copier-action-template
+          persist-credentials: false
       - name: Publish the stable install action for Dependabot
         if: needs.source.outputs.mode == 'stable'
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
           TAG: ${{ needs.source.outputs.tag }}
-          COPIER_REVISION: 75eb8042418dce44eaaff4e655d9df5067ff306a
-        run: |
-          set -euo pipefail
-          directory=$(mktemp -d "$RUNNER_TEMP/component-pin.XXXXXXXX")
-          git -C "$directory" init --quiet
-          git -C "$directory" fetch --quiet --depth=1 https://github.com/chrono-harness/chrono-harness-copier.git "$COPIER_REVISION"
-          git -C "$directory" -c advice.detachedHead=false checkout --quiet --detach "$COPIER_REVISION"
-          python3 "$directory/.github/release/publish_pin.py" \
-            --repository "$GITHUB_REPOSITORY" --source-sha "$SOURCE_SHA" --tag "$TAG"
+        run: chrono-host-release publish-component-action --repository "$GITHUB_REPOSITORY" --source-sha "$SOURCE_SHA" --tag "$TAG" --action-template copier-action-template/.github/release/setup-component.yml
