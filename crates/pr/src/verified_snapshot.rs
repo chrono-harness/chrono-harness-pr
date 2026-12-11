@@ -912,6 +912,12 @@ pub fn complete_check_page(has_next: Option<bool>) -> (complete: bool)
     matches!(has_next, Some(false))
 }
 
+pub fn page_count_agrees(collected: usize, advertised: u64, more: bool) -> (valid: bool)
+    ensures valid == if more { 0 < collected < advertised } else { collected == advertised },
+{
+    if more { collected > 0 && (collected as u64) < advertised } else { collected as u64 == advertised }
+}
+
 pub enum CheckContext { Run, Status, Unknown }
 
 pub fn check_context(kind: &str) -> (context: CheckContext)
