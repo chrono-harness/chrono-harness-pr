@@ -64,7 +64,7 @@ fn delayed_reaper(args: &[String]) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn main() {
+pub(crate) fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(target_os = "linux")]
     if args.first().map(String::as_str) == Some("delayed-reaper") {
@@ -83,9 +83,6 @@ fn main() {
         .unwrap_or_default()
         .parse()
         .unwrap_or(0);
-    let step = steps
-        .get(index)
-        .unwrap_or_else(|| panic!("unexpected invocation {args:?}"));
     let mut log = fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -95,6 +92,9 @@ fn main() {
     let mut record = serde_json::to_vec(&json!({"args":args,"stdin":input})).unwrap();
     record.push(b'\n');
     log.write_all(&record).unwrap();
+    let step = steps
+        .get(index)
+        .unwrap_or_else(|| panic!("unexpected invocation {args:?}"));
     assert_eq!(
         args[0..2],
         serde_json::from_value::<Vec<String>>(step["prefix"].clone()).unwrap()
@@ -125,6 +125,14 @@ fn main() {
     eprint!("{}", step["stderr"].as_str().unwrap_or(""));
     std::io::stdout().flush().unwrap();
     std::io::stderr().flush().unwrap();
+    if step["record_delivery"] == true {
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("delivered.jsonl")
+            .unwrap();
+        writeln!(log, "{}", json!({"index": index, "exit": step["exit"]})).unwrap();
+    }
     #[cfg(target_os = "linux")]
     if let Some(reap_delay) = step["reap_delay_ms"].as_u64() {
         use std::{

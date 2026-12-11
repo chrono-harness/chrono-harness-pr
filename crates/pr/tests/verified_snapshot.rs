@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(verus_keep_ghost)]
+#[path = "contribution_queue_contract/contract.rs"]
+mod offline_contract;
+
+#[cfg(verus_keep_ghost)]
 #[path = "contribution_queue.rs"]
 mod contribution_queue;
 
