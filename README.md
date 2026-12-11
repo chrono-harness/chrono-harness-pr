@@ -109,12 +109,6 @@ cargo build --locked --manifest-path crates/pr/Cargo.toml --example contribution
 /absolute/path/to/target/debug/examples/contribution-queue-contract /absolute/path/to/chrono-pr
 ```
 
-贡献队列 CLI 的离线契约位于 `crates/pr/tests/contribution_queue_contract/`。下游可从发行对应的完整源码提交取得该目录的 `contract.py` 与 `historical.json`，保持两个文件相邻，并从任意工作目录调用已安装的二进制。
-
-```sh
-python3 -I -B /absolute/path/to/contract.py /absolute/path/to/chrono-pr
-```
-
 ## 预览和正式发布
 
 `.chrono-harness/release.json` 登记目标版本、消费仓库的分支、安装清单和实际验收作业。dev 的 push 检查成功后，Release chrono-pr 工作流为该提交创建 `v<version>-alpha.<check run_number>`，在 macOS arm64 和 Linux x86_64 编译并运行程序，发布两个二进制及 SHA256SUMS。
