@@ -66,6 +66,48 @@ fn offline_verifier_reports_failed_scenario_with_exit_one() {
 }
 
 #[test]
+#[cfg(not(verus_keep_ghost))]
+fn offline_verifier_reads_the_callers_historical_fixture() {
+    let dir = TempDir::new().unwrap();
+    let fixture = dir.path().join("historical.json");
+    std::fs::write(&fixture, r#"{"requests":[],"cases":[]}"#).unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .arg("verify-contribution-queue")
+        .arg("--historical")
+        .arg(&fixture)
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        rejected.stderr,
+        b"all 50 historical snapshots are required\n"
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn historical_request_cannot_address_the_additional_cases_table() {
+    let dir = TempDir::new().unwrap();
+    let fixture = dir.path().join("historical.json");
+    let mut history: serde_json::Value =
+        serde_json::from_str(include_str!("contribution_queue_contract/historical.json")).unwrap();
+    let first_additional = history["requests"].as_array().unwrap().len();
+    history["cases"][0]["requests"] = serde_json::json!([first_additional]);
+    std::fs::write(&fixture, serde_json::to_vec(&history).unwrap()).unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args(["verify-contribution-queue", "--historical"])
+        .arg(&fixture)
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(rejected.stderr, b"invalid fixture request index\n");
+}
+
+#[test]
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
 fn cli_read_only_stdout_returns_native_publication_failure() {

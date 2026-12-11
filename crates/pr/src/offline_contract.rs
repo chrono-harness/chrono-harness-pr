@@ -29,6 +29,22 @@ pub fn process_observation(completed: bool, observed: Option<u64>, expected: u64
     else { ProcessObservation::Collected }
 }
 
+/// Additional cases refer to a fixed prefix of the historical request table.
+/// Historical cases can only address the request table supplied by the caller.
+pub fn fixture_request(index: usize, additional_case: bool, additional_start: usize,
+    historical_count: usize, additional_count: usize) -> (source: Option<(bool, usize)>)
+    ensures source == (if additional_case && index >= additional_start {
+        if (index - additional_start) < additional_count {
+            Some((true, (index - additional_start) as usize))
+        } else { None }
+    } else if index < historical_count { Some((false, index)) } else { None }),
+{
+    if additional_case && index >= additional_start {
+        let offset = index - additional_start;
+        if offset < additional_count { Some((true, offset)) } else { None }
+    } else if index < historical_count { Some((false, index)) } else { None }
+}
+
 pub fn observation_nonce(bytes: &[u8]) -> (valid: bool)
     ensures valid == (bytes.len() == 32 && forall|i: int| 0 <= i < bytes.len()
         ==> (48 <= #[trigger] bytes@[i] <= 57 || 97 <= bytes@[i] <= 102))
@@ -121,8 +137,11 @@ mod offline {
     ];
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    fn list(value: &Value) -> &[Value] {
-        value.as_array().expect("fixture array")
+    fn list(value: &Value) -> Result<&[Value]> {
+        value
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| "expected a fixture array".into())
     }
 
     // The recorded hashes use Python's sorted-key, ASCII JSON with spaced separators.
@@ -326,23 +345,31 @@ mod offline {
         Ok(value)
     }
 
-    pub fn check(binary: &Path) -> Result<()> {
-        let history: Value = serde_json::from_str(include_str!(
-            "../tests/contribution_queue_contract/historical.json"
-        ))?;
+    pub fn check(binary: &Path, fixture: Option<&Path>) -> Result<()> {
+        let history: Value = match fixture {
+            Some(path) => serde_json::from_slice(&fs::read(path)?)?,
+            None => serde_json::from_str(include_str!(
+                "../tests/contribution_queue_contract/historical.json"
+            ))?,
+        };
         let extra: Value = serde_json::from_str(include_str!(
             "../tests/contribution_queue_contract/additional.json"
         ))?;
-        let requests: Vec<_> = list(&history["requests"])
-            .iter()
-            .chain(list(&extra["requests"]))
-            .collect();
-        let cases = list(&history["cases"]);
-        assert_eq!(cases.len(), 50);
+        let historical_requests = list(&history["requests"])?;
+        let additional_requests = list(&extra["requests"])?;
+        let additional_start = serde_json::from_value(extra["additional_request_start"].clone())?;
+        let cases = list(&history["cases"])?;
+        if cases.len() != 50 {
+            return Err("all 50 historical snapshots are required".into());
+        }
         let mut baseline = None;
         let mut passed = 0;
-        for (i, case) in cases.iter().chain(list(&extra["cases"])).enumerate() {
-            let (name, args) = if i < cases.len() {
+        for (i, case) in cases.iter().chain(list(&extra["cases"])?).enumerate() {
+            let historical_case = i < cases.len();
+            let (name, args) = if historical_case {
+                case["digest"]
+                    .as_str()
+                    .ok_or("missing historical receipt digest")?;
                 let suffix = if i == 16 {
                     " / test_cli_error_is_versioned_json_and_nonzero"
                 } else {
@@ -353,19 +380,41 @@ mod offline {
                     args.extend(["--pr".into(), case["focused"].to_string()]);
                 }
                 (
-                    format!("{} [{i}]{suffix}", case["name"].as_str().unwrap()),
+                    format!(
+                        "{} [{i}]{suffix}",
+                        case["name"].as_str().ok_or("missing fixture case name")?
+                    ),
                     args,
                 )
             } else {
                 (
-                    case["name"].as_str().unwrap().into(),
+                    case["name"]
+                        .as_str()
+                        .ok_or("missing fixture case name")?
+                        .into(),
                     serde_json::from_value(case["args"].clone())?,
                 )
             };
-            let tape: Vec<_> = list(&case["requests"])
+            let tape: Vec<_> = list(&case["requests"])?
                 .iter()
-                .map(|n| requests[n.as_u64().unwrap() as usize])
-                .collect();
+                .map(|n| {
+                    let index = n
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or("invalid fixture request index")?;
+                    match super::fixture_request(
+                        index,
+                        !historical_case,
+                        additional_start,
+                        historical_requests.len(),
+                        additional_requests.len(),
+                    ) {
+                        Some((false, n)) => Ok(&historical_requests[n]),
+                        Some((true, n)) => Ok(&additional_requests[n]),
+                        None => Err("invalid fixture request index"),
+                    }
+                })
+                .collect::<std::result::Result<_, _>>()?;
             let actual =
                 run(binary, case, &tape, &args).map_err(|error| format!("{name}: {error}"))?;
             if let Some(digest) = case["digest"].as_str() {
@@ -425,8 +474,12 @@ pub fn dispatch_fixture(program: &std::ffi::OsStr) {
 /// Run the offline suite against the binary selected by the caller.
 #[cfg(not(verus_keep_ghost))]
 pub fn verify(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    let [binary] = args else {
-        return Err("expected one chrono-pr path".into());
+    let (binary, fixture) = match args {
+        [binary] => (binary, None),
+        [flag, file, binary] if flag == "--historical" => {
+            (binary, Some(std::path::Path::new(file)))
+        }
+        _ => return Err("expected one chrono-pr path".into()),
     };
-    offline::check(&std::fs::canonicalize(binary)?)
+    offline::check(&std::fs::canonicalize(binary)?, fixture)
 }
