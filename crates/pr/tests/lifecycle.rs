@@ -95,6 +95,37 @@ fn python_contract_reports_the_first_failed_observation() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn python_contract_reports_wrong_exit_after_all_expected_calls() {
+    let directory = TempDir::new().unwrap();
+    let fixture = directory.path().join("historical.json");
+    let mut history: Value =
+        serde_json::from_str(include_str!("contribution_queue_contract/historical.json")).unwrap();
+    history["cases"][0]["requests"] = json!([]);
+    fs::write(&fixture, serde_json::to_vec(&history).unwrap()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args([
+            "verify-contribution-queue",
+            "--python-errors",
+            "--historical",
+        ])
+        .arg(fixture)
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let receipt: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(
+        receipt,
+        json!({
+            "case":"test_combined_latest_success_and_unrequired_legacy_status_are_eligible [0]",
+            "exception":"AssertionError", "tuple":[17,0,"",""]
+        })
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn offline_verifier_reads_the_callers_historical_fixture() {
     let dir = TempDir::new().unwrap();
     let fixture = dir.path().join("historical.json");
@@ -2607,4 +2638,43 @@ fn mock_gh_preserves_tape_order_streams_and_delivery_receipts() {
         fs::read_to_string(cwd.join("delivered.jsonl")).unwrap(),
         "{\"index\": 0, \"exit\": 0}\n{\"index\": 1, \"exit\": 1}\n{\"index\": 2, \"exit\": 0}\n"
     );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    fs::write(cwd.join(".chrono-pr-offline-replay"), b"chrono-pr/v1").unwrap();
+    fs::write(
+        cwd.join("tape.json"),
+        r#"[{"path":"/expected","params":{},"body":"should stay private"}]"#,
+    )
+    .unwrap();
+    let gh = cwd.join("gh");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_chrono-pr"), &gh).unwrap();
+    let args = [
+        "api",
+        "--hostname",
+        "github.com",
+        "--method",
+        "GET",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        "Cache-Control: no-cache",
+        "/wrong?_cq_observation=00000000000000000000000000000000",
+    ];
+    let output = Command::new(gh)
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let call: Value = serde_json::from_slice(&fs::read(cwd.join("calls.jsonl")).unwrap()).unwrap();
+    assert_eq!(call, json!({"args": args, "stdin": ""}));
+    assert!(!cwd.join("delivered.jsonl").exists());
 }

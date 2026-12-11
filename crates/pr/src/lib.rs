@@ -1,7 +1,5 @@
 #![allow(unexpected_cfgs)]
 
-#[path = "contract_replay.rs"]
-mod contract_replay;
 #[path = "offline_contract.rs"]
 pub mod offline_contract;
 
