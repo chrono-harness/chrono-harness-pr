@@ -96,13 +96,18 @@ gh run view 46544716462 --attempt 1 -R the-omega-institute/trureturing \
 
 安装本仓固定的 Rust 工具链和 Verus `0.2026.04.24.f8e1704`，运行 `VERUS=/path/to/verus ./check.sh`。所有测试、命令替身和证明根都位于本仓的 `crates/pr` 产品内。构建发行二进制使用 `cargo build --release --locked --manifest-path crates/pr/Cargo.toml`。
 
+贡献队列 CLI 的离线契约随本产品的固定源码发行。开发者在源码检出中构建一次 Rust 驱动，再从任意工作目录给它传入独立安装的 chrono-pr 绝对路径。驱动内含 50 组历史回执和 25 组边界场景，在临时目录使用 Rust 的 gh 替身回放请求。
+
+```sh
+cargo build --locked --manifest-path crates/pr/Cargo.toml --example contribution-queue-contract
+/absolute/path/to/target/debug/examples/contribution-queue-contract /absolute/path/to/chrono-pr
+```
+
 贡献队列 CLI 的离线契约位于 `crates/pr/tests/contribution_queue_contract/`。下游可从发行对应的完整源码提交取得该目录的 `contract.py` 与 `historical.json`，保持两个文件相邻，并从任意工作目录调用已安装的二进制。
 
 ```sh
 python3 -I -B /absolute/path/to/contract.py /absolute/path/to/chrono-pr
 ```
-
-测试只使用 Python 标准库，隔离进程环境并模拟 GitHub GET 响应。原生检查也执行同一入口。
 
 ## 预览和正式发布
 
