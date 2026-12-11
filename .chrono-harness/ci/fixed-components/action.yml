@@ -22,7 +22,7 @@ runs:
     - id: judge-mixed
       uses: chrono-harness/chrono-harness-judge-mixed@9ef8b1f4c6be6a5b5b44ccebbc34d2869786002a
     - id: judge-workflow
-      uses: chrono-harness/chrono-harness-judge-workflow@023561699f772d49facc8219f02c9bb72669b7b0
+      uses: chrono-harness/chrono-harness-judge-workflow@511d3ad1c0fc986b8dcda5b1208166a86ef60838
     - id: component-judge-registration
       uses: chrono-harness/chrono-harness-judge-registration@0bfefad3830aafc9697dcc20221bb0b2ada20da3
     - id: component-judge-projects
