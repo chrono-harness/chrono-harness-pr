@@ -101,7 +101,7 @@ release_plan:
         workflow: pr-adoption.yml
     dependabot_pin: true
     kind: binary
-    version: 0.1.29
+    version: 0.1.31
 repository: chrono-harness/chrono-harness-pr
 required_check: check
 roadmap_actions_lock: false
