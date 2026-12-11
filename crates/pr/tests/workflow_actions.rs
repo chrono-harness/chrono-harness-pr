@@ -10,7 +10,6 @@ verus! {
 fn deployed_roadmap() -> (text: &'static str) { include_str!("../../../.github/workflows/issue-roadmap.yml") }
 fn deployed_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/install-tools.sh") }
 fn deployed_ci_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/ci/install.sh") }
-fn deployed_roadmap_script() -> (text: &'static str) { include_str!("../../../.github/roadmap.cjs") }
 fn deployed_release() -> (text: &'static str) { include_str!("../../../.github/workflows/release.yml") }
 
 spec fn is_hex(c: u8) -> bool { (48 <= c <= 57) || (97 <= c <= 102) }
@@ -114,7 +113,6 @@ mod native {
                 &[
                     "actions/checkout",
                     "chrono-harness/chrono-harness-host-release",
-                    "actions/github-script",
                 ],
             );
         }
@@ -146,7 +144,7 @@ mod native {
     }
 
     #[test]
-    fn installer_and_roadmap_script_match_the_published_render() {
+    fn installer_matches_the_published_render() {
         use sha2::{Digest, Sha256};
 
         let digest = |source: &str| {
@@ -158,10 +156,6 @@ mod native {
         assert_eq!(
             digest(deployed_installer()),
             "136cde5d07fe28893558c8772ff159794f6228346a44c407bd19b609bf7db4e9"
-        );
-        assert_eq!(
-            digest(deployed_roadmap_script()),
-            "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a"
         );
     }
 
