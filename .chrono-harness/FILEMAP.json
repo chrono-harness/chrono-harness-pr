@@ -802,35 +802,6 @@
       }
     },
     {
-      "path": "crates/pr/src/contract_replay.rs",
-      "owner": "pr",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:pr-tests"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:pr-linux-process-group"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "crates/pr/src/verified_snapshot.rs",
-            "operation": "verify.pr-snapshot"
-          },
-          {
-            "path": "crates/pr/tests/verified_snapshot.rs",
-            "operation": "verify.pr-snapshot-tests"
-          }
-        ]
-      }
-    },
-    {
       "path": "crates/pr/src/offline_contract.rs",
       "owner": "pr",
       "surface": "product",
@@ -1220,6 +1191,31 @@
     },
     {
       "path": "crates/pr/tests/lifecycle.rs",
+      "owner": "pr-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:pr-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:pr-linux-process-group"
+        }
+      ],
+      "verification": {
+        "role": "specification",
+        "roots": [
+          {
+            "path": "crates/pr/tests/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/pr/tests/support/contract_replay.rs",
       "owner": "pr-tests",
       "surface": "test",
       "cost": "unmeasured",

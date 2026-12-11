@@ -2608,3 +2608,42 @@ fn mock_gh_preserves_tape_order_streams_and_delivery_receipts() {
         "{\"index\": 0, \"exit\": 0}\n{\"index\": 1, \"exit\": 1}\n{\"index\": 2, \"exit\": 0}\n"
     );
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    fs::write(cwd.join(".chrono-pr-offline-replay"), b"chrono-pr/v1").unwrap();
+    fs::write(
+        cwd.join("tape.json"),
+        r#"[{"path":"/expected","params":{},"body":"should stay private"}]"#,
+    )
+    .unwrap();
+    let gh = cwd.join("gh");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_chrono-pr"), &gh).unwrap();
+    let args = [
+        "api",
+        "--hostname",
+        "github.com",
+        "--method",
+        "GET",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        "Cache-Control: no-cache",
+        "/wrong?_cq_observation=00000000000000000000000000000000",
+    ];
+    let output = Command::new(gh)
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let call: Value = serde_json::from_slice(&fs::read(cwd.join("calls.jsonl")).unwrap()).unwrap();
+    assert_eq!(call, json!({"args": args, "stdin": ""}));
+    assert!(!cwd.join("delivered.jsonl").exists());
+}

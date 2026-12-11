@@ -456,7 +456,7 @@ mod offline {
         }
     }
 
-    fn consume_mock_request(args: &[String]) -> Result<i32> {
+    pub(super) fn consume_mock_request(args: &[String]) -> Result<i32> {
         use json_syntax::{JsonParse, JsonValue};
         use std::io::{Read, Write};
 
@@ -547,21 +547,10 @@ mod offline {
             )?;
             std::os::unix::fs::symlink(std::env::current_exe()?, dir.path().join("gh"))?;
         }
-        let mut steps = vec![];
-        let mut delivered = vec![];
-        for (i, r) in tape.iter().enumerate() {
-            let fault = r["fault"] == true;
-            let stdout = if fault || r["invalid_json"] == true {
-                PRIVATE.to_string()
-            } else {
-                r["body"].to_string()
-            };
-            let exit = i32::from(fault);
-            steps.push(json!({"prefix":["api","--hostname"],"stdin":"","stdout":format!("{stdout}\n"),
-                "stderr":if fault {format!("{PRIVATE}\n")} else {String::new()}, "record_delivery":true,"exit":exit}));
-            delivered.push(json!({"index":i,"exit":exit}));
-        }
-        fs::write(dir.path().join("steps.json"), serde_json::to_vec(&steps)?)?;
+        fs::write(dir.path().join("tape.json"), serde_json::to_vec(tape)?)?;
+        let delivered: Vec<_> = tape.iter().enumerate().map(|(index, request)| {
+            json!({"index":index, "exit": i32::from(truthy(&request["fault"]))})
+        }).collect();
         let home = dir.path().to_str().ok_or("non-UTF-8 temporary path")?;
         let env = [
             ("PATH", home),
@@ -765,8 +754,11 @@ pub fn dispatch_fixture(program: &std::ffi::OsStr) {
         return;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let step = crate::contract_replay::replay(&args);
-    std::process::exit(step["exit"].as_i64().unwrap_or(0) as i32);
+    let exit = offline::consume_mock_request(&args).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        1
+    });
+    std::process::exit(exit);
 }
 
 /// Run the offline suite against the binary selected by the caller.
