@@ -452,7 +452,11 @@
           "kind": "test-execution",
           "to": "test:pr-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".github/roadmap.cjs",
