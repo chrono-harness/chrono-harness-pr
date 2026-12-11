@@ -502,6 +502,13 @@ fn status_can_bind_an_integration_base_with_the_registered_checks() {
     ];
     let mut response = snapshot();
     response["data"]["repository"]["pullRequest"]["baseRefName"] = json!(target);
+    let watch = Host::new(vec![api(response.clone())]);
+    let mut watch_args = args;
+    watch_args[0] = "pr-watch";
+    let (code, result) = watch.run(&watch_args);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["base"], target);
+    assert_eq!(watch.calls().len(), 1);
     let mut stale = response.clone();
     let pull = &mut stale["data"]["repository"]["pullRequest"];
     pull["headRefOid"] = json!(OTHER);
@@ -1905,7 +1912,7 @@ fn invalid_arguments_and_config_do_no_remote_work() {
             "--head-sha",
             HEAD,
             "--base",
-            "integration/topic",
+            "bad..base",
         ],
         vec!["pr-status", "--pr", "0", "--head-sha", HEAD],
         vec!["pr-status", "--pr", "42", "--head-sha", "bad"],
@@ -1925,8 +1932,13 @@ fn invalid_arguments_and_config_do_no_remote_work() {
         vec!["pr-watch", "--pr", "42", "--head-sha", HEAD, "--draft"],
     ] {
         let h = Host::new(vec![]);
-        assert_eq!(h.run(&args).0, 2);
-        assert!(h.calls().is_empty());
+        let (code, result) = h.run(&args);
+        assert_eq!(code, 2, "{result}");
+        assert!(
+            h.calls().is_empty(),
+            "arguments {args:?}, calls {:?}, result {result}",
+            h.calls()
+        );
     }
     for (key, value) in [
         ("repository", json!("/.github")),
