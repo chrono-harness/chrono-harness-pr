@@ -269,6 +269,18 @@ mod offline {
         })))
     }
 
+    fn required_member<'a>(request: &'a Value, key: &str) -> Result<&'a Value> {
+        request.get(key).ok_or_else(|| {
+            Box::new(FixtureException(json!({"exception":"KeyError","key":key}))) as Box<dyn Error>
+        })
+    }
+
+    fn file_exception(path: &Path, error: std::io::Error) -> Box<dyn Error> {
+        Box::new(FixtureException(json!({
+            "exception":"OSError","errno":error.raw_os_error(),"path":path
+        })))
+    }
+
     fn validate_url(args: &[String], request: &Value) -> Result<String> {
         let Some((url, prefix)) = args.split_last() else {
             return Err(assertion(json!(args), false));
@@ -295,8 +307,9 @@ mod offline {
             return Err(assertion(json!(args), false));
         }
         let path = path.strip_prefix("//").unwrap_or(path);
-        if request["path"] != path {
-            return Err(assertion(json!([path, request["path"]]), true));
+        let expected_path = required_member(request, "path")?;
+        if *expected_path != path {
+            return Err(assertion(json!([path, expected_path]), true));
         }
         if !query.is_empty() {
             if let Some(field) = query.split('&').find(|field| !field.contains('=')) {
@@ -314,7 +327,7 @@ mod offline {
         }
         let nonces = params.remove("_cq_observation").unwrap_or_default();
         let first = nonces.first().map(String::as_str).unwrap_or("");
-        let values = request["params"]
+        let values = required_member(request, "params")?
             .as_object()
             .ok_or("expected query parameter map")?;
         let same_params = params.len() == values.len() && params.iter().all(|(key, observed)|
@@ -429,13 +442,18 @@ mod offline {
         };
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input)?;
-        let input = input.replace("\r\n", "\n").replace('\r', "\n");
         append_line(
             "calls.jsonl",
             &historical_json(&json!({"args":args,"stdin":input})),
         )?;
-        let tape = fs::read("tape.json")?;
-        let requests: Vec<Value> = serde_json::from_slice(&tape)?;
+        let tape_path = std::env::current_dir()?.join("tape.json");
+        let tape = fs::read(&tape_path).map_err(|err| file_exception(&tape_path, err))?;
+        let decoded: Value = serde_json::from_slice(&tape).map_err(|_| {
+            FixtureException(
+                json!({"exception":"JSONDecodeError","document":String::from_utf8_lossy(&tape)}),
+            )
+        })?;
+        let requests = list(&decoded)?;
         let request = requests
             .get(index)
             .ok_or_else(|| assertion(json!(["unexpected request", args]), true))?;
@@ -457,6 +475,7 @@ mod offline {
                     0
                 }
                 super::MockReply::Body => {
+                    required_member(request, "body")?;
                     let (ordered, _) = JsonValue::parse_slice(&tape)?;
                     let body = ordered
                         .as_array()
