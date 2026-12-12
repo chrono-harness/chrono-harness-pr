@@ -1,4 +1,6 @@
 mod external_judge;
+mod policy;
+mod publication_commands;
 
 use chrono_host_release::publication::{Commands, Reply};
 use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
@@ -162,18 +164,46 @@ fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()
 #[pyfunction]
 fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult<i32> {
     use chrono_host_release::verified_recipe::{component_cli, template_plan, template_publish};
+    let mut judge = external_judge::ExternalJudge { py, caught: None };
     let result = if plan {
-        template_plan::host::run_script(&mut external_judge::ExternalJudge(py))
+        template_plan::host::run_original(
+            publication_commands::PublicationCommands::new(py),
+            &mut judge,
+        )
     } else {
-        template_publish::host::run_mode(true)
+        template_publish::host::run_original(
+            &mut publication_commands::PublicationCommands::new(py),
+            &mut judge,
+        )
     };
-    if result.is_ok() {
-        return Ok(0);
+    let status = component_cli::public_result(result.is_ok());
+    if let Err(failure) = result {
+        let value = failure.diagnostic();
+        if let Some(exception) = judge.caught {
+            exception
+                .value(py)
+                .setattr("__traceback__", exception.traceback(py))?;
+            let mut sites: Vec<_> = value["frames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if sites.last() == Some(&"judge.raise") {
+                sites.pop();
+            }
+            sites.push("judge.spawn");
+            release_diagnostics::display_value(
+                py,
+                &entry,
+                Some(&sources),
+                value.clone(),
+                Some((&exception, &sites)),
+            )?;
+        } else {
+            release_diagnostics::display_value(py, &entry, Some(&sources), value, None)?;
+        }
     }
-    let diagnostic = tempfile::NamedTempFile::new()?;
-    let status = component_cli::host::finish_diagnostic(result, diagnostic.path())
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-    release_diagnostics::display_receipt(py, &entry, Some(&sources), diagnostic.as_file())?;
     Ok(status)
 }
 

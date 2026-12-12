@@ -2,11 +2,16 @@ use chrono_host_release::verified_recipe::template_plan::host::PlanJudge;
 use pyo3::{prelude::*, types::PyDict};
 use serde_json::Value;
 
-pub struct ExternalJudge<'py>(pub Python<'py>);
+pub struct ExternalJudge<'py> {
+    pub py: Python<'py>,
+    pub caught: Option<PyErr>,
+}
 
 impl ExternalJudge<'_> {
-    fn invoke(&self, command: &str, input: Value, read_json: bool) -> Result<Value, String> {
-        let py = self.0;
+    fn invoke(&mut self, command: &str, input: Value) -> Result<Value, String> {
+        let read_json =
+            crate::policy::read_judge_output(command, input["kind"].as_str().unwrap_or(""));
+        let py = self.py;
         let result = (|| -> PyResult<Result<Value, String>> {
             let json = py.import("json")?;
             let request = json.call_method1("loads", (input.to_string(),))?;
@@ -35,22 +40,32 @@ impl ExternalJudge<'_> {
             let text: String = json.call_method1("dumps", (value,))?.extract()?;
             Ok(serde_json::from_str(&text).map_err(|e| e.to_string()))
         })();
-        result.unwrap_or_else(|error| Err(error.to_string()))
+        result.unwrap_or_else(|error| {
+            let message = error.to_string();
+            self.caught = Some(error);
+            Err(message)
+        })
     }
 }
 
 impl PlanJudge for ExternalJudge<'_> {
     fn promotion(&mut self, request: Value) -> Result<Value, String> {
-        let read_json = !matches!(request["kind"].as_str(), Some("contains" | "adopted"));
-        self.invoke("template-promotion-v1", request, read_json)
+        self.invoke("template-promotion-v1", request)
     }
 
     fn run(&mut self, request: Value) -> Result<(), String> {
-        self.invoke("template-run-v1", request, false).map(|_| ())
+        self.invoke("template-run-v1", request).map(|_| ())
     }
 
     fn other(&mut self, command: &str, request: Value) -> Result<Value, String> {
-        let read_json = !matches!(command, "template-acceptance-v1" | "template-release-v1");
-        self.invoke(command, request, read_json)
+        self.invoke(command, request)
+    }
+}
+
+impl chrono_host_release::verified_recipe::template_publish::host::PublishJudge
+    for ExternalJudge<'_>
+{
+    fn judge(&mut self, command: &str, request: Value) -> Result<Value, String> {
+        self.invoke(command, request)
     }
 }

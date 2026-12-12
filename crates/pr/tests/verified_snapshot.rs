@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../../.github/release/native/src/policy.rs"]
+mod release_command_policy;
+
+#[cfg(verus_keep_ghost)]
 #[path = "contribution_queue_contract/contract.rs"]
 mod standalone_contract;
 

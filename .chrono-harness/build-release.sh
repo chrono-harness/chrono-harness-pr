@@ -2,10 +2,10 @@
 set -euo pipefail
 platform=$1
 destination=$2
-case "$OSTYPE/$HOSTTYPE" in
-    darwin*/arm64) native=darwin-arm64 ;;
-    linux*/x86_64) native=linux-x86_64 ;;
-    *) echo "$0: unsupported build host $OSTYPE/$HOSTTYPE" >&2; exit 1 ;;
+case "${BASH_VERSINFO[5]}" in
+    arm64-apple-darwin*|aarch64-apple-darwin*) native=darwin-arm64 ;;
+    x86_64-*-linux*) native=linux-x86_64 ;;
+    *) echo "$0: unsupported build host ${BASH_VERSINFO[5]}" >&2; exit 1 ;;
 esac
 script=${BASH_SOURCE[0]}
 case $script in
