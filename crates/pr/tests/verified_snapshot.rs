@@ -7,6 +7,12 @@ mod check_command;
 #[cfg(verus_keep_ghost)]
 #[path = "../src/development_command.rs"]
 mod check_process;
+#[cfg(verus_keep_ghost)]
+#[path = "../src/bin/development-check.rs"]
+mod checkout_launcher;
+#[cfg(verus_keep_ghost)]
+#[path = "development_commands.rs"]
+mod command_mocks;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../../../.github/release/native/src/policy.rs"]
@@ -808,6 +814,10 @@ fn rust_snapshot_input_validation_covers_provider_boundaries() {
 verus! {
 fn native_check_modes_and_first_failure_are_preserved() {
     use self::check_command::{Entry, Progress, Step};
+    let launcher = checkout_launcher::supported(true, false);
+    let unknown = checkout_launcher::supported(false, false);
+    let observed = command_mocks::was_final_failure(false, true);
+    assert(launcher && !unknown && observed);
     let observed_2 = check_command::public_mode(0, false, false);
     assert(observed_2 == Entry::Local);
     let observed_3 = check_command::public_mode(1, false, true);
