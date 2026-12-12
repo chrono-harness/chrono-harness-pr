@@ -5,17 +5,24 @@ use pyo3::{
 };
 use serde_json::Value;
 
-pub struct PublicationCommands<'py> {
+pub struct PublicationCommands<'py, 'a> {
     py: Python<'py>,
     pending_body: Option<Value>,
+    caught: &'a mut Option<(PyErr, Option<&'static str>)>,
 }
 
-impl<'py> PublicationCommands<'py> {
-    pub fn new(py: Python<'py>) -> Self {
+impl<'py, 'a> PublicationCommands<'py, 'a> {
+    pub fn new(py: Python<'py>, caught: &'a mut Option<(PyErr, Option<&'static str>)>) -> Self {
         Self {
             py,
             pending_body: None,
+            caught,
         }
+    }
+
+    fn retain(&mut self, error: PyErr, site: &'static str) -> PyErr {
+        *self.caught = Some((error.clone_ref(self.py), Some(site)));
+        error
     }
 
     fn request(&mut self, method: &str, path: &str) -> PyResult<Reply> {
@@ -51,16 +58,28 @@ impl<'py> PublicationCommands<'py> {
         let (status, reason, body) = match opened {
             Ok(handle) => {
                 let resource = handle.call_method0("__enter__")?;
-                let read = resource
-                    .call_method0("read")
-                    .and_then(|v| v.extract::<Vec<u8>>());
-                handle.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                (200, "OK".to_string(), read?)
+                let json = py.import("json")?;
+                let read = json.call_method1("load", (&resource,));
+                let value = match read {
+                    Ok(value) => {
+                        handle.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
+                        value
+                    }
+                    Err(error) => {
+                        handle.call_method1(
+                            "__exit__",
+                            (error.get_type(py), error.value(py), error.traceback(py)),
+                        )?;
+                        return Err(self.retain(error, "request.json"));
+                    }
+                };
+                let text: String = json.call_method1("dumps", (value,))?.extract()?;
+                (200, "OK".to_string(), text.into_bytes())
             }
             Err(error) => {
                 let expected = py.import("urllib.error")?.getattr("HTTPError")?;
                 if !error.value(py).is_instance(&expected)? {
-                    return Err(error);
+                    return Err(self.retain(error, "request.open"));
                 }
                 let status = error.value(py).getattr("code")?.extract()?;
                 let reason = error.value(py).getattr("reason")?.str()?.extract()?;
@@ -97,7 +116,7 @@ impl<'py> PublicationCommands<'py> {
     }
 }
 
-impl Commands for PublicationCommands<'_> {
+impl Commands for PublicationCommands<'_, '_> {
     fn body(&mut self, value: &Value) -> Result<String, String> {
         self.pending_body = Some(value.clone());
         Ok(String::new())
