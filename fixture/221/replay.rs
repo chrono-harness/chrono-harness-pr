@@ -117,6 +117,8 @@ fn main() {
         "build-no-dest",
         "build-no-target",
         "build-empty-target",
+        "build-denied-executable",
+        "build-directory-executable",
         "build-missing-directory",
         "build-cargo-error",
         "build-help-error",
@@ -148,7 +150,12 @@ fn main() {
             fs::write(work.join("crates/pr/Cargo.toml"), "").unwrap();
             let target = work.join("target space");
             fs::create_dir_all(target.join("release")).unwrap();
-            symlink(&exe, target.join("release/chrono-pr")).unwrap();
+            let built = target.join("release/chrono-pr");
+            match case {
+                "build-denied-executable" => fs::write(&built, b"not executable").unwrap(),
+                "build-directory-executable" => fs::create_dir(&built).unwrap(),
+                _ => symlink(&exe, &built).unwrap(),
+            }
             fs::create_dir(work.join("dest space")).unwrap();
             let output_file = work.join("output");
             fs::write(&output_file, b"previous\n").unwrap();

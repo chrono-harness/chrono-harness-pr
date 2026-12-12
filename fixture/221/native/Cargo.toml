@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 release_diagnostics = { package = "copier-release-diagnostics", git = "https://github.com/chrono-harness/chrono-harness-copier.git", rev = "846dbfad45e83a44357a70bc79078a2c52755357" }
 verus_builtin_macros = "=0.0.0-2026-12-06-0432"
-chrono-host-release = { git = "https://github.com/chrono-harness/chrono-harness-host-release.git", rev = "bfc4af69f05aac5266eb16c07493646676d874ae" }
+chrono-host-release = { git = "https://github.com/chrono-harness/chrono-harness-host-release.git", rev = "3186de13610f897901be115574c5b44ee63b6d3f" }
 pyo3 = { version = "=0.25.1", features = ["abi3-py39", "extension-module"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
