@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ $# -eq 0 ]]; then
-  /bin/sh .chrono-harness/ci/install.sh
-  export PATH="$PWD/.chrono-harness/bin:$PATH"
-  export CHRONO_CHECK_SOURCE=${CHRONO_CHECK_SOURCE:-local}
-  exec .chrono-harness/bin/chrono-harness check
-fi
-if [[ $# -eq 1 ]]; then
-  case $1 in
-    --native|--linux-process-group) exec chrono-host-bootstrap native-scratch run /bin/bash .chrono-harness/native-check.sh "$1" ;;
-  esac
-fi
-echo 'usage: ./check.sh [--native|--linux-process-group]' >&2
-exit 2
+case ${BASH_VERSINFO[5]} in
+  arm64-apple-darwin*|aarch64-apple-darwin*) platform=macos-aarch64 ;;
+  x86_64-*-linux*) platform=linux-x86_64 ;;
+  *) echo "$0: unsupported check host ${BASH_VERSINFO[5]}" >&2; exit 1 ;;
+esac
+exec ".chrono-harness/check/chrono-pr-development-check-$platform" public "$0" "${BASH_VERSINFO[0]}" "$@"

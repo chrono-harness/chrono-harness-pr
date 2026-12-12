@@ -5,6 +5,10 @@ pub mod offline_contract;
 
 #[path = "contribution_queue.rs"]
 pub(crate) mod contribution_queue;
+#[path = "development_check.rs"]
+pub mod development_check;
+#[path = "development_command.rs"]
+pub mod development_command;
 #[cfg(not(verus_keep_ghost))]
 mod gh_process;
 #[cfg(not(verus_keep_ghost))]

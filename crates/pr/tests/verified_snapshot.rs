@@ -2,6 +2,13 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(verus_keep_ghost)]
+#[path = "../src/development_check.rs"]
+mod check_command;
+#[cfg(verus_keep_ghost)]
+#[path = "../src/development_command.rs"]
+mod check_process;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../../../.github/release/native/src/policy.rs"]
 mod release_command_policy;
 
@@ -50,10 +57,6 @@ mod publication;
 
 verus! {
 
-
-fn deployed_native_check() -> &'static str {
-    include_str!("../../../.chrono-harness/native-check.sh")
-}
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn protected_receipt_green_binds_head_and_all_required_states() {
@@ -801,13 +804,39 @@ fn rust_snapshot_input_validation_covers_provider_boundaries() {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn native_check_passes_cargo_library_to_the_compiler_source_check() {
-    let script = deployed_native_check();
-    let selector = r#"chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$scratch/build.jsonl""#;
-    let source_check = r#"chrono-host-bootstrap check-compiler-sources native "$stem""#;
-    let select_at = script.find(selector).expect("registered Cargo selector");
-    let check_at = script.find(source_check).expect("registered source check");
-    assert!(select_at < check_at);
+#[cfg(verus_keep_ghost)]
+verus! {
+fn native_check_modes_and_first_failure_are_preserved() {
+    use self::check_command::{Entry, Progress, Step};
+    let observed_2 = check_command::public_mode(0, false, false);
+    assert(observed_2 == Entry::Local);
+    let observed_3 = check_command::public_mode(1, false, true);
+    assert(observed_3 == Entry::Scratch);
+    let observed_4 = check_command::public_mode(1, true, false);
+    assert(observed_4 == Entry::Scratch);
+    let observed_5 = check_command::public_mode(2, true, false);
+    assert(observed_5 == Entry::Usage);
+    let observed_6 = check_command::first(true);
+    assert(observed_6 == Step::Linux);
+    let observed_7 = check_command::first(false);
+    assert(observed_7 == Step::Metadata);
+    let observed_8 = check_command::after(true, Step::Linux, 0);
+    assert(observed_8 == Progress::Advance(Step::Portable));
+    let observed_9 = check_command::after(true, Step::Portable, 0);
+    assert(observed_9 == Progress::Advance(Step::Done));
+    let observed_10 = check_command::after(false, Step::Portable, 0);
+    assert(observed_10 == Progress::Advance(Step::Test));
+    let observed_11 = check_command::after(false, Step::Test, 37);
+    assert(observed_11 == Progress::Stop(37));
+    let observed_12 = check_command::exit_status(41, true);
+    assert(observed_12 == 1);
+    let observed_13 = check_command::exit_status(41, false);
+    assert(observed_13 == 41);
+    let observed_14 = check_process::valid_rejection(0,true,false);
+    assert(!observed_14);
+    let observed_15 = check_process::valid_rejection(1,true,true);
+    assert(!observed_15);
+    let observed_16 = check_process::valid_rejection(1,true,false);
+    assert(observed_16);
+}
 }
