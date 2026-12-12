@@ -59,7 +59,7 @@ fn as_error(py: Python<'_>, failure: &Obj<'_>) -> PyResult<PyErr> {
                 .import("json")?
                 .call_method1(
                     "loads",
-                    (failure.get_item("document").at(py, trace::JSON)?,),
+                    (failure.get_item("document").at(py, trace::DOCUMENT)?,),
                 )
                 .at(py, trace::JSON)
             {
@@ -225,7 +225,7 @@ impl<'py> Context<'py> {
                     .import("json")?
                     .call_method1("loads", (receipt.call_method0("read_bytes")?,))
                     .at(py, trace::RECEIPT)?;
-                return Err(as_error(py, &failure).at(py, trace::MOCK_RAISE)?)
+                return Err(as_error(py, &failure).at(py, trace::MOCK_CALL)?)
                     .at(py, trace::MOCK_RAISE);
             }
             Receipt::Stderr => {

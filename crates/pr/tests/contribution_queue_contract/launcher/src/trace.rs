@@ -213,3 +213,12 @@ pub const MOCK_RAISE: Site = Site {
     source: r#"            raise exception_from(failure)"#,
     expression: r#"raise exception_from(failure)"#,
 };
+
+pub const MOCK_CALL: Site = Site {
+    expression: "exception_from(failure)",
+    ..MOCK_RAISE
+};
+pub const DOCUMENT: Site = Site {
+    expression: "failure[\"document\"]",
+    ..JSON
+};
