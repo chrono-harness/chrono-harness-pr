@@ -99,6 +99,7 @@ fn main() {
         "plan-no-event",
         "plan-invalid-json",
         "plan-preview",
+        "plan-missing-judge",
         "publish-no-repo",
         "publish-no-mode",
         "publish-bad-sha",
@@ -186,7 +187,10 @@ fn main() {
             if !case.ends_with("no-repo") {
                 cmd.env("GITHUB_REPOSITORY", "chrono-harness/chrono-harness-pr");
             }
-            if case == "plan-preview" || case == "plan-invalid-json" {
+            if matches!(
+                case,
+                "plan-preview" | "plan-invalid-json" | "plan-missing-judge"
+            ) {
                 cmd.env("GITHUB_EVENT_PATH", &event_file)
                     .env("GITHUB_EVENT_NAME", "workflow_run")
                     .env("GITHUB_SHA", &commit);
@@ -217,6 +221,9 @@ fn main() {
                 if which == case {
                     cmd.env(var, "37");
                 }
+            }
+            if case == "plan-missing-judge" {
+                cmd.env("PATH", work.join("empty-path"));
             }
             let output = cmd.output().unwrap();
             sides.push(Receipt {

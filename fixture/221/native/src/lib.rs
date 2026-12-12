@@ -164,12 +164,13 @@ fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()
 #[pyfunction]
 fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult<i32> {
     use chrono_host_release::verified_recipe::{component_cli, template_plan, template_publish};
+    let mut judge = external_judge::ExternalJudge { py, caught: None };
     let result = if plan {
-        template_plan::host::run_script(&mut external_judge::ExternalJudge(py))
+        template_plan::host::run_script(&mut judge)
     } else {
         template_publish::host::run_original(
             &mut publication_commands::PublicationCommands::new(py),
-            &mut external_judge::ExternalJudge(py),
+            &mut judge,
         )
     };
     if result.is_ok() {
@@ -178,7 +179,29 @@ fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult
     let diagnostic = tempfile::NamedTempFile::new()?;
     let status = component_cli::host::finish_diagnostic(result, diagnostic.path())
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-    release_diagnostics::display_receipt(py, &entry, Some(&sources), diagnostic.as_file())?;
+    if let Some(exception) = judge.caught {
+        let data: Value = serde_json::from_reader(std::fs::File::open(diagnostic.path())?)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let mut sites: Vec<_> = data["frames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        if sites.last() == Some(&"judge.raise") {
+            sites.pop();
+        }
+        sites.push("judge.spawn");
+        release_diagnostics::display_receipt_with_exception(
+            py,
+            &entry,
+            Some(&sources),
+            diagnostic.as_file(),
+            Some((&exception, &sites)),
+        )?;
+    } else {
+        release_diagnostics::display_receipt(py, &entry, Some(&sources), diagnostic.as_file())?;
+    }
     Ok(status)
 }
 

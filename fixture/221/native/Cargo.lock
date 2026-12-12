@@ -85,7 +85,7 @@ checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
 [[package]]
 name = "copier-release-diagnostics"
 version = "0.1.0"
-source = "git+https://github.com/chrono-harness/chrono-harness-copier.git?rev=954794fe458caf27521fbaf27a2ecfefabc226ff#954794fe458caf27521fbaf27a2ecfefabc226ff"
+source = "git+https://github.com/chrono-harness/chrono-harness-copier.git?rev=f7ece8cc0367050016d932ce03a1730852708a5d#f7ece8cc0367050016d932ce03a1730852708a5d"
 dependencies = [
  "pyo3",
  "pyo3-build-config",

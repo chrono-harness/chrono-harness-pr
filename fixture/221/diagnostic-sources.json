@@ -27,8 +27,8 @@
       "",
       "",
       "",
-      "",
-      "",
+      "    result = subprocess.run([\"chrono-host-release\", command], input=json.dumps(request),",
+      "                            text=True, capture_output=True)",
       "",
       "        raise ValueError(result.stderr.strip() or f\"{command} exited {result.returncode}\")",
       "",
@@ -724,6 +724,14 @@
       175,
       16,
       73
+    ],
+    "judge.spawn": [
+      "plan",
+      "judge",
+      27,
+      28,
+      13,
+      59
     ]
   }
 }
