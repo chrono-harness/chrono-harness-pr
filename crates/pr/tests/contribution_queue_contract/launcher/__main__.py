@@ -6,37 +6,37 @@ exercise the transport and CLI methods absent from those historical tapes.
 """
 
 import argparse
-import hashlib
-import json
-import os
+from functools import partial
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import platform
-import subprocess
 import sys
-import tempfile
-import zipfile
+from tempfile import TemporaryDirectory
 
 
-def exception_from(failure):
-    kind = failure["exception"]
-    if kind == "AssertionError":
-        if isinstance(failure.get("tuple"), list):
-            return AssertionError(tuple(failure["tuple"]))
-        detail = failure["detail"]
-        return AssertionError(tuple(detail) if failure.get("tuple") else detail)
-    if kind == "OSError":
-        number = failure["errno"]
-        return OSError(number, os.strerror(number), failure["path"])
-    if kind == "JSONDecodeError":
-        try:
-            json.loads(failure["document"])
-        except ValueError as error:
-            return error
-    if kind == "KeyError":
-        return KeyError(failure["key"])
-    if kind == "ValueError":
-        return ValueError("bad query field: %r" % failure["field"])
-    return RuntimeError(str(failure))
+def load():
+    # The zip importer cannot load extension modules directly. Check the
+    # native member before giving it to the current interpreter's loader.
+    members = {
+        "darwin": ("launcher-macos-aarch64.abi3.so", "1d9ee49397c8b0adb24c21ef7d43d3f2cfb5c1bea2105a72b231a6a1080b8dbc"),
+        "linux": ("launcher-linux-x86_64.abi3.so", "c9e321c234d0bba0a63bab2dce981041a18db42d6203e4f51417a496f8203c91"),
+    }
+    if (sys.platform, platform.machine()) not in {("darwin", "arm64"), ("linux", "x86_64")}:
+        return main
+    name, digest = members[sys.platform]
+    data = __loader__.get_data(str(Path(__loader__.archive) / name))
+    if sha256(data).hexdigest() != digest:
+        sys.exit(f"invalid offline launcher checksum for {name}\n")
+    with TemporaryDirectory(prefix="chrono-pr-loader-") as directory:
+        path = Path(directory, "chrono_pr_offline.abi3.so")
+        path.write_bytes(data)
+        spec = spec_from_file_location("chrono_pr_offline", path)
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return partial(module.main, __doc__)
+
+
 
 
 def main():
@@ -48,48 +48,48 @@ def main():
     if not mock:
         product = parser.parse_args().chrono_pr.resolve(strict=True)
     archive = Path(sys.argv[0]).resolve()
-    fixture = archive.with_name("historical.json")
-    assets = {
-        ("Darwin", "arm64"): (
-            "chrono-pr-macos-aarch64",
-            "3bbd32078b550fa0b70b5b2c35f415cc9061c038f8db3c12bbab53741a4ac6f2",
-        ),
-        ("Linux", "x86_64"): (
-            "chrono-pr-linux-x86_64",
-            "922904543af3e7cc2f84be0e8f90623d015896751e126833bd24486ee90824bd",
-        ),
-    }
-    recipe = assets.get((platform.system(), platform.machine()))
-    if recipe is None:
-        parser.exit(1, "no offline verifier for this platform\n")
-    asset, checksum = recipe
-    with zipfile.ZipFile(archive) as bundle:
-        payload = bundle.read(asset)
-    if hashlib.sha256(payload).hexdigest() != checksum:
-        parser.exit(1, f"invalid offline verifier checksum for {asset}\n")
-    with tempfile.TemporaryDirectory(prefix="chrono-pr-verifier-") as directory:
-        verifier = Path(directory) / "chrono-pr"
-        verifier.write_bytes(payload)
-        verifier.chmod(0o700)
-        command = [verifier, "verify-contribution-queue"]
-        receipt = Path(directory) / "exception.json"
-        command.extend(["--mock-gh", receipt, *sys.argv[2:]] if mock else ["--python-errors", "--historical", fixture, product])
-        result = subprocess.run(command, stderr=None if mock else subprocess.PIPE)
-        if not mock and result.stderr:
-            try:
-                failure = json.loads(result.stderr)
-            except (ValueError, UnicodeDecodeError):
-                failure = None
-            if isinstance(failure, dict) and "exception" in failure:
-                error = exception_from(failure)
-                if "case" in failure:
-                    raise AssertionError(failure["case"]) from error
-                raise error
-            sys.stderr.buffer.write(result.stderr)
-        if mock and receipt.exists():
-            failure = json.loads(receipt.read_bytes())
-            raise exception_from(failure)
-        return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    parser.exit(1, "no offline verifier for this platform\n")
+
+
+# Hosts without a native member retain the interpreter's argument diagnostics.
+# Keep lines 42-50 and the public entry line stable in reported tracebacks.
+main = load()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 if __name__ == "__main__":

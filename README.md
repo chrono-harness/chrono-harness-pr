@@ -112,13 +112,15 @@ cargo build --locked --manifest-path crates/pr/Cargo.toml --example contribution
 /absolute/path/to/target/debug/examples/contribution-queue-contract /absolute/path/to/chrono-pr
 ```
 
-贡献队列的离线验收也支持原有 Python 命令。把本提交的 `crates/pr/tests/contribution_queue_contract/contract.py` 和相邻的 `historical.json` 放在同一目录，从任意工作目录运行。被测程序单独安装，传入其绝对路径。Linux x86_64 和 macOS arm64 的验收器随启动器分发，离线机器只需 Python 3 和能执行临时文件的目录。
+贡献队列的离线验收也支持原有 Python 命令。把本提交的 `crates/pr/tests/contribution_queue_contract/contract.py` 和相邻的 `historical.json` 放在同一目录，从任意工作目录运行。被测程序单独安装，传入其绝对路径。Linux x86_64 和 macOS arm64 的验收器随启动器分发，离线机器使用 CPython 3.7 或更新版本，并需要能执行临时文件的目录。
 
 ```sh
 python3 -I -B /absolute/path/to/contract.py /absolute/path/to/chrono-pr
 ```
 
-`contract.py` 是标准 Python zipapp。`launcher/__main__.py` 是可读的启动源码，负责参数、选择平台和临时目录。归档内的两个原生程序来自 [`v0.1.31-alpha.335`](https://github.com/chrono-harness/chrono-harness-pr/releases/tag/v0.1.31-alpha.335)，按该发行的 `SHA256SUMS` 核对。Rust 验收器使用调用方相邻的历史样本，逐场景输出结果，完成 75 个场景后退出 0。旧驱动的 `contract.py --mock-gh ...` 也由同一 Rust 程序执行。它从当前目录读取 `tape.json`，先追加 `calls.jsonl`，成功送出响应后追加 `delivered.jsonl`。重新打包时，将已核对摘要的两个发行文件和 `launcher/__main__.py` 平放在同一暂存目录，再运行 `python3 -m zipapp --compress STAGE -o contract.py`。
+`contract.py` 是标准 Python zipapp。`launcher/__main__.py` 是可读的启动源码，按解释器平台加载 Rust 扩展。在没有对应原生扩展的平台上，启动器保留原参数诊断和平台错误。归档内的两个原生程序来自 [`v0.1.31-alpha.335`](https://github.com/chrono-harness/chrono-harness-pr/releases/tag/v0.1.31-alpha.335)，按该发行的 `SHA256SUMS` 核对。Rust 验收器使用调用方相邻的历史样本，逐场景输出结果，完成 75 个场景后退出 0。旧驱动的 `contract.py --mock-gh ...` 也由同一 Rust 程序执行。它从当前目录读取 `tape.json`，先追加 `calls.jsonl`，成功送出响应后追加 `delivered.jsonl`。启动脚本先核对对应平台解释器扩展的 SHA-256，再加载使用 CPython 稳定 ABI 的 Rust 程序。Rust 调用当前解释器的 argparse、zipfile、subprocess 和异常 API，先核对离线验证器摘要，再传递实参并处理收据。Verus 验证实际使用的模式、平台、摘要比较、收据选择、异常类型与原因链、退出码。
+
+两平台分别使用 `cargo build --release --locked --manifest-path crates/pr/tests/contribution_queue_contract/launcher/Cargo.toml` 构建解释器扩展。将产物分别命名为 `launcher-macos-aarch64.abi3.so`、`launcher-linux-x86_64.abi3.so`，把各自 SHA-256 写入可读的 `launcher/__main__.py`。将两个扩展、两个已核对摘要的原生验证器和 `__main__.py` 平放在同一暂存目录，运行 `python3 -m zipapp --compress STAGE -o contract.py`。
 
 ## 预览和正式发布
 
