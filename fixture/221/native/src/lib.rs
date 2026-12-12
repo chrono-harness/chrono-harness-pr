@@ -180,6 +180,9 @@ fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult
     let status = component_cli::host::finish_diagnostic(result, diagnostic.path())
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     if let Some(exception) = judge.caught {
+        exception
+            .value(py)
+            .setattr("__traceback__", exception.traceback(py))?;
         let data: Value = serde_json::from_reader(std::fs::File::open(diagnostic.path())?)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let mut sites: Vec<_> = data["frames"]
