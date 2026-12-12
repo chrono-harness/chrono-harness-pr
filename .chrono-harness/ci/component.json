@@ -1,0 +1,71 @@
+{
+  "stage_prefix": "pr-mise.",
+  "recipe": ".config/mise/conf.d/chrono-harness.toml",
+  "tools": [
+    "chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE",
+    "chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE",
+    "chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE",
+    "chrono-ci",
+    "chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE",
+    "chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE",
+    "chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
+    "chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE",
+    "chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE",
+    "chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
+    "verus",
+    "chrono-inputs",
+    "chrono-judge-cost=CHRONO_CI_JUDGE_COST_EXECUTABLE",
+    "chrono-judge-mixed=CHRONO_CI_JUDGE_MIXED_EXECUTABLE",
+    "chrono-judge-workflow=CHRONO_CI_JUDGE_WORKFLOW_EXECUTABLE"
+  ],
+  "fixed_lines": {
+    "chrono-judge-cost": 67,
+    "chrono-judge-mixed": 68,
+    "chrono-judge-workflow": 69,
+    "chrono-judge-registration": 70,
+    "chrono-judge-projects": 71,
+    "chrono-host-bootstrap": 72,
+    "chrono-harness": 73,
+    "chrono-worktree": 74,
+    "chrono-diagnostics": 75,
+    "chrono-judge-ci": 76,
+    "chrono-judge-routes": 77,
+    "chrono-judge-filemap": 78
+  },
+  "lines": {
+    "stage": 22,
+    "refresh": 27,
+    "platform": 47,
+    "platform_error": 48,
+    "download": 51,
+    "checksum": 52,
+    "chmod": 53,
+    "bin": 62,
+    "tool_loop": 63,
+    "fixed_path": 83,
+    "invalid_path": 84,
+    "install": 87,
+    "which": 88,
+    "link": 90,
+    "path": 92,
+    "done": 99
+  },
+  "generic_fixed_tools": [
+    "chrono-judge-cost",
+    "chrono-judge-mixed",
+    "chrono-judge-workflow"
+  ],
+  "system_binutils": {
+    "version": "2.42-4ubuntu2.11",
+    "source": "deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/20261129T000000Z noble-updates main",
+    "platform_line": 30,
+    "query_line": 33,
+    "source_line": 34,
+    "update_line": 36,
+    "install_line": 37
+  },
+  "rustc_binding": {
+    "resolve_line": 97,
+    "link_line": 98
+  }
+}
