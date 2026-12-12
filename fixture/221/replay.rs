@@ -115,6 +115,9 @@ fn main() {
         "publish-http-token",
         "build-no-platform",
         "build-no-dest",
+        "build-no-target",
+        "build-empty-target",
+        "build-missing-directory",
         "build-cargo-error",
         "build-help-error",
         "build-copy-error",
@@ -169,7 +172,7 @@ fn main() {
                     cmd.arg("the-platform");
                 }
                 if case != "build-no-platform" && case != "build-no-dest" {
-                    cmd.arg("dest space");
+                    cmd.arg(if case == "build-missing-directory" { "missing destination" } else { "dest space" });
                 }
             } else {
                 cmd = Command::new(python);
@@ -192,6 +195,15 @@ fn main() {
                 .env("REPLAY_TRACE", &trace)
                 .env("REPLAY_CASE",case)
                 .env("GITHUB_OUTPUT", &output_file);
+            if case == "build-no-target" {
+                cmd.env_remove("CARGO_TARGET_DIR");
+            }
+            if case == "build-empty-target" {
+                cmd.env("CARGO_TARGET_DIR", "");
+            }
+            if case == "build-missing-directory" {
+                cmd.env("EXIT_cp","37");
+            }
             if !case.ends_with("no-repo") {
                 cmd.env("GITHUB_REPOSITORY", "chrono-harness/chrono-harness-pr");
             }
@@ -253,6 +265,7 @@ fn main() {
                 cmd.env("PATH", work.join("empty-path"));
             }
             let output = cmd.output().unwrap();
+            assert!(!work.join("missing destination").exists(), "{side} created the caller directory");
             sides.push(Receipt {
                 output,
                 log: fs::read(trace).unwrap(),
