@@ -1,0 +1,90 @@
+name: Compare shipped chrono-pr extensions with the original commands
+on:
+  push:
+    branches: [fixture/236-shipped-python]
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, host: linux-x86_64, lib: so}
+          - {os: macos-15, host: darwin-arm64, lib: dylib}
+    runs-on: ${{ matrix.os }}
+    env:
+      HOST: ${{ matrix.host }}
+      LIB: ${{ matrix.lib }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Replay the shipped offline command and its original errors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suite=crates/pr/tests/contribution_queue_contract
+          git show 94faeb047a82f62ef157834216cc7767a7b0d3a2:"$suite/contract.py" > "$RUNNER_TEMP/original.py"
+          mkdir "$RUNNER_TEMP/product"
+          case "$RUNNER_OS" in macOS) platform=macos-aarch64 ;; Linux) platform=linux-x86_64 ;; esac
+          cp "$suite/contract.py" "$RUNNER_TEMP/contract.py"
+          gh release download v0.1.31-alpha.339 -R chrono-harness/chrono-harness-pr -D "$RUNNER_TEMP/product" -p "chrono-pr-$platform" -p SHA256SUMS
+          (cd "$RUNNER_TEMP/product" && grep "  chrono-pr-$platform$" SHA256SUMS | shasum -a 256 -c -)
+          chmod +x "$RUNNER_TEMP/product/chrono-pr-$platform"
+          rustc +1.99.1 --edition 2021 fixture/219/replay.rs -o "$RUNNER_TEMP/replay"
+          "$RUNNER_TEMP/replay" "$(command -v python3)" "$RUNNER_TEMP/original.py" "$RUNNER_TEMP/contract.py" "$suite/historical.json" "$RUNNER_TEMP/product/chrono-pr-$platform" "$RUNNER_TEMP/replay-root" > "$RUNNER_TEMP/results.txt" 2> "$RUNNER_TEMP/differences.txt"
+          python3 fixture/219/pr219-archive-check.py "$RUNNER_TEMP/archive-input" "$RUNNER_TEMP/original.py" "$RUNNER_TEMP/contract.py" >> "$RUNNER_TEMP/results.txt"
+          python3 - "$RUNNER_TEMP" <<'PYFAULT'
+          from pathlib import Path
+          import subprocess,shutil,sys
+          root=Path(sys.argv[1]); host=root/'faults';host.mkdir();(host/'sample').touch()
+          cases=['signal','stderr','non-object','no-exception','case','assert-list','assert-bool','assert-text','unknown','key','missing-detail','os','doc','valid-doc','mock-object','mock-unknown','mock-invalid-json','mock-invalid-utf','mock-invalid-type','mock-missing-kind','mock-missing-document']
+          for case in cases:
+              observed=[]
+              for src in [root/'original.py',root/'contract.py']:
+                  shutil.copy(src,host/'contract.py')
+                  r=subprocess.run([sys.executable,'-I','-B','fixture/219/pr219-inject.py',str(host),case],capture_output=True)
+                  observed.append((r.returncode,r.stdout,r.stderr))
+              with (root/'results.txt').open('a') as out: print('receipt',case,observed[0]==observed[1],file=out)
+              if observed[0]!=observed[1]:
+                  with (root/'differences.txt').open('ab') as err:err.write(observed[0][2]+b'\n'+observed[1][2])
+                  raise SystemExit(1)
+          PYFAULT
+      - name: Compile the isolated HTTP substitute from Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo +1.99.1 build --release --locked --manifest-path fixture/221/http-mock/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/http-mock"
+          cp "$RUNNER_TEMP/target/release/librelease_http_mock.$LIB" "$RUNNER_TEMP/http-mock/release_http_mock.abi3.so"
+          echo 'import release_http_mock' > "$RUNNER_TEMP/http-mock/sitecustomize.py"
+      - name: Exercise the four original commands with controlled external processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.99.1 --edition 2021 fixture/221/replay.rs -o "$RUNNER_TEMP/replay"
+          suite="$RUNNER_TEMP/replay-input"
+          mkdir -p "$suite/old/.github/release" "$suite/new/.github/release" "$suite/old/.chrono-harness" "$suite/new/.chrono-harness"
+          for name in plan publish test_plan; do
+            git show 528ff1386ae7d17e889af27ec4f3c464df23da68^:.github/release/$name.py > "$suite/old/.github/release/$name.py"
+          done
+          git show b114bff8871b11f66a667d45ed4bfd38d445f6b2^:.chrono-harness/build-release.sh > "$suite/old/.chrono-harness/build-release.sh"
+          cp -R "$GITHUB_WORKSPACE/.github/release/." "$suite/new/.github/release"
+          cp "$GITHUB_WORKSPACE/.chrono-harness/build-release.sh" "$suite/new/.chrono-harness/"
+          "$RUNNER_TEMP/replay" "$(command -v python3)" "$suite" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/http-mock" > "$RUNNER_TEMP/results"
+          cat "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: shipped-python-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/results.txt
+            ${{ runner.temp }}/differences.txt
+            ${{ runner.temp }}/results
+          if-no-files-found: error
+          retention-days: 2
