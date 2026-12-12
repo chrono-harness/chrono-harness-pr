@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int!,$head:GitObjectID!) {
+pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int!,$head:GitObjectID!,$cursor:String) {
   repository(owner:$owner,name:$name) {
     nameWithOwner
     pullRequest(number:$number) {
@@ -17,18 +17,18 @@ pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int
       mergeCommit { oid }
     }
     object(oid:$head) { ... on Commit {
-      oid statusCheckRollup { contexts(first:100) {
-        pageInfo { hasNextPage }
+      oid statusCheckRollup { contexts(first:100,after:$cursor) {
+        totalCount pageInfo { hasNextPage endCursor }
         nodes {
           __typename
           ... on CheckRun {
             databaseId name status conclusion
             checkSuite {
-              databaseId
+              id databaseId
               workflowRun { workflow { databaseId } }
               commit { oid }
               checkRuns(first:100,filterBy:{checkType:LATEST}) {
-                pageInfo { hasNextPage }
+                totalCount pageInfo { hasNextPage endCursor }
                 nodes { databaseId }
               }
             }
@@ -39,6 +39,74 @@ pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int
     } }
   }
 }"#;
+
+#[cfg(not(verus_keep_ghost))]
+const SUITE_QUERY: &str = r#"query($owner:String!,$name:String!,$suite:ID!,$cursor:String!) {
+  repository(owner:$owner,name:$name) { nameWithOwner }
+  node(id:$suite) { ... on CheckSuite {
+    id databaseId commit { oid repository { nameWithOwner } }
+    checkRuns(first:100,after:$cursor,filterBy:{checkType:LATEST}) {
+      totalCount pageInfo { hasNextPage endCursor } nodes { databaseId }
+    }
+  } }
+}"#;
+
+/// Concatenate a GitHub connection only after all pages agree on its size.
+#[cfg(not(verus_keep_ghost))]
+fn read_pages(
+    first: &Value,
+    mut next: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<Vec<Value>, String> {
+    let nodes = |page: &Value| {
+        page["nodes"]
+            .as_array()
+            .cloned()
+            .ok_or("invalid check page nodes")
+    };
+    let more = |page: &Value| {
+        page.pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            .ok_or("missing check page information")
+    };
+    let mut rows = nodes(first)?;
+    if !more(first)? {
+        if first.get("totalCount").is_some()
+            && first["totalCount"].as_u64() != Some(rows.len() as u64)
+        {
+            return Err("incomplete check page".into());
+        }
+        return Ok(rows);
+    }
+    let count = first["totalCount"]
+        .as_u64()
+        .ok_or("missing check page count")?;
+    let mut page = first;
+    let mut following;
+    let mut cursors = BTreeSet::new();
+    while more(page)? {
+        if !verified_snapshot::page_count_agrees(rows.len(), count, true) {
+            return Err("inconsistent check page count".into());
+        }
+        let cursor = field(page, "/pageInfo/endCursor")?;
+        if cursor.is_empty() || !cursors.insert(cursor.to_owned()) {
+            return Err("check page cursor did not advance".into());
+        }
+        following = next(cursor)?;
+        if following["totalCount"].as_u64() != Some(count) {
+            return Err("check page count changed".into());
+        }
+        let entries = nodes(&following)?;
+        if entries.is_empty() {
+            return Err("empty check continuation".into());
+        }
+        rows.extend(entries);
+        page = &following;
+    }
+    if !verified_snapshot::page_count_agrees(rows.len(), count, false) {
+        return Err("incomplete check connection".into());
+    }
+    Ok(rows)
+}
 
 #[cfg(not(verus_keep_ghost))]
 fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -169,6 +237,8 @@ pub(crate) fn evaluate_checks(
     required: &[String],
     allow_conflict: bool,
     legacy_receipt: bool,
+    repo: &str,
+    fetch: &mut impl FnMut(&str, Vec<(&'static str, String)>) -> Result<Value, String>,
 ) -> Result<(), String> {
     let observed = result.head.as_str();
     let state = result.state.as_str();
@@ -195,10 +265,31 @@ pub(crate) fn evaluate_checks(
     let mut required_suites: BTreeMap<&str, (Option<u64>, BTreeSet<u64>)> = BTreeMap::new();
     let mut suites_by_check = BTreeMap::new();
     let mut suites: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let nodes;
     if !rollup.is_null() {
         let contexts = &rollup["contexts"];
-        complete(contexts)?;
-        for node in contexts["nodes"].as_array().ok_or("invalid check nodes")? {
+        nodes = read_pages(contexts, |cursor| {
+            let mut raw = fetch(
+                QUERY,
+                vec![
+                    ("number", result.number.to_string()),
+                    ("head", head.into()),
+                    ("cursor", cursor.into()),
+                ],
+            )?;
+            if field(&raw, "/data/repository/object/oid")? != head
+                || field(&raw, "/data/repository/pullRequest/headRefOid")? != result.pr_head_oid
+                || raw
+                    .pointer("/data/repository/pullRequest/number")
+                    .and_then(Value::as_u64)
+                    != Some(result.number)
+            {
+                return Err("check continuation identity mismatch".into());
+            }
+            Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
+        })?;
+        let mut suite_pages = BTreeMap::new();
+        for node in &nodes {
             let (name, state) = match verified_snapshot::check_context(field(node, "/__typename")?)
             {
                 CheckContext::Run => {
@@ -230,9 +321,52 @@ pub(crate) fn evaluate_checks(
                         return Err("check suite commit mismatch".into());
                     }
                     let latest = &node["checkSuite"]["checkRuns"];
-                    complete(latest)?;
+                    let suite = &node["checkSuite"];
+                    let suite_id = verified_snapshot::positive_id(suite["databaseId"].as_u64())
+                        .ok_or("invalid check suite ID")?;
+                    let rows = if latest.pointer("/pageInfo/hasNextPage")
+                        == Some(&Value::Bool(true))
+                    {
+                        let key = field(suite, "/id")?;
+                        let (first, all) = match suite_pages.entry(suite_id) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let all = read_pages(latest, |cursor| {
+                                    let mut reply = fetch(
+                                        SUITE_QUERY,
+                                        vec![("suite", key.into()), ("cursor", cursor.into())],
+                                    )?;
+                                    let page = &mut reply["data"]["node"];
+                                    if field(page, "/id")? != key
+                                        || page["databaseId"].as_u64() != Some(suite_id)
+                                        || field(page, "/commit/oid")? != head
+                                        || field(page, "/commit/repository/nameWithOwner")? != repo
+                                    {
+                                        return Err(
+                                            "check suite continuation identity mismatch".into()
+                                        );
+                                    }
+                                    Ok(page["checkRuns"].take())
+                                })?;
+                                entry.insert(((key, latest), all))
+                            }
+                        };
+                        if *first != (key, latest) {
+                            return Err("inconsistent first check suite page".into());
+                        }
+                        all.as_slice()
+                    } else {
+                        complete(latest)?;
+                        let rows = latest["nodes"].as_array().ok_or("invalid latest checks")?;
+                        if latest.get("totalCount").is_some()
+                            && latest["totalCount"].as_u64() != Some(rows.len() as u64)
+                        {
+                            return Err("incomplete suite check page".into());
+                        }
+                        rows.as_slice()
+                    };
                     let mut latest_ids = BTreeSet::new();
-                    for row in latest["nodes"].as_array().ok_or("invalid latest checks")? {
+                    for row in rows {
                         let latest_id = verified_snapshot::positive_id(row["databaseId"].as_u64())
                             .ok_or("invalid latest check ID")?;
                         if !verified_snapshot::new_check_id(latest_ids.get(&latest_id).copied()) {
@@ -244,9 +378,6 @@ pub(crate) fn evaluate_checks(
                     if !verified_snapshot::nonempty_latest_ids(&latest_ids) {
                         return Err("empty latest check set".into());
                     }
-                    let suite_id =
-                        verified_snapshot::positive_id(node["checkSuite"]["databaseId"].as_u64())
-                            .ok_or("invalid check suite ID")?;
                     suites_by_check.insert(id, suite_id);
                     if let Some(previous) = suites.get(&suite_id) {
                         if !verified_snapshot::canonical_set_equal(previous, &latest_ids) {

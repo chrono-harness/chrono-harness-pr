@@ -107,6 +107,11 @@ fn snapshot_binding_and_check_pages_require_complete_facts() {
     expect_snapshot_true(policy::complete_check_page(Some(false)));
     expect_snapshot_true(!policy::complete_check_page(Some(true)));
     expect_snapshot_true(!policy::complete_check_page(None));
+    expect_snapshot_true(policy::page_count_agrees(100, 210, true));
+    expect_snapshot_true(!policy::page_count_agrees(0, 210, true));
+    expect_snapshot_true(!policy::page_count_agrees(210, 210, true));
+    expect_snapshot_true(!policy::page_count_agrees(209, 210, false));
+    expect_snapshot_true(policy::page_count_agrees(210, 210, false));
     expect_snapshot_true(policy::canonical_set_equal(&[1, 2], &[1, 2]));
     expect_snapshot_true(!policy::canonical_set_equal(&[1, 2], &[1, 3]));
     expect_snapshot_true(policy::contains_check_id(&[1, 2], 2));

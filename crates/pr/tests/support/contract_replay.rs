@@ -79,13 +79,5 @@ pub(crate) fn replay(args: &[String]) -> Value {
     eprint!("{}", step["stderr"].as_str().unwrap_or(""));
     std::io::stdout().flush().unwrap();
     std::io::stderr().flush().unwrap();
-    if step["record_delivery"] == true {
-        let mut log = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open("delivered.jsonl")
-            .unwrap();
-        writeln!(log, "{}", json!({"index": index, "exit": step["exit"]})).unwrap();
-    }
     step.clone()
 }

@@ -101,7 +101,7 @@ release_plan:
         workflow: pr-adoption.yml
     dependabot_pin: true
     kind: binary
-    version: 0.1.29
+    version: 0.1.31
 repository: chrono-harness/chrono-harness-pr
 required_check: check
 roadmap_actions_lock: false
@@ -110,16 +110,16 @@ tool_install_channels: pinned
 tool_versions:
     chrono-diagnostics: v0.1.8
     chrono-host-bootstrap: v0.1.14
-    chrono-ci: v0.1.17
-    chrono-harness: v0.1.35
-    chrono-inputs: v0.1.13
+    chrono-ci: v0.1.24
+    chrono-harness: v0.1.41
+    chrono-inputs: v0.1.18-alpha.1
     chrono-judge-ci: v0.1.21
     chrono-judge-cost: v0.1.8
     chrono-judge-filemap: v0.1.16
     chrono-judge-mixed: v0.1.11
     chrono-judge-projects: v0.1.21
-    chrono-judge-registration: v0.1.26
+    chrono-judge-registration: v0.1.43
     chrono-judge-routes: v0.1.14
-    chrono-judge-workflow: v0.1.12
+    chrono-judge-workflow: v0.1.15
     chrono-pr: v0.1.27
     chrono-worktree: v0.1.25

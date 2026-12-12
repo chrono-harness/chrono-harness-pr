@@ -1,7 +1,7 @@
 {
   "kind": "binary",
   "dependabot_pin": true,
-  "version": "0.1.30",
+  "version": "0.1.31",
   "binary": "chrono-pr",
   "consumer": {
     "repository": "chrono-harness/chrono-harness-example",
@@ -14,7 +14,9 @@
     ],
     "step": "Read the landed pull request with the installed release"
   },
-  "build": ".chrono-harness/build-release.sh",
+  "build": {
+    "cargo_manifest": "crates/pr/Cargo.toml"
+  },
   "check": {
     "name": "check",
     "file": "check.yml"

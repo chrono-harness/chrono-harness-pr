@@ -1,6 +1,5 @@
 #![allow(unexpected_cfgs)]
 
-#[path = "../../src/contract_replay.rs"]
 mod contract_replay;
 #[cfg(not(verus_keep_ghost))]
 use std::{fs, io::Read};

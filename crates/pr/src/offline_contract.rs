@@ -12,21 +12,39 @@ use vstd::prelude::*;
 verus! {
 /// Decide which observation prevents the driver from accepting a subprocess result.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ProcessObservation { Collected, Unfinished, WrongExit, UnexpectedStderr, PrivateOutput }
+pub enum ProcessObservation { Collected, Unfinished, WrongRequestCount, WrongExit, UnexpectedStderr, PrivateOutput }
 
-pub fn process_observation(completed: bool, observed: Option<u64>, expected: u64,
+pub fn process_observation(completed: bool, calls: usize, requests: usize, observed: Option<u64>, expected: u64,
     empty_stderr: bool, contains_private: bool) -> (result: ProcessObservation)
     ensures result == if !completed { ProcessObservation::Unfinished }
+        else if calls != requests { ProcessObservation::WrongRequestCount }
         else if observed != Some(expected) { ProcessObservation::WrongExit }
         else if !empty_stderr { ProcessObservation::UnexpectedStderr }
         else if contains_private { ProcessObservation::PrivateOutput }
         else { ProcessObservation::Collected },
 {
     if !completed { ProcessObservation::Unfinished }
+    else if calls != requests { ProcessObservation::WrongRequestCount }
     else if !matches!(observed, Some(code) if code == expected) { ProcessObservation::WrongExit }
     else if !empty_stderr { ProcessObservation::UnexpectedStderr }
     else if contains_private { ProcessObservation::PrivateOutput }
     else { ProcessObservation::Collected }
+}
+
+/// Additional cases refer to a fixed prefix of the historical request table.
+/// Historical cases can only address the request table supplied by the caller.
+pub fn fixture_request(index: usize, additional_case: bool, additional_start: usize,
+    historical_count: usize, additional_count: usize) -> (source: Option<(bool, usize)>)
+    ensures source == (if additional_case && index >= additional_start {
+        if (index - additional_start) < additional_count {
+            Some((true, (index - additional_start) as usize))
+        } else { None }
+    } else if index < historical_count { Some((false, index)) } else { None }),
+{
+    if additional_case && index >= additional_start {
+        let offset = index - additional_start;
+        if offset < additional_count { Some((true, offset)) } else { None }
+    } else if index < historical_count { Some((false, index)) } else { None }
 }
 
 pub fn observation_nonce(bytes: &[u8]) -> (valid: bool)
@@ -46,6 +64,28 @@ pub fn observation_nonce(bytes: &[u8]) -> (valid: bool)
     }
     true
 }
+/// The legacy mock sends a fault on both streams, and invalid JSON only on stdout.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MockReply { ApiFault, InvalidJson, Body }
+
+pub fn mock_reply(fault: bool, invalid_json: bool) -> (reply: MockReply)
+    ensures reply == if fault { MockReply::ApiFault }
+        else if invalid_json { MockReply::InvalidJson } else { MockReply::Body },
+{
+    if fault { MockReply::ApiFault }
+    else if invalid_json { MockReply::InvalidJson }
+    else { MockReply::Body }
+}
+
+/// Python's query has exactly one observation nonce and the requested fields.
+pub fn accepts_mock_query(nonce_count: usize, first: &[u8], same_params: bool) -> (accepted: bool)
+    ensures accepted == (nonce_count == 1 && same_params && first.len() == 32
+        && forall|i: int| 0 <= i < first.len() ==>
+            (48 <= #[trigger] first@[i] <= 57 || 97 <= first@[i] <= 102)),
+{
+    nonce_count == 1 && same_params && observation_nonce(first)
+}
+
 /// Each UTC timestamp has a whole second or one to nine fractional digits.
 pub open spec fn timestamp_byte(i: int, size: int, b: u8) -> bool {
     if i == size - 1 { b == 90 }
@@ -121,8 +161,12 @@ mod offline {
     ];
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    fn list(value: &Value) -> &[Value] {
-        value.as_array().expect("fixture array")
+
+    fn list(value: &Value) -> Result<&[Value]> {
+        value
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| "expected a fixture array".into())
     }
 
     // The recorded hashes use Python's sorted-key, ASCII JSON with spaced separators.
@@ -211,41 +255,298 @@ mod offline {
         }
     }
 
-    fn validate_call(call: &Value, request: &Value) -> Result<String> {
-        let args: Vec<String> = serde_json::from_value(call["args"].clone())?;
-        let (url, prefix) = args.split_last().ok_or("missing GET arguments")?;
-        if prefix != GET || call["stdin"] != "" {
-            return Err(format!("unexpected GET arguments or stdin: {call}").into());
+    #[derive(Debug)]
+    struct FixtureException(Value);
+
+    impl std::fmt::Display for FixtureException {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
         }
-        let (path, query) = url.split_once('?').ok_or("missing query string")?;
-        if url.contains('#')
-            || !path.starts_with('/')
-            || path.starts_with("//")
-            || request["path"] != path
-        {
-            return Err(format!("unexpected request URL: {url}").into());
-        }
-        if !query.split('&').all(|field| field.contains('=')) {
-            return Err("invalid query field".into());
-        }
-        let mut params = serde_json::Map::new();
-        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-            if params.insert(key.into_owned(), json!(value)).is_some() {
-                return Err("duplicate query parameter".into());
-            }
-        }
-        let nonce = params.remove("_cq_observation").ok_or("missing nonce")?;
-        let nonce = nonce.as_str().ok_or("invalid nonce")?;
-        if !super::observation_nonce(nonce.as_bytes()) {
-            return Err("invalid nonce".into());
-        }
-        if Value::Object(params) != request["params"] {
-            return Err(format!("unexpected request parameters: {url}").into());
-        }
-        Ok(nonce.into())
     }
 
-    fn run(binary: &Path, case: &Value, tape: &[&Value], args: &[String]) -> Result<Value> {
+    impl Error for FixtureException {}
+
+    fn assertion(detail: Value, tuple: bool) -> Box<dyn Error> {
+        Box::new(FixtureException(json!({
+            "exception":"AssertionError", "detail":detail, "tuple":tuple
+        })))
+    }
+
+    fn driver_assertion(
+        python_errors: bool,
+        message: String,
+        detail: Value,
+        tuple: bool,
+    ) -> Box<dyn Error> {
+        if python_errors {
+            assertion(detail, tuple)
+        } else {
+            message.into()
+        }
+    }
+
+    fn case_error(name: &str, error: Box<dyn Error>, python_errors: bool) -> Box<dyn Error> {
+        if let (true, Some(ex)) = (python_errors, error.downcast_ref::<FixtureException>()) {
+            if ex.0["exception"] == "AssertionError" && ex.0["tuple"] == true {
+                return json!({"case":name, "exception":"AssertionError", "tuple":ex.0["detail"]})
+                    .to_string()
+                    .into();
+            }
+            let mut receipt = ex.0.clone();
+            receipt["case"] = json!(name);
+            return receipt.to_string().into();
+        }
+        format!("{name}: {error}").into()
+    }
+
+    fn required_member<'a>(request: &'a Value, key: &str) -> Result<&'a Value> {
+        request.get(key).ok_or_else(|| {
+            Box::new(FixtureException(json!({"exception":"KeyError","key":key}))) as Box<dyn Error>
+        })
+    }
+
+    fn file_exception(path: &Path, error: std::io::Error) -> Box<dyn Error> {
+        Box::new(FixtureException(json!({
+            "exception":"OSError","errno":error.raw_os_error(),"path":path
+        })))
+    }
+
+    fn validate_url(args: &[String], request: &Value) -> Result<String> {
+        let Some((url, prefix)) = args.split_last() else {
+            return Err(assertion(json!(args), false));
+        };
+        if prefix != GET {
+            return Err(assertion(json!(args), false));
+        }
+        let url = url
+            .trim_start_matches(|c: char| c <= ' ')
+            .replace(['\t', '\n', '\r'], "");
+        let (url, fragment) = url.split_once('#').unwrap_or((&url, ""));
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let scheme = path.split_once(':').is_some_and(|(s, _)| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        });
+        if scheme
+            || !fragment.is_empty()
+            || path
+                .strip_prefix("//")
+                .is_some_and(|v| !v.is_empty() && !v.starts_with('/'))
+        {
+            return Err(assertion(json!(args), false));
+        }
+        let path = path.strip_prefix("//").unwrap_or(path);
+        let expected_path = required_member(request, "path")?;
+        if *expected_path != path {
+            return Err(assertion(json!([path, expected_path]), true));
+        }
+        if !query.is_empty() {
+            if let Some(field) = query.split('&').find(|field| !field.contains('=')) {
+                return Err(Box::new(FixtureException(
+                    json!({"exception":"ValueError","field":field}),
+                )));
+            }
+        }
+        let mut params: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            params
+                .entry(key.into_owned())
+                .or_default()
+                .push(value.into_owned());
+        }
+        let nonces = params.remove("_cq_observation").unwrap_or_default();
+        let first = nonces.first().map(String::as_str).unwrap_or("");
+        let values = required_member(request, "params")?
+            .as_object()
+            .ok_or("expected query parameter map")?;
+        let same_params = params.len() == values.len() && params.iter().all(|(key, observed)|
+            matches!(observed.as_slice(), [only] if values.get(key).and_then(Value::as_str) == Some(only)));
+        if !super::accepts_mock_query(nonces.len(), first.as_bytes(), same_params) {
+            return Err(assertion(json!(args), false));
+        }
+        Ok(first.to_owned())
+    }
+
+    fn ordered_json(value: &json_syntax::JsonValue) -> String {
+        use json_syntax::JsonValue;
+        match value {
+            JsonValue::Object(entries) => {
+                let mut keys = Vec::new();
+                let mut values = BTreeMap::new();
+                for (key, value) in entries.entries() {
+                    if values.insert(key.as_str(), value).is_none() {
+                        keys.push(key.as_str());
+                    }
+                }
+                let items = keys
+                    .iter()
+                    .map(|key| {
+                        format!(
+                            "{}: {}",
+                            historical_json(&json!(key)),
+                            ordered_json(values[key])
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!("{{{}}}", items.join(", "))
+            }
+            JsonValue::Array(items) => format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(ordered_json)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            JsonValue::String(text) => historical_json(&json!(text.as_str())),
+            JsonValue::Number(number) => {
+                let original = number.to_string();
+                if original.contains(['.', 'e', 'E']) {
+                    let repr = format!("{:?}", original.parse::<f64>().unwrap());
+                    if let Some((mantissa, exp)) = repr.split_once('e') {
+                        format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap())
+                    } else {
+                        repr
+                    }
+                } else if original == "-0" {
+                    "0".into()
+                } else {
+                    original
+                }
+            }
+            JsonValue::Boolean(value) => value.to_string(),
+            JsonValue::Null => "null".into(),
+        }
+    }
+
+    fn truthy(value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+        }
+    }
+
+    fn splitline_count(data: &str) -> usize {
+        let normalized = data.replace("\r\n", "\n");
+        normalized
+            .split_terminator([
+                '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+                '\u{2029}',
+            ])
+            .count()
+    }
+
+    fn append_line(path: &str, line: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(file, "{line}")
+    }
+
+    pub fn replay_mock(args: &[String], receipt: &Path) -> Result<i32> {
+        match consume_mock_request(args) {
+            Err(error) if error.is::<FixtureException>() => {
+                let detail = error.downcast::<FixtureException>().unwrap();
+                fs::write(receipt, serde_json::to_vec(&detail.0)?)?;
+                Ok(1)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn consume_mock_request(args: &[String]) -> Result<i32> {
+        use json_syntax::{JsonParse, JsonValue};
+        use std::io::{Read, Write};
+
+        let index = match fs::read_to_string("calls.jsonl") {
+            Ok(text) => splitline_count(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        append_line(
+            "calls.jsonl",
+            &historical_json(&json!({"args":args,"stdin":input})),
+        )?;
+        let tape_path = std::env::current_dir()?.join("tape.json");
+        let tape = fs::read(&tape_path).map_err(|err| file_exception(&tape_path, err))?;
+        let decoded: Value = serde_json::from_slice(&tape).map_err(|_| {
+            FixtureException(
+                json!({"exception":"JSONDecodeError","document":String::from_utf8_lossy(&tape)}),
+            )
+        })?;
+        let requests = list(&decoded)?;
+        let request = requests
+            .get(index)
+            .ok_or_else(|| assertion(json!(["unexpected request", args]), true))?;
+        validate_url(args, request)?;
+        if !input.is_empty() {
+            return Err(assertion(json!(input), false));
+        }
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        let exit =
+            match super::mock_reply(truthy(&request["fault"]), truthy(&request["invalid_json"])) {
+                super::MockReply::ApiFault => {
+                    writeln!(stdout, "{PRIVATE}")?;
+                    writeln!(stderr, "{PRIVATE}")?;
+                    1
+                }
+                super::MockReply::InvalidJson => {
+                    writeln!(stdout, "{PRIVATE}")?;
+                    0
+                }
+                super::MockReply::Body => {
+                    required_member(request, "body")?;
+                    let (ordered, _) = JsonValue::parse_slice(&tape)?;
+                    let body = ordered
+                        .as_array()
+                        .and_then(|a| a.get(index))
+                        .and_then(JsonValue::as_object)
+                        .and_then(|o| {
+                            o.entries()
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k.as_str() == "body")
+                                .map(|(_, v)| v)
+                        })
+                        .ok_or("missing body")?;
+                    writeln!(stdout, "{}", ordered_json(body))?;
+                    0
+                }
+            };
+        stdout.flush()?;
+        stderr.flush()?;
+        append_line(
+            "delivered.jsonl",
+            &format!("{{\"index\": {index}, \"exit\": {exit}}}"),
+        )?;
+        Ok(exit)
+    }
+
+    fn validate_call(call: &Value, request: &Value) -> Result<String> {
+        let args: Vec<String> = serde_json::from_value(call["args"].clone())?;
+        if call["stdin"] != "" {
+            return Err(assertion(call.clone(), false));
+        }
+        validate_url(&args, request)
+    }
+
+    fn run(
+        binary: &Path,
+        case: &Value,
+        tape: &[&Value],
+        args: &[String],
+        python_errors: bool,
+    ) -> Result<Value> {
         let dir = tempfile::Builder::new()
             .prefix("chrono-pr-contract-")
             .tempdir()?;
@@ -256,21 +557,10 @@ mod offline {
             )?;
             std::os::unix::fs::symlink(std::env::current_exe()?, dir.path().join("gh"))?;
         }
-        let mut steps = vec![];
-        let mut delivered = vec![];
-        for (i, r) in tape.iter().enumerate() {
-            let fault = r["fault"] == true;
-            let stdout = if fault || r["invalid_json"] == true {
-                PRIVATE.to_string()
-            } else {
-                r["body"].to_string()
-            };
-            let exit = i32::from(fault);
-            steps.push(json!({"prefix":["api","--hostname"],"stdin":"","stdout":format!("{stdout}\n"),
-                "stderr":if fault {format!("{PRIVATE}\n")} else {String::new()}, "record_delivery":true,"exit":exit}));
-            delivered.push(json!({"index":i,"exit":exit}));
-        }
-        fs::write(dir.path().join("steps.json"), serde_json::to_vec(&steps)?)?;
+        fs::write(dir.path().join("tape.json"), serde_json::to_vec(tape)?)?;
+        let delivered: Vec<_> = tape.iter().enumerate().map(|(index, request)| {
+            json!({"index":index, "exit": i32::from(truthy(&request["fault"]))})
+        }).collect();
         let home = dir.path().to_str().ok_or("non-UTF-8 temporary path")?;
         let env = [
             ("PATH", home),
@@ -292,57 +582,141 @@ mod offline {
             Duration::from_secs(120),
             usize::MAX,
         )?;
-        let stdout = std::str::from_utf8(&result.stdout)?;
+        let stdout = std::str::from_utf8(&result.stdout)?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let stderr = std::str::from_utf8(&result.stderr)?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         let expected = case["exit"].as_u64().ok_or("missing expected exit code")?;
         let observed = result.exit_code.map(u64::from);
+        let calls = if result.failure.is_none() {
+            lines(&dir.path().join("calls.jsonl"))?
+        } else {
+            Vec::new()
+        };
         let verdict = super::process_observation(
             result.failure.is_none(),
+            calls.len(),
+            tape.len(),
             observed,
             expected,
             result.stderr.is_empty(),
             stdout.contains(PRIVATE),
         );
-        if verdict != super::ProcessObservation::Collected {
-            return Err(format!("{verdict:?}: expected exit {expected}, observed {observed:?}, process failure {:?}", result.failure).into());
+        use super::ProcessObservation::*;
+        if verdict == Unfinished {
+            return Err(format!(
+                "Unfinished: expected exit {expected}, observed {observed:?}, process failure {:?}",
+                result.failure
+            )
+            .into());
         }
-        let calls = lines(&dir.path().join("calls.jsonl"))?;
-        if calls.len() != tape.len() || lines(&dir.path().join("delivered.jsonl"))? != delivered {
-            return Err("request count or delivery log differs from fixture".into());
+        if verdict == WrongRequestCount {
+            return Err(driver_assertion(
+                python_errors,
+                format!(
+                    "expected {} requests, observed {}; expected exit {expected}, observed {observed:?}",
+                    tape.len(),
+                    calls.len()
+                ),
+                json!([calls.len(), tape.len(), stdout, stderr]),
+                true,
+            ));
+        }
+
+        let deliveries = lines(&dir.path().join("delivered.jsonl"))?;
+        if deliveries != delivered {
+            return Err(driver_assertion(
+                python_errors,
+                "request count or delivery log differs from fixture".into(),
+                json!(deliveries),
+                false,
+            ));
         }
         let mut nonces = BTreeSet::new();
         for (call, request) in calls.iter().zip(tape) {
-            if !nonces.insert(validate_call(call, request)?) {
-                return Err("reused nonce".into());
+            let nonce = validate_call(call, request)?;
+            if !nonces.insert(nonce.clone()) {
+                return Err(driver_assertion(
+                    python_errors,
+                    "reused nonce".into(),
+                    json!(["reused observation nonce", nonce]),
+                    true,
+                ));
             }
+        }
+
+        if verdict != Collected {
+            let exit = result
+                .exit_code
+                .map(i64::from)
+                .or_else(|| result.signal.map(|signal| -i64::from(signal)));
+            let (detail, tuple) = match verdict {
+                WrongExit => (json!([exit, expected, stdout, stderr]), true),
+                UnexpectedStderr => (json!(stderr), false),
+                PrivateOutput => (json!(stdout), false),
+                _ => unreachable!(),
+            };
+            return Err(driver_assertion(
+                python_errors,
+                format!(
+                    "{verdict:?}: expected exit {expected}, observed {observed:?}, process failure {:?}",
+                    result.failure
+                ),
+                detail,
+                tuple,
+            ));
         }
         if case["help_output"] == true {
             if !stdout.contains("--repo") || !stdout.contains("--pr") {
-                return Err("missing --repo or --pr in help output".into());
+                return Err(driver_assertion(
+                    python_errors,
+                    "missing --repo or --pr in help output".into(),
+                    json!(stdout),
+                    false,
+                ));
             }
             return Ok(Value::Null);
         }
-        let mut value = serde_json::from_str(stdout)?;
+        let mut value = serde_json::from_str(&stdout).map_err(|e| -> Box<dyn Error> {
+            if python_errors {
+                Box::new(FixtureException(
+                    json!({"exception":"JSONDecodeError", "document":stdout}),
+                ))
+            } else {
+                Box::new(e)
+            }
+        })?;
         normalize(&mut value)?;
         Ok(value)
     }
 
-    pub fn check(binary: &Path) -> Result<()> {
-        let history: Value = serde_json::from_str(include_str!(
-            "../tests/contribution_queue_contract/historical.json"
-        ))?;
+    pub fn check(binary: &Path, fixture: Option<&Path>, python_errors: bool) -> Result<()> {
+        let history: Value = match fixture {
+            Some(path) => serde_json::from_slice(&fs::read(path)?)?,
+            None => serde_json::from_str(include_str!(
+                "../tests/contribution_queue_contract/historical.json"
+            ))?,
+        };
         let extra: Value = serde_json::from_str(include_str!(
             "../tests/contribution_queue_contract/additional.json"
         ))?;
-        let requests: Vec<_> = list(&history["requests"])
-            .iter()
-            .chain(list(&extra["requests"]))
-            .collect();
-        let cases = list(&history["cases"]);
-        assert_eq!(cases.len(), 50);
+        let historical_requests = list(&history["requests"])?;
+        let additional_requests = list(&extra["requests"])?;
+        let additional_start = serde_json::from_value(extra["additional_request_start"].clone())?;
+        let cases = list(&history["cases"])?;
+        if cases.len() != 50 {
+            return Err("all 50 historical snapshots are required".into());
+        }
         let mut baseline = None;
         let mut passed = 0;
-        for (i, case) in cases.iter().chain(list(&extra["cases"])).enumerate() {
-            let (name, args) = if i < cases.len() {
+        for (i, case) in cases.iter().chain(list(&extra["cases"])?).enumerate() {
+            let historical_case = i < cases.len();
+            let (name, args) = if historical_case {
+                case["digest"]
+                    .as_str()
+                    .ok_or("missing historical receipt digest")?;
                 let suffix = if i == 16 {
                     " / test_cli_error_is_versioned_json_and_nonzero"
                 } else {
@@ -353,41 +727,86 @@ mod offline {
                     args.extend(["--pr".into(), case["focused"].to_string()]);
                 }
                 (
-                    format!("{} [{i}]{suffix}", case["name"].as_str().unwrap()),
+                    format!(
+                        "{} [{i}]{suffix}",
+                        case["name"].as_str().ok_or("missing fixture case name")?
+                    ),
                     args,
                 )
             } else {
                 (
-                    case["name"].as_str().unwrap().into(),
+                    case["name"]
+                        .as_str()
+                        .ok_or("missing fixture case name")?
+                        .into(),
                     serde_json::from_value(case["args"].clone())?,
                 )
             };
-            let tape: Vec<_> = list(&case["requests"])
+            let tape: Vec<_> = list(&case["requests"])?
                 .iter()
-                .map(|n| requests[n.as_u64().unwrap() as usize])
-                .collect();
-            let actual =
-                run(binary, case, &tape, &args).map_err(|error| format!("{name}: {error}"))?;
+                .map(|n| {
+                    let index = n
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or("invalid fixture request index")?;
+                    match super::fixture_request(
+                        index,
+                        !historical_case,
+                        additional_start,
+                        historical_requests.len(),
+                        additional_requests.len(),
+                    ) {
+                        Some((false, n)) => Ok(&historical_requests[n]),
+                        Some((true, n)) => Ok(&additional_requests[n]),
+                        None => Err("invalid fixture request index"),
+                    }
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            let actual = run(binary, case, &tape, &args, python_errors)
+                .map_err(|error| case_error(&name, error, python_errors))?;
             if let Some(digest) = case["digest"].as_str() {
                 let observed = Sha256::digest(historical_json(&actual))
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
                 if observed != digest {
-                    return Err(
-                        format!("{name}: expected digest {digest}, observed {observed}").into(),
-                    );
+                    return Err(case_error(
+                        &name,
+                        driver_assertion(
+                            python_errors,
+                            format!("expected digest {digest}, observed {observed}"),
+                            json!([digest, actual]),
+                            true,
+                        ),
+                        python_errors,
+                    ));
                 }
             } else if let Some(branch) = case["focused_base_ref"].as_str() {
                 let mut expected: Value = baseline.clone().ok_or("missing focused baseline")?;
                 expected["prs"]["ready"][0]["base_ref"] = json!(branch);
                 if actual != expected {
-                    return Err(format!("{name}: expected {expected}, observed {actual}").into());
+                    return Err(case_error(
+                        &name,
+                        driver_assertion(
+                            python_errors,
+                            format!("expected {expected}, observed {actual}"),
+                            json!([expected, actual]),
+                            true,
+                        ),
+                        python_errors,
+                    ));
                 }
             } else if actual != case["expected"] {
-                return Err(
-                    format!("{name}: expected {}, observed {actual}", case["expected"]).into(),
-                );
+                return Err(case_error(
+                    &name,
+                    driver_assertion(
+                        python_errors,
+                        format!("expected {}, observed {actual}", case["expected"]),
+                        json!([case["expected"], actual]),
+                        true,
+                    ),
+                    python_errors,
+                ));
             }
             if i == 7 {
                 baseline = Some(actual);
@@ -418,15 +837,28 @@ pub fn dispatch_fixture(program: &std::ffi::OsStr) {
         return;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let step = crate::contract_replay::replay(&args);
-    std::process::exit(step["exit"].as_i64().unwrap_or(0) as i32);
+    let exit = offline::consume_mock_request(&args).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        1
+    });
+    std::process::exit(exit);
 }
 
 /// Run the offline suite against the binary selected by the caller.
 #[cfg(not(verus_keep_ghost))]
 pub fn verify(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    let [binary] = args else {
-        return Err("expected one chrono-pr path".into());
+    let (binary, fixture, python_errors) = match args {
+        [binary] => (binary, None, false),
+        [flag, file, binary] if flag == "--historical" => {
+            (binary, Some(std::path::Path::new(file)), false)
+        }
+        [mode, flag, file, binary] if mode == "--python-errors" && flag == "--historical" => {
+            (binary, Some(std::path::Path::new(file)), true)
+        }
+        _ => return Err("expected one chrono-pr path".into()),
     };
-    offline::check(&std::fs::canonicalize(binary)?)
+    offline::check(&std::fs::canonicalize(binary)?, fixture, python_errors)
 }
+
+#[cfg(not(verus_keep_ghost))]
+pub use offline::replay_mock;

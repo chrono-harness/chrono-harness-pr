@@ -109,11 +109,13 @@ cargo build --locked --manifest-path crates/pr/Cargo.toml --example contribution
 /absolute/path/to/target/debug/examples/contribution-queue-contract /absolute/path/to/chrono-pr
 ```
 
-贡献队列 CLI 的离线契约位于 `crates/pr/tests/contribution_queue_contract/`。下游可从发行对应的完整源码提交取得该目录的 `contract.py` 与 `historical.json`，保持两个文件相邻，并从任意工作目录调用已安装的二进制。
+贡献队列的离线验收也支持原有 Python 命令。把本提交的 `crates/pr/tests/contribution_queue_contract/contract.py` 和相邻的 `historical.json` 放在同一目录，从任意工作目录运行。被测程序单独安装，传入其绝对路径。Linux x86_64 和 macOS arm64 的验收器随启动器分发，离线机器只需 Python 3 和能执行临时文件的目录。
 
 ```sh
 python3 -I -B /absolute/path/to/contract.py /absolute/path/to/chrono-pr
 ```
+
+`contract.py` 是标准 Python zipapp。`launcher/__main__.py` 是可读的启动源码，负责参数、选择平台和临时目录。归档内的两个原生程序来自 [`v0.1.31-alpha.335`](https://github.com/chrono-harness/chrono-harness-pr/releases/tag/v0.1.31-alpha.335)，按该发行的 `SHA256SUMS` 核对。Rust 验收器使用调用方相邻的历史样本，逐场景输出结果，完成 75 个场景后退出 0。旧驱动的 `contract.py --mock-gh ...` 也由同一 Rust 程序执行。它从当前目录读取 `tape.json`，先追加 `calls.jsonl`，成功送出响应后追加 `delivered.jsonl`。重新打包时，将已核对摘要的两个发行文件和 `launcher/__main__.py` 平放在同一暂存目录，再运行 `python3 -m zipapp --compress STAGE -o contract.py`。
 
 ## 预览和正式发布
 
