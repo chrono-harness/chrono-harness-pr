@@ -19,8 +19,8 @@ def load():
     # The zip importer cannot load extension modules directly. Check the
     # native member before giving it to the current interpreter's loader.
     members = {
-        "darwin": ("launcher-macos-aarch64.abi3.so", "1d9ee49397c8b0adb24c21ef7d43d3f2cfb5c1bea2105a72b231a6a1080b8dbc"),
-        "linux": ("launcher-linux-x86_64.abi3.so", "c9e321c234d0bba0a63bab2dce981041a18db42d6203e4f51417a496f8203c91"),
+        "darwin": ("launcher-macos-aarch64.abi3.so", "bf0cc195191629158ee4313fc4125b522f9715dbb8ec9cb39b8e1c4b9b58eef1"),
+        "linux": ("launcher-linux-x86_64.abi3.so", "99ac02353b245f45ed911e1ce5f6454ec1adc42ea0ff3249c95592829f5167ef"),
     }
     if (sys.platform, platform.machine()) not in {("darwin", "arm64"), ("linux", "x86_64")}:
         return main
