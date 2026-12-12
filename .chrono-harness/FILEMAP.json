@@ -438,6 +438,27 @@
       "edges": []
     },
     {
+      "path": ".chrono-harness/setup_check_retention.rs",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:pr-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/pr/tests/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": ".chrono-harness/setup-check-retention.sh",
       "owner": "host",
       "surface": "product",
@@ -447,7 +468,16 @@
           "kind": "test-execution",
           "to": "test:pr-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/pr/tests/verified_snapshot.rs",
+            "operation": "verify.pr-snapshot-tests"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/template-answers.yml",

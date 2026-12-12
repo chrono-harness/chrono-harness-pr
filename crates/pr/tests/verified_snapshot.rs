@@ -1,6 +1,94 @@
 //! PR snapshot classification boundaries are independently exercised in Rust and Verus.
 #![allow(unexpected_cfgs)]
 
+#[path = "../../../.chrono-harness/setup_check_retention.rs"]
+mod retention;
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_preserves_edits_and_rejects_links_before_staging() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retention.json");
+    let install = || {
+        retention::setup(
+            &path,
+            |_| panic!("unexpected staging"),
+            |_, _| panic!(),
+            || false,
+        )
+    };
+    fs::write(&path, "custom data").unwrap();
+    assert_eq!(install(), Ok(()));
+    assert_eq!(fs::read(&path).unwrap(), b"custom data");
+    fs::remove_file(&path).unwrap();
+    let target = dir.path().join("other");
+    symlink(&target, &path).unwrap();
+    assert_eq!(install(), Err(1));
+    fs::write(&target, "custom data").unwrap();
+    assert_eq!(install(), Err(1));
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(install(), Err(1));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_stages_once_and_cleans_up_after_competition_or_interruption() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    for outcome in ["linked", "competitor", "interrupted", "refused"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retention.json");
+        let stage = dir.path().join("stage");
+        let result = retention::setup(
+            &path,
+            |parent| {
+                assert_eq!(parent, dir.path());
+                fs::write(&stage, b"").unwrap();
+                fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+                Ok(stage.clone())
+            },
+            |source, destination| {
+                assert_eq!(source, stage);
+                assert_eq!(destination, path);
+                assert!(!path.exists());
+                match outcome {
+                    "linked" => fs::hard_link(source, destination).is_ok(),
+                    "competitor" => {
+                        fs::write(destination, b"winner").unwrap();
+                        false
+                    }
+                    "refused" => false,
+                    _ => panic!("unexpected publication"),
+                }
+            },
+            || outcome == "interrupted",
+        );
+        assert!(!stage.exists());
+        match outcome {
+            "linked" => {
+                assert_eq!(result, Ok(()));
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                let v: serde_json::Value =
+                    serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(v["schema"], "chrono-output-retention/v2");
+                assert_eq!(v["keep_seconds"], 86400);
+            }
+            "competitor" => {
+                assert_eq!(result, Ok(()));
+                assert_eq!(fs::read(path).unwrap(), b"winner");
+            }
+            _ => {
+                assert_eq!(result, Err(1));
+                assert!(!path.exists());
+            }
+        }
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 #[path = "../src/development_check.rs"]
 mod check_command;
