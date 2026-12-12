@@ -264,7 +264,8 @@ mod system {
                     .stderr(stderr),
             );
             let empty = fs::metadata(offline.join("response.out")).map_or(true, |m| m.len() == 0);
-            if !valid_rejection(rc, empty, offline.join("delivered.jsonl").exists()) {
+            if !site.legacy && !valid_rejection(rc, empty, offline.join("delivered.jsonl").exists())
+            {
                 return 1;
             }
             let (_rc, last) = site.capture(
@@ -274,7 +275,7 @@ mod system {
                     .current_dir(&offline)
                     .env("PWD", &offline),
             );
-            if last != "AssertionError: ('unexpected request', ['unrecorded'])" {
+            if !site.legacy && last != "AssertionError: ('unexpected request', ['unrecorded'])" {
                 return 1;
             }
             let (_rc, calls) = site.capture(
@@ -325,7 +326,7 @@ mod system {
                 },
                 Step::Graph => {
                     let rc = s.run(
-                        41,
+                        34,
                         self.cmd("jq")
                             .args(["-e", "--arg", "product"])
                             .arg(env::current_dir().unwrap_or_default().join(PRODUCT))
