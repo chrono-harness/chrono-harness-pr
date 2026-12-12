@@ -360,24 +360,29 @@ pub fn matching_head(owner: &str, requested_owner: &str, branch: &str, requested
 pub enum AutoMerge {
     Skip,
     Stale,
+    Preserve,
+    Queue,
     Request,
 }
 
 pub fn open_auto_merge(requested: bool, requested_draft: bool, observed_draft: bool,
-    requested_head: &str, live_head: &str, pr_head: &str) -> (action: AutoMerge)
-    ensures
-        (action is Skip) == (!requested || requested_draft || observed_draft),
-        (action is Request) == (requested && !requested_draft && !observed_draft &&
-            requested_head@ == live_head@ && requested_head@ == pr_head@),
-        (action is Stale) == (requested && !requested_draft && !observed_draft &&
-            (requested_head@ != live_head@ || requested_head@ != pr_head@)),
+    requested_head: &str, live_head: &str, pr_head: &str, outcome: &str) -> (action: AutoMerge)
+    ensures action == (if !requested || requested_draft || observed_draft { AutoMerge::Skip }
+        else if requested_head@ != live_head@ || requested_head@ != pr_head@ { AutoMerge::Stale }
+        else if outcome@ == "passed"@ { AutoMerge::Request }
+        else if outcome@ == "pending"@ { AutoMerge::Queue }
+        else { AutoMerge::Preserve }),
 {
     if !requested || requested_draft || observed_draft {
         AutoMerge::Skip
-    } else if same_text(requested_head, live_head) && same_text(requested_head, pr_head) {
-        AutoMerge::Request
-    } else {
+    } else if !same_text(requested_head, live_head) || !same_text(requested_head, pr_head) {
         AutoMerge::Stale
+    } else if same_text(outcome, "passed") {
+        AutoMerge::Request
+    } else if same_text(outcome, "pending") {
+        AutoMerge::Queue
+    } else {
+        AutoMerge::Preserve
     }
 }
 

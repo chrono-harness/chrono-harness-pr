@@ -952,11 +952,53 @@ impl Client {
                 head,
                 &parsed.head,
                 &parsed.pr_head_oid,
+                parsed.outcome,
             ) {
                 verified_snapshot::AutoMerge::Skip => {}
                 verified_snapshot::AutoMerge::Stale => {
                     self.result["outcome"] = json!("stale");
                     return Ok(());
+                }
+                verified_snapshot::AutoMerge::Preserve => return Ok(()),
+                verified_snapshot::AutoMerge::Queue => {
+                    let protected = self.protected_checks()?;
+                    if !self
+                        .config
+                        .required_checks
+                        .iter()
+                        .all(|name| protected.contains(name))
+                    {
+                        return Ok(());
+                    }
+                    let id = parsed
+                        .node_id
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .ok_or("missing PR node ID for auto-merge")?;
+                    let mutation = "mutation($pr:ID!,$head:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$pr,expectedHeadOid:$head,mergeMethod:MERGE}){pullRequest{id headRefOid autoMergeRequest{enabledAt}}}}";
+                    let reply = self.call(
+                        vec![
+                            "api".into(),
+                            "graphql".into(),
+                            "-f".into(),
+                            format!("query={mutation}"),
+                            "-f".into(),
+                            format!("pr={id}"),
+                            "-f".into(),
+                            format!("head={head}"),
+                        ],
+                        &[],
+                    )?;
+                    let pr = &reply["data"]["enablePullRequestAutoMerge"]["pullRequest"];
+                    if pr["id"].as_str() != Some(id)
+                        || pr["headRefOid"].as_str() != Some(head)
+                        || snapshot::field(pr, "/autoMergeRequest/enabledAt")?.is_empty()
+                    {
+                        return Err(
+                            "auto-merge queue receipt does not match requested PR and head".into(),
+                        );
+                    }
+                    self.result["auto_merge_requested"] = json!(true);
                 }
                 verified_snapshot::AutoMerge::Request => {
                     self.call(
@@ -1267,10 +1309,12 @@ pub fn run_with_open_number(
                         client.result["outcome"] = json!("unknown");
                         client.result["error"] = json!(error);
                     } else if args.watch_receipt
-                        && (client.result["outcome"] == "conflict"
-                            || verified_snapshot::opened_or_existing(
-                                client.result["outcome"].as_str().unwrap_or("unknown"),
-                            ))
+                        && (matches!(
+                            client.result["outcome"].as_str(),
+                            Some("conflict" | "failed" | "pending")
+                        ) || verified_snapshot::opened_or_existing(
+                            client.result["outcome"].as_str().unwrap_or("unknown"),
+                        ))
                     {
                         let number = client.result["pr"].as_u64().expect("accepted PR number");
                         if let Err(error) = publish(number) {
@@ -1291,6 +1335,30 @@ pub fn run_with_open_number(
                                 "red",
                                 " check=mergeability state=CONFLICTING",
                             );
+                        }
+                        if client.result["outcome"] == "failed" {
+                            if let Some(row) =
+                                client.result["checks"].as_array().and_then(|checks| {
+                                    checks.iter().find(|row| {
+                                        matches!(
+                                            verified_snapshot::classify_check(
+                                                row["state"].as_str().unwrap_or("")
+                                            ),
+                                            verified_snapshot::CheckClass::Failed
+                                        )
+                                    })
+                                })
+                            {
+                                return protected_receipt(
+                                    &args,
+                                    "red",
+                                    &format!(
+                                        " check={} state={}",
+                                        row["name"].as_str().unwrap(),
+                                        row["state"].as_str().unwrap()
+                                    ),
+                                );
+                            }
                         }
                         if args.draft || client.result["draft"] == true {
                             return CliOutput {
