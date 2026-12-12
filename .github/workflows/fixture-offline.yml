@@ -1,0 +1,76 @@
+name: Compare the portable contract with its original two-file distribution
+on:
+  push:
+    branches: [fixture/219-offline-launcher]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          version: 2026.11.12
+          cache: false
+          install: false
+      - name: Build the native interpreter adapter and verify its Rust policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          suite=crates/pr/tests/contribution_queue_contract
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          mise trust
+          mise install http:verus
+          mise exec -- verus --no-cheating --no-external-by-default --crate-type lib --cfg verus_keep_ghost "$suite/launcher/src/policy.rs" -o "$RUNNER_TEMP/proof.rlib" > "$RUNNER_TEMP/proof.stdout"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo +1.99.1 build --release --locked --manifest-path "$suite/launcher/Cargo.toml"
+      - name: Compare the original Python commands and all 75 real scenarios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suite=crates/pr/tests/contribution_queue_contract
+          git show 94faeb047a82f62ef157834216cc7767a7b0d3a2:"$suite/contract.py" > "$RUNNER_TEMP/original.py"
+          mkdir "$RUNNER_TEMP/archive" "$RUNNER_TEMP/product"
+          case "$RUNNER_OS" in
+            macOS) platform=macos-aarch64; key=darwin; extension=dylib ;;
+            Linux) platform=linux-x86_64; key=linux; extension=so ;;
+          esac
+          asset=launcher-$platform.abi3.so
+          cp "$RUNNER_TEMP/target/release/libchrono_pr_offline.$extension" "$RUNNER_TEMP/archive/$asset"
+          cp "$suite/launcher/__main__.py" "$RUNNER_TEMP/archive/__main__.py"
+          cp "$RUNNER_TEMP/original.py" "$RUNNER_TEMP/contract.py"
+          python3 - "$RUNNER_TEMP/archive" "$key" "$asset" <<'PY'
+          from pathlib import Path
+          import hashlib,re,sys
+          root,key,asset=Path(sys.argv[1]),sys.argv[2],sys.argv[3]
+          p=root/'__main__.py';digest=hashlib.sha256((root/asset).read_bytes()).hexdigest()
+          p.write_text(re.sub(r'("'+re.escape(asset)+r'", ")[^"]+',lambda m:m[1]+digest,p.read_text()))
+          PY
+          (cd "$RUNNER_TEMP/archive" && zip -q "$RUNNER_TEMP/contract.py" __main__.py "$asset")
+          gh release download v0.1.31-alpha.339 -R chrono-harness/chrono-harness-pr -D "$RUNNER_TEMP/product" -p "chrono-pr-$platform" -p SHA256SUMS
+          (cd "$RUNNER_TEMP/product" && rg "  chrono-pr-$platform$" SHA256SUMS | shasum -a 256 -c -)
+          chmod +x "$RUNNER_TEMP/product/chrono-pr-$platform"
+          rustc +1.99.1 --edition 2021 fixture/219/replay.rs -o "$RUNNER_TEMP/replay"
+          "$RUNNER_TEMP/replay" "$(command -v python3)" "$RUNNER_TEMP/original.py" "$RUNNER_TEMP/contract.py" "$suite/historical.json" "$RUNNER_TEMP/product/chrono-pr-$platform" "$RUNNER_TEMP/replay-root" > "$RUNNER_TEMP/results.txt" 2> "$RUNNER_TEMP/differences.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: offline-launcher-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/archive/*.so
+            ${{ runner.temp }}/proof.stdout
+            ${{ runner.temp }}/results.txt
+            ${{ runner.temp }}/differences.txt
+          retention-days: 2
+          if-no-files-found: error

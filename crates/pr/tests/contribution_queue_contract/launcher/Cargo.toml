@@ -1,0 +1,16 @@
+[package]
+name = "chrono-pr-offline-launcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "chrono_pr_offline"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.25.1", features = ["abi3-py39", "extension-module"] }
+verus_builtin_macros = "=0.0.0-2026-12-06-0432"
+
+[build-dependencies]
+pyo3-build-config = "=0.25.1"
