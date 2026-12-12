@@ -21,7 +21,7 @@ def load():
         "linux": ("launcher-linux-x86_64.abi3.so", "LINUX_DIGEST"),
     }
     name, digest = members[sys.platform]
-    data = __loader__.get_data(str(Path(sys.argv[0]) / name))
+    data = __loader__.get_data(str(Path(__loader__.archive) / name))
     if sha256(data).hexdigest() != digest:
         sys.exit(f"invalid offline launcher checksum for {name}\n")
     with TemporaryDirectory(prefix="chrono-pr-loader-") as directory:
