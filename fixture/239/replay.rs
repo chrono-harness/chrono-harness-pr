@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -75,8 +75,10 @@ fn main() {
     for f in ["contract.py", "historical.json"] {
         fs::write(suite.join(f), f).unwrap();
     }
-    let mut path = bin.into_os_string();
-    path.push(OsStr::new(":/usr/bin:/bin"));
+    symlink("/usr/bin/dirname", bin.join("dirname")).unwrap();
+    let path = &bin;
+    let foreign = home.join("caller");
+    fs::create_dir(&foreign).unwrap();
     let source = Path::new(candidate);
     symlink(
         source.join(".chrono-harness/check").canonicalize().unwrap(),
@@ -127,6 +129,27 @@ fn main() {
     cases.push((false, vec!["other", "extra"], "", false));
     cases.push((false, vec![], "", false));
     cases.push((false, vec!["--native"], "", true));
+    for (public, argv) in [
+        (true, vec![]),
+        (true, vec!["--linux-process-group"]),
+        (true, vec!["bad"]),
+        (false, vec!["--native"]),
+        (false, vec!["--linux-process-group"]),
+    ] {
+        cases.push((public, argv, "foreign", false));
+    }
+    for absent in [
+        "missing.cargo",
+        "missing.jq",
+        "missing.python3",
+        "missing.mkdir",
+        "missing.cp",
+        "missing.tail",
+        "missing.cat",
+        "missing.chrono-host-bootstrap",
+    ] {
+        cases.push((false, vec!["--native"], absent, false));
+    }
     for (index, (public, args, failure, missing_scratch)) in cases.iter().enumerate() {
         let case = Case {
             public: *public,
@@ -136,6 +159,11 @@ fn main() {
         };
         let scratch = home.join("scratch");
         let log = home.join("log");
+        let away = *failure == "foreign";
+        let missing = failure.strip_prefix("missing.");
+        if let Some(program) = missing {
+            fs::remove_file(bin.join(program)).unwrap();
+        }
         let run = |from: &OsString| {
             if scratch.exists() {
                 fs::remove_dir_all(&scratch).unwrap()
@@ -153,11 +181,19 @@ fn main() {
             } else {
                 ".chrono-harness/native-check.sh"
             };
-            let mut cmd = Command::new("/bin/bash");
-            cmd.current_dir(home)
-                .arg(entry)
+            let mut cmd = Command::new(
+                std::env::var_os("REPLAY_BASH").unwrap_or_else(|| OsString::from("/bin/bash")),
+            );
+            let cwd = if away { &foreign } else { home };
+            let script = if away {
+                home.join(entry)
+            } else {
+                PathBuf::from(entry)
+            };
+            cmd.current_dir(cwd)
+                .arg(script)
                 .args(case.args)
-                .env("PWD", home)
+                .env("PWD", cwd)
                 .env("PATH", &path)
                 .env("CHRONO_NATIVE_SCRATCH", &scratch)
                 .env("CHECK_TEST_LOG", &log)
@@ -180,6 +216,9 @@ fn main() {
         };
         let old = run(original);
         let new = run(candidate);
+        if let Some(program) = missing {
+            symlink(&mock, bin.join(program)).unwrap()
+        }
         assert_eq!(
             old.0,
             new.0,
