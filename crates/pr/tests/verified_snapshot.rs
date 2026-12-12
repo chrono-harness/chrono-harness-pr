@@ -810,6 +810,23 @@ fn rust_snapshot_input_validation_covers_provider_boundaries() {
     }
 }
 
+verus! {
+fn shipped_check_launchers() -> &'static str {
+    concat!(include_str!("../../../check.sh"), "\0", include_str!("../../../.chrono-harness/native-check.sh"))
+}
+}
+
+// The packaged old/new command replay records this exact pair on both registered runners.
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn deployed_check_launchers_match_the_replayed_pair() {
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        format!("{:x}", Sha256::digest(shipped_check_launchers().as_bytes())),
+        "0fecdc395a18b7609cd73911e66e673917b6053469fdef719fa1060a3404b3d5"
+    );
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 fn native_check_modes_and_first_failure_are_preserved() {
