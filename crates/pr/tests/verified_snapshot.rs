@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(verus_keep_ghost)]
+#[path = "contribution_queue_contract/launcher/src/policy.rs"]
+mod offline_launcher_policy;
+
+#[cfg(verus_keep_ghost)]
 #[path = "contribution_queue_contract/contract.rs"]
 mod standalone_contract;
 
