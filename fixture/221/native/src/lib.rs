@@ -165,21 +165,17 @@ fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()
 fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult<i32> {
     use chrono_host_release::verified_recipe::{component_cli, template_plan, template_publish};
     let mut judge = external_judge::ExternalJudge { py, caught: None };
+    let mut transport_error = None;
+    let mut commands = publication_commands::PublicationCommands::new(py, &mut transport_error);
     let result = if plan {
-        template_plan::host::run_original(
-            publication_commands::PublicationCommands::new(py),
-            &mut judge,
-        )
+        template_plan::host::run_original(commands, &mut judge)
     } else {
-        template_publish::host::run_original(
-            &mut publication_commands::PublicationCommands::new(py),
-            &mut judge,
-        )
+        template_publish::host::run_original(&mut commands, &mut judge)
     };
     let status = component_cli::public_result(result.is_ok());
     if let Err(failure) = result {
         let value = failure.diagnostic();
-        if let Some(exception) = judge.caught {
+        if let Some((exception, site)) = judge.caught.or(transport_error) {
             exception
                 .value(py)
                 .setattr("__traceback__", exception.traceback(py))?;
@@ -192,7 +188,12 @@ fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult
             if sites.last() == Some(&"judge.raise") {
                 sites.pop();
             }
-            sites.push("judge.spawn");
+            if site == Some("route.output") && sites.last() == Some(&"route.judge") {
+                sites.pop();
+            }
+            if let Some(site) = site {
+                sites.push(site);
+            }
             release_diagnostics::display_value(
                 py,
                 &entry,

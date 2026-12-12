@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub struct ExternalJudge<'py> {
     pub py: Python<'py>,
-    pub caught: Option<PyErr>,
+    pub caught: Option<(PyErr, Option<&'static str>)>,
 }
 
 impl ExternalJudge<'_> {
@@ -12,6 +12,7 @@ impl ExternalJudge<'_> {
         let read_json =
             crate::policy::read_judge_output(command, input["kind"].as_str().unwrap_or(""));
         let py = self.py;
+        let mut site = Some("judge.spawn");
         let result = (|| -> PyResult<Result<Value, String>> {
             let json = py.import("json")?;
             let request = json.call_method1("loads", (input.to_string(),))?;
@@ -36,13 +37,19 @@ impl ExternalJudge<'_> {
             if !read_json {
                 return Ok(Ok(Value::Null));
             }
+            // JSON decoding belongs to the caller of the original judge function.
+            site = if command == "template-promotion-v1" && input["kind"] == "event" {
+                Some("route.output")
+            } else {
+                None
+            };
             let value = json.call_method1("loads", (child.getattr("stdout")?,))?;
             let text: String = json.call_method1("dumps", (value,))?.extract()?;
             Ok(serde_json::from_str(&text).map_err(|e| e.to_string()))
         })();
         result.unwrap_or_else(|error| {
             let message = error.to_string();
-            self.caught = Some(error);
+            self.caught = Some((error, site));
             Err(message)
         })
     }

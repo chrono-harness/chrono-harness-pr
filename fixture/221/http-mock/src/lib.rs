@@ -38,7 +38,15 @@ fn do_open<'py>(
     )?;
     let stage = env::var("REPLAY_STAGE").unwrap();
     let case = env::var("REPLAY_CASE").unwrap();
-    let (code, reason, result) = if case == "publish-http-error" {
+    if case == "publish-http-net" {
+        return Err(PyErr::from_value(
+            py.import("urllib.error")?
+                .call_method1("URLError", ("connection refused",))?,
+        ));
+    }
+    let (code, reason, result) = if case == "publish-http-json" {
+        (200, "OK", json!(null))
+    } else if case == "publish-http-error" {
         (403, "Forbidden", json!({"message":"denied"}))
     } else if method == "GET" && path == "releases/tags/v1.2.3" {
         (404, "Not Found", json!({"message":"missing"}))
@@ -71,10 +79,14 @@ fn do_open<'py>(
     } else {
         panic!("unexpected publication request {method} {path}")
     };
-    let io = py.import("io")?.call_method1(
-        "BytesIO",
-        (PyBytes::new(py, result.to_string().as_bytes()),),
-    )?;
+    let bytes = if case == "publish-http-json" {
+        "{".to_owned()
+    } else {
+        result.to_string()
+    };
+    let io = py
+        .import("io")?
+        .call_method1("BytesIO", (PyBytes::new(py, bytes.as_bytes()),))?;
     let headers = py.import("email.message")?.call_method0("Message")?;
     let res = py
         .import("urllib.response")?

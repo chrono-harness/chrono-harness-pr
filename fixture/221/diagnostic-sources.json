@@ -251,7 +251,7 @@
       "                  headers={\"Authorization\": \"Bearer \" + os.environ[\"GH_TOKEN\"],",
       "",
       "    with urlopen(req, timeout=45) as reply:",
-      "",
+      "        return json.load(reply)",
       "",
       "",
       "",
@@ -732,6 +732,22 @@
       28,
       13,
       59
+    ],
+    "route.output": [
+      "plan",
+      "event_route",
+      152,
+      156,
+      11,
+      7
+    ],
+    "request.json": [
+      "publish",
+      "request",
+      22,
+      22,
+      15,
+      31
     ]
   }
 }

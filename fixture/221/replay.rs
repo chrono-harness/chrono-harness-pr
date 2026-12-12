@@ -29,6 +29,7 @@ fn controlled(name: &str, args: &[String]) {
         }
         "chrono-host-release" => {
             match args.first().map(String::as_str) {
+                Some("template-promotion-v1") if env::var("REPLAY_CASE").as_deref() == Ok("plan-bad-judge") => print!("{{"),
                 Some("template-promotion-v1") if input.contains("\"kind\": \"event\"") => print!("\"dev\""),
                 Some("template-promotion-v1") if input.contains("\"kind\": \"contains\"") => (),
                 Some("template-promotion-v1") => print!("false"),
@@ -98,6 +99,7 @@ fn main() {
         "plan-no-repo",
         "plan-no-event",
         "plan-invalid-json",
+        "plan-bad-judge",
         "plan-preview",
         "plan-missing-judge",
         "plan-missing-gh",
@@ -106,6 +108,8 @@ fn main() {
         "publish-no-repo",
         "publish-no-mode",
         "publish-bad-sha",
+        "publish-http-net",
+        "publish-http-json",
         "publish-http-error",
         "publish-http-create",
         "publish-http-token",
@@ -186,13 +190,14 @@ fn main() {
                 .env("PATH", &bin)
                 .env("CARGO_TARGET_DIR", target)
                 .env("REPLAY_TRACE", &trace)
+                .env("REPLAY_CASE",case)
                 .env("GITHUB_OUTPUT", &output_file);
             if !case.ends_with("no-repo") {
                 cmd.env("GITHUB_REPOSITORY", "chrono-harness/chrono-harness-pr");
             }
             if matches!(
                 case,
-                "plan-preview" | "plan-invalid-json" | "plan-missing-judge"
+                "plan-preview" | "plan-bad-judge" | "plan-invalid-json" | "plan-missing-judge"
             ) {
                 cmd.env("GITHUB_EVENT_PATH", &event_file)
                     .env("GITHUB_EVENT_NAME", "workflow_run")
