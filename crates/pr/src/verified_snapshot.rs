@@ -367,17 +367,11 @@ pub enum AutoMerge {
 
 pub fn open_auto_merge(requested: bool, requested_draft: bool, observed_draft: bool,
     requested_head: &str, live_head: &str, pr_head: &str, outcome: &str) -> (action: AutoMerge)
-    ensures
-        (action is Skip) == (!requested || requested_draft || observed_draft),
-        (action is Stale) == (requested && !requested_draft && !observed_draft &&
-            (requested_head@ != live_head@ || requested_head@ != pr_head@)),
-        (action is Request) == (requested && !requested_draft && !observed_draft &&
-            requested_head@ == live_head@ && requested_head@ == pr_head@ && outcome@ == "passed"@),
-        (action is Queue) == (requested && !requested_draft && !observed_draft &&
-            requested_head@ == live_head@ && requested_head@ == pr_head@ && outcome@ == "pending"@),
-        (action is Preserve) == (requested && !requested_draft && !observed_draft &&
-            requested_head@ == live_head@ && requested_head@ == pr_head@ &&
-            outcome@ != "passed"@ && outcome@ != "pending"@),
+    ensures action == (if !requested || requested_draft || observed_draft { AutoMerge::Skip }
+        else if requested_head@ != live_head@ || requested_head@ != pr_head@ { AutoMerge::Stale }
+        else if outcome@ == "passed"@ { AutoMerge::Request }
+        else if outcome@ == "pending"@ { AutoMerge::Queue }
+        else { AutoMerge::Preserve }),
 {
     if !requested || requested_draft || observed_draft {
         AutoMerge::Skip
