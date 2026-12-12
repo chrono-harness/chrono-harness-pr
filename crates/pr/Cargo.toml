@@ -34,7 +34,7 @@ tempfile = "3"
 sha2 = "0.11"
 time = { version = "0.3", features = ["formatting"] }
 uuid = { version = "1", features = ["v4"] }
-verus_builtin_macros = "=0.0.0-2026-11-22-0344"
+verus_builtin_macros = "=0.0.0-2026-12-06-0432"
 subprocess = "1.2.3"
 libc = "0.2"
 which = "8"
