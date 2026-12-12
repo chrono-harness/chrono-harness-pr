@@ -289,7 +289,7 @@ fn group_exit_requires_observed_absence_or_the_requested_pidfd_event() {
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn adjacent_notifications_keep_the_tail_and_enforce_the_accumulated_limit() {
     use policy::{FramePart, frame_part, notification_timeout};
-    if notification_timeout(None) != Some(-1) { panic!(); }
+    if notification_timeout(None) != Some(-1i32) { panic!(); }
     if notification_timeout(Some(0)) != None { panic!(); }
     if !matches!(notification_timeout(Some(1)), Some(ms) if ms > 0) { panic!(); }
     let input = [255u8, 10u8, 7u8, 10u8];

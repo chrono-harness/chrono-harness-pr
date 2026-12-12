@@ -35,7 +35,7 @@ pub fn poll_timeout(remaining_ns: u128) -> (timeout: Option<i32>)
 /// POSIX poll accepts -1 for a wait that only file-descriptor events can release.
 pub fn notification_timeout(remaining_ns: Option<u128>) -> (timeout: Option<i32>)
     ensures
-        remaining_ns.is_none() ==> timeout == Some(-1),
+        remaining_ns.is_none() ==> timeout == Some(-1i32),
         remaining_ns.is_some() ==> (timeout.is_none() == (remaining_ns.unwrap() == 0)),
         remaining_ns.is_some() && timeout.is_some() ==> timeout.unwrap() > 0,
 {
