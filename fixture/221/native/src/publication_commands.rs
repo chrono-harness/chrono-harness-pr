@@ -112,6 +112,20 @@ impl Commands for PublicationCommands<'_> {
         } else {
             self.gh(program, args)
         };
-        result.map_err(|e| e.to_string())
+        result.map_err(|error| {
+            if args.first().is_some_and(|v| v == "api") && !args.iter().any(|v| v == "--include") {
+                if let Ok(code) = error
+                    .value(self.py)
+                    .getattr("errno")
+                    .and_then(|n| n.extract::<i32>())
+                {
+                    return format!(
+                        "E_RELEASE_PUBLICATION: {}",
+                        std::io::Error::from_raw_os_error(code)
+                    );
+                }
+            }
+            error.to_string()
+        })
     }
 }

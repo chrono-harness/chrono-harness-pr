@@ -100,6 +100,9 @@ fn main() {
         "plan-invalid-json",
         "plan-preview",
         "plan-missing-judge",
+        "plan-missing-gh",
+        "plan-invalid-tmp",
+        "publish-invalid-tmp",
         "publish-no-repo",
         "publish-no-mode",
         "publish-bad-sha",
@@ -222,6 +225,25 @@ fn main() {
                     cmd.env(var, "37");
                 }
             }
+            if case == "plan-invalid-tmp" || case == "publish-invalid-tmp" {
+                cmd.env("TMPDIR", &output_file);
+                if case == "plan-invalid-tmp" {
+                    cmd.env("GITHUB_EVENT_PATH", &event_file)
+                        .env("GITHUB_EVENT_NAME", "workflow_run")
+                        .env("GITHUB_SHA", &commit);
+                } else {
+                    cmd.env_remove("GITHUB_REPOSITORY");
+                }
+            }
+            if case == "plan-missing-gh" {
+                let judges = work.join("judges");
+                fs::create_dir(&judges).unwrap();
+                symlink(&exe, judges.join("chrono-host-release")).unwrap();
+                cmd.env("PATH", judges)
+                    .env("GITHUB_EVENT_PATH", &event_file)
+                    .env("GITHUB_EVENT_NAME", "workflow_run")
+                    .env("GITHUB_SHA", &commit);
+            }
             if case == "plan-missing-judge" {
                 cmd.env("PATH", work.join("empty-path"));
             }
@@ -264,7 +286,11 @@ fn main() {
         }
         if matches!(
             case,
-            "plan-preview" | "build-success" | "unittest" | "publish-http-create"
+            "plan-preview"
+                | "build-success"
+                | "unittest"
+                | "publish-http-create"
+                | "plan-invalid-tmp"
         ) {
             assert!(new.output.status.success(), "{case}");
         }
