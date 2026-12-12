@@ -95,7 +95,7 @@ impl<'py> Context<'py> {
         let argv = py
             .import("sys")?
             .getattr("argv")?
-            .downcast_into::<PyList>()?;
+            .cast_into::<PyList>()?;
         let path = py.import("pathlib")?.getattr("Path")?;
         let entry = path.call1((argv.get_item(0)?,))?;
         let kwargs = options(
