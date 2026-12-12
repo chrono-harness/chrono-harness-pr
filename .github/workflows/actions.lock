@@ -6,7 +6,6 @@ workflows:
     '.github/workflows/check.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'chrono-harness/chrono-harness-ci@38b37174636824fdffefedcb9b1953176ea67740'
         - 'chrono-harness/chrono-harness-diagnostics@d4e99ea00dc68209104bf9bebbcd4d59a396554a'
         - 'chrono-harness/chrono-harness-host-bootstrap@e9b3c998553a2095503a1a9d560fc40eeba578f2'
         - 'chrono-harness/chrono-harness-judge-ci@0e601dc5d8ed1ff31f28996eaf3fcfea2c1c46d7'
@@ -55,11 +54,6 @@ dependencies:
         commit: 'sha1-7021d227a45dcf2f828612344b03f6f09a4f7cad'
         owner_id: 4189262
         repo_id: 245293917
-    'chrono-harness/chrono-harness-ci@38b37174636824fdffefedcb9b1953176ea67740':
-        ref: 'component-actions/stable'
-        commit: 'sha1-38b37174636824fdffefedcb9b1953176ea67740'
-        owner_id: 359866493
-        repo_id: 1467653019
     'chrono-harness/chrono-harness-diagnostics@d4e99ea00dc68209104bf9bebbcd4d59a396554a':
         ref: 'component-actions/stable'
         commit: 'sha1-d4e99ea00dc68209104bf9bebbcd4d59a396554a'
