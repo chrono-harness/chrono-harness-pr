@@ -7,6 +7,7 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+fn deployed_roadmap_script() -> (text: &'static str) { include_str!("../../../.github/roadmap.cjs") }
 fn deployed_roadmap() -> (text: &'static str) { include_str!("../../../.github/workflows/issue-roadmap.yml") }
 fn deployed_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/install-tools.sh") }
 fn deployed_ci_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/ci/install.sh") }
@@ -113,6 +114,7 @@ mod native {
                 &[
                     "actions/checkout",
                     "chrono-harness/chrono-harness-host-release",
+                    "actions/github-script",
                 ],
             );
         }
@@ -150,7 +152,7 @@ mod native {
     }
 
     #[test]
-    fn installer_matches_the_published_render() {
+    fn installer_and_roadmap_script_match_the_published_render() {
         use sha2::{Digest, Sha256};
 
         let digest = |source: &str| {
@@ -162,6 +164,10 @@ mod native {
         assert_eq!(
             digest(deployed_installer()),
             "d88efbf92aa3523478643ef0cb403a61759295ef50e360495e796bc0443c8f48"
+        );
+        assert_eq!(
+            digest(deployed_roadmap_script()),
+            "f598cdf74c8d74c2b9cedd95d0a9c462f41bbee180f042634c399b72cd64c527"
         );
     }
 
