@@ -10,7 +10,7 @@ pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int
   repository(owner:$owner,name:$name) {
     nameWithOwner
     pullRequest(number:$number) {
-      number url state headRefOid headRefName baseRefOid baseRefName mergeable isDraft
+      id number url state headRefOid headRefName baseRefOid baseRefName mergeable isDraft
       headRepository { nameWithOwner }
       baseRef { target { oid } }
       headRef { target { oid } }
@@ -139,6 +139,7 @@ pub(crate) fn sha(value: &str) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) struct Snapshot {
     pub number: u64,
+    pub node_id: Option<String>,
     pub url: String,
     pub head: String,
     pub branch: String,
@@ -212,6 +213,7 @@ pub(crate) fn pull_request(
     };
     Ok(Snapshot {
         number,
+        node_id: pr["id"].as_str().map(str::to_owned),
         url: url.into(),
         head: selected_head.into(),
         pr_head_oid: observed.into(),

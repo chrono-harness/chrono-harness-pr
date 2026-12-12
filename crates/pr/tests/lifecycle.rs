@@ -1503,6 +1503,72 @@ fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn open_auto_merge_preserves_failed_required_checks_without_a_merge_request() {
+    let mut failed = snapshot();
+    failed["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] =
+        json!("FAILURE");
+    let host = Host::new(vec![resolve(), list(json!([{"number":42}])), api(failed)]);
+    let mut args = open_args();
+    args.push("--auto-merge");
+    let (code, result) = host.run(&args);
+    assert_eq!(host.calls().len(), 3, "{result}");
+    assert_eq!((code, result["outcome"].as_str()), (1, Some("failed")));
+    assert_eq!(result["checks"][0]["state"], "FAILURE");
+    assert!(result.get("auto_merge_requested").is_none());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn pending_auto_merge_queues_only_on_a_protected_head() {
+    for covered in [false, true] {
+        let mut observed = pending();
+        observed["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+        let required = if covered {
+            "chrono / collection"
+        } else {
+            "other"
+        };
+        let mut steps = vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(observed),
+            branch_protection(&[required]),
+        ];
+        if covered {
+            steps.push(api(json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":{
+                "id":"PR_example","headRefOid":HEAD,"autoMergeRequest":{"enabledAt":"2026-12-12T00:00:00Z"}
+            }}}})));
+        }
+        let host = Host::new(steps);
+        let mut args = open_args();
+        args.push("--auto-merge");
+        let (code, result) = host.run(&args);
+        assert_eq!(code, if covered { 0 } else { 3 }, "{result}");
+        let calls = host.calls();
+        assert_eq!(calls.len(), if covered { 5 } else { 4 });
+        assert_eq!(
+            result["auto_merge_requested"].as_bool().unwrap_or(false),
+            covered
+        );
+        if covered {
+            let argv = calls[4]["args"].as_array().unwrap();
+            assert!(
+                argv[3]
+                    .as_str()
+                    .unwrap()
+                    .contains("enablePullRequestAutoMerge")
+            );
+            assert!(argv[3].as_str().unwrap().contains("expectedHeadOid:$head"));
+            assert_eq!(argv[5], "pr=PR_example");
+            assert_eq!(argv[7], format!("head={HEAD}"));
+        } else {
+            assert_eq!(result["outcome"], "pending");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn open_auto_merge_binds_head_and_skips_drafts_and_stale_heads() {
     for (requested_draft, actual_draft, live_head, pr_head, state, expected_code, enable) in [
         (false, false, HEAD, HEAD, "OPEN", 0, true),
