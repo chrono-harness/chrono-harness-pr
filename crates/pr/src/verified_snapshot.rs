@@ -36,7 +36,7 @@ pub use self::{
         append_output,
         group::{confirmed_absent, observed_pidfd_event},
     },
-    notification::{FramePart, frame_part},
+    notification::{FramePart, frame_part, notification_timeout},
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::{
@@ -44,7 +44,7 @@ pub use crate::{
         append_output,
         group::{confirmed_absent, observed_pidfd_event},
     },
-    notification::{FramePart, frame_part},
+    notification::{FramePart, frame_part, notification_timeout},
 };
 
 #[cfg(not(verus_keep_ghost))]

@@ -2876,11 +2876,64 @@ fn merge_wait_observes_the_merge_independently_of_checks() {
     assert_eq!(result["notification_deadline_reached"], true, "{result}");
     assert_eq!(host.calls().len(), 1);
 
+    let indefinite = ["pr-merge-watch", "--pr", "42", "--no-deadline"];
+    for (terminal, rejected) in [
+        (step("closed", true, OTHER, Some(MERGE)), 0),
+        (step("closed", false, OTHER, None), 1),
+    ] {
+        let host = Host::new(vec![open.clone(), terminal]);
+        let (code, observed) =
+            host.run_with_input(&indefinite, format!("{closed}\n").as_bytes(), false);
+        assert_eq!(code, rejected, "{observed}");
+        assert_eq!(observed["notification_readbacks"], 1);
+    }
+    let host = Host::new(vec![open.clone()]);
+    let (code, lost) = host.run_with_input(&indefinite, b"", false);
+    assert_eq!(code, 2, "{lost}");
+    assert_eq!(
+        lost["error"],
+        "notification channel closed before a complete frame"
+    );
+    assert_eq!(host.calls().len(), 1);
+
+    // A slow API call is still bounded by its API timeout. Elapsed idle time
+    // before a later readback must not exhaust the host's ordinary watch budget.
+    let mut first = open.clone();
+    first["sleep_ms"] = json!(1250);
+    let host = Host::new(vec![first, step("closed", true, OTHER, Some(MERGE))]);
+    let path = host.root.path().join(".chrono-harness/pr.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["watch_timeout_seconds"] = json!(1);
+    host.write_config(cfg);
+    let (code, completed) =
+        host.run_with_input(&indefinite, format!("{closed}\n").as_bytes(), false);
+    assert_eq!(code, 0, "{completed}");
+    assert_eq!(completed["merge_commit"], MERGE);
+
+    let host = Host::new(Vec::new());
+    let (code, invalid) = host.run(&[
+        "pr-merge-watch",
+        "--pr",
+        "42",
+        "--no-deadline",
+        "--timeout-seconds",
+        "2",
+    ]);
+    assert_eq!(code, 2, "{invalid}");
+    assert!(host.calls().is_empty());
+
     let mut updated = closed;
     updated["action"] = json!("synchronize");
     let host = Host::new(vec![open, step("open", false, OTHER, None)]);
     let (code, result) = host.run_with_input(
-        &["pr-merge-watch", "--pr", "42", "--head-sha", HEAD],
+        &[
+            "pr-merge-watch",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--no-deadline",
+        ],
         format!("{updated}\n").as_bytes(),
         false,
     );

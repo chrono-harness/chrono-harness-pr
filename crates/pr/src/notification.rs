@@ -32,6 +32,19 @@ pub fn poll_timeout(remaining_ns: u128) -> (timeout: Option<i32>)
     Some(((remaining_ns - 1) / 1_000_000 + 1) as i32)
 }
 
+/// POSIX poll accepts -1 for a wait that only file-descriptor events can release.
+pub fn notification_timeout(remaining_ns: Option<u128>) -> (timeout: Option<i32>)
+    ensures
+        remaining_ns.is_none() ==> timeout == Some(-1),
+        remaining_ns.is_some() ==> (timeout.is_none() == (remaining_ns.unwrap() == 0)),
+        remaining_ns.is_some() && timeout.is_some() ==> timeout.unwrap() > 0,
+{
+    match remaining_ns {
+        None => Some(-1),
+        Some(ns) => poll_timeout(ns),
+    }
+}
+
 pub enum FramePart<'a> {
     EndOfStream,
     AboveLimit,
@@ -86,13 +99,13 @@ pub fn frame_part(bytes: &[u8], retained: usize, limit: usize) -> (part: FramePa
 #[cfg(not(verus_keep_ghost))]
 pub(crate) struct Frames {
     input: BufReader<File>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     limit: usize,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Frames {
-    pub(crate) fn stdin(deadline: Instant, limit: usize) -> Result<Self, String> {
+    pub(crate) fn stdin(deadline: Option<Instant>, limit: usize) -> Result<Self, String> {
         let stdin = io::stdin();
         if stdin.is_terminal() {
             return Err("watch requires a GitHub notification stream on stdin".into());
@@ -111,8 +124,12 @@ impl Frames {
     pub(crate) fn next(&mut self, receipt: &mut Value) -> Result<Value, String> {
         let mut frame = Vec::new();
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let Some(millis) = poll_timeout(remaining.as_nanos()) else {
+            let remaining = self.deadline.map(|deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_nanos()
+            });
+            let Some(millis) = notification_timeout(remaining) else {
                 receipt["notification_deadline_reached"] = Value::Bool(true);
                 return Err("completion notification deadline reached".into());
             };

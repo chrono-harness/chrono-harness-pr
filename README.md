@@ -72,7 +72,7 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 `pr-watch --legacy-receipt` 供接受 GitHub 中性或跳过结论的旧调用方选择。它在指定 head 上接受 SUCCESS、NEUTRAL 和 SKIPPED，并复核受保护分支的完整必需集合。观察到其他 head 时继续等候匹配通知，使用原截止时间。收到通知后重新读取 GitHub。关闭的通知输入或交互式终端在仍需等待时返回 69，打开的输入在截止时返回 124。
 
-`pr-merge-watch` 等待指定编号的 PR 实际合并。调用方先连接原始 GitHub 通知流，再启动命令。组件先读取该 PR；已合并时返回 0 并给出 `merge_commit`，关闭未合并返回 1。打开的 PR 即使检查全绿也继续等待。匹配的关闭通知触发 GitHub 回读。给出 `--head-sha` 时，推送更新通知也触发回读，提交不符返回 4。通道关闭、超时或回读失败返回 2，JSON 保留错误原因。
+`pr-merge-watch` 等待指定编号的 PR 实际合并。调用方先连接原始 GitHub 通知流，再启动命令。组件先读取该 PR；已合并时返回 0 并给出 `merge_commit`，关闭未合并返回 1。打开的 PR 即使检查全绿也继续等待。匹配的关闭通知触发 GitHub 回读。给出 `--head-sha` 时，推送更新通知也触发回读，提交不符返回 4。通道关闭、超时或回读失败返回 2，JSON 保留错误原因。需要一直等到合并的入口可以传入 `--no-deadline`。它会等待通知流，直到收到相关事件或通道关闭。每次 GitHub 回读仍使用该宿主的 API 时限。
 
 `pr-watch --until-terminal` 在中间读数仍为 pending 时保留同一通知流和截止时间，继续等下一个匹配事件。已读到终态、head 变化、无法判定的结果或通知失败时返回。缺省模式可在观察到进展后返回。
 
