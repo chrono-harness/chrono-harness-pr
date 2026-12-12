@@ -822,7 +822,10 @@ fn shipped_check_launchers() -> &'static str {
 fn deployed_check_launchers_match_the_replayed_pair() {
     use sha2::{Digest, Sha256};
     assert_eq!(
-        format!("{:x}", Sha256::digest(shipped_check_launchers().as_bytes())),
+        Sha256::digest(shipped_check_launchers().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
         "0fecdc395a18b7609cd73911e66e673917b6053469fdef719fa1060a3404b3d5"
     );
 }
