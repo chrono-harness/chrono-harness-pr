@@ -43,7 +43,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N | --no-deadline]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -123,6 +123,7 @@ struct Args {
     resolve_head: bool,
     watch_receipt: bool,
     until_terminal: bool,
+    no_deadline: bool,
     protected_receipt: bool,
     legacy_receipt: bool,
 }
@@ -154,6 +155,7 @@ impl Args {
             resolve_head: false,
             watch_receipt: false,
             until_terminal: false,
+            no_deadline: false,
             protected_receipt: false,
             legacy_receipt: false,
         };
@@ -183,6 +185,14 @@ impl Args {
                 }
                 result.protected_receipt = true;
                 result.legacy_receipt = flag == "--legacy-receipt";
+                index += 1;
+                continue;
+            }
+            if flag == "--no-deadline" && command == "pr-merge-watch" {
+                if result.no_deadline {
+                    return Err("duplicate --no-deadline".into());
+                }
+                result.no_deadline = true;
                 index += 1;
                 continue;
             }
@@ -267,6 +277,9 @@ impl Args {
             }
         }
         if command == "pr-merge-watch" {
+            if result.no_deadline && result.values.contains_key("--timeout-seconds") {
+                return Err("choose either --no-deadline or --timeout-seconds".into());
+            }
             result.number()?;
             if !result.values.contains_key("--head-sha") {
                 return Ok(result);
@@ -422,6 +435,7 @@ struct Client {
     env: BTreeMap<String, String>,
     started: Instant,
     budget: Duration,
+    no_deadline: bool,
     result: Value,
 }
 
@@ -523,6 +537,7 @@ impl Client {
             env,
             started: Instant::now(),
             budget,
+            no_deadline: args.no_deadline,
             result,
         };
         if let Err(err) = reminders::expire(&client.root) {
@@ -588,7 +603,11 @@ impl Client {
         input: &[u8],
         limit: usize,
     ) -> Result<(Value, usize), String> {
-        let remaining = self.budget.saturating_sub(self.started.elapsed());
+        let remaining = if self.no_deadline {
+            Duration::from_secs(self.config.api_timeout_seconds)
+        } else {
+            self.budget.saturating_sub(self.started.elapsed())
+        };
         if remaining.is_zero() {
             return Err("operation deadline reached; remote result remains unverified".into());
         }
@@ -1261,7 +1280,7 @@ impl Client {
             return Ok(());
         }
         let mut frames = notification::Frames::stdin(
-            self.started + self.budget,
+            (!args.no_deadline).then(|| self.started + self.budget),
             self.config.output_limit_bytes,
         )?;
         let mut readbacks = 0u64;
@@ -1326,7 +1345,7 @@ impl Client {
             return Ok(());
         }
         let mut frames = notification::Frames::stdin(
-            self.started + self.budget,
+            Some(self.started + self.budget),
             self.config.output_limit_bytes,
         )?;
         let mut seen_events = Vec::new();
