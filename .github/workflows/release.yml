@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the release verifier
-        uses: jdx/mise-action@v5.5.0
+        uses: jdx/mise-action@v5.6.0
         with:
           version: 2026.11.12
           working_directory: .github/release
@@ -64,7 +64,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install the release verifier
-        uses: jdx/mise-action@v5.5.0
+        uses: jdx/mise-action@v5.6.0
         with:
           version: 2026.11.12
           working_directory: .github/release
@@ -120,7 +120,7 @@ jobs:
           artifact-ids: ${{ fromJSON(needs.build.outputs.linux).id }},${{ fromJSON(needs.build.outputs.macos).id }}
           merge-multiple: true
       - name: Install the release verifier
-        uses: jdx/mise-action@v5.5.0
+        uses: jdx/mise-action@v5.6.0
         with:
           version: 2026.11.12
           working_directory: .github/release
