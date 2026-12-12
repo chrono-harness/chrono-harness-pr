@@ -17,23 +17,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 5
       - name: Build the native command and exercise its Rust command mocks
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.95.0 --profile minimal --no-self-update
-          cargo +1.95.0 test --locked --manifest-path crates/pr/Cargo.toml --test development_commands
+          unset RUSTUP_TOOLCHAIN
+          cargo test --locked --manifest-path crates/pr/Cargo.toml --test development_commands
           export CARGO_TARGET_DIR="$RUNNER_TEMP/build-development-command"
-          cargo +1.95.0 build --locked --release --manifest-path crates/pr/Cargo.toml --features development-check --bin chrono-pr-development-check
+          cargo build --locked --release --manifest-path crates/pr/Cargo.toml --features development-check --bin chrono-pr-development-check
           mkdir -p .chrono-harness/check
           cp "$CARGO_TARGET_DIR/release/chrono-pr-development-check" ".chrono-harness/check/chrono-pr-development-check-${{ matrix.asset }}"
           chmod +x ".chrono-harness/check/chrono-pr-development-check-${{ matrix.asset }}"
           shasum -a 256 ".chrono-harness/check/chrono-pr-development-check-${{ matrix.asset }}" > .chrono-harness/check/SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: Replay the two retained Bash commands against the built release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUSTUP_TOOLCHAIN
+          cargo test --locked --manifest-path crates/pr/Cargo.toml --test development_commands --no-run --message-format=json > "$RUNNER_TEMP/mock.jsonl"
+          mock=$(jq -r 'select(.target.name=="development_commands" and .executable!=null) | .executable' "$RUNNER_TEMP/mock.jsonl")
+          test -x "$mock"
+          mkdir -p "$RUNNER_TEMP/original/.chrono-harness"
+          git show bebdc8ef12205a249155d50b5a641a7f5411f620:check.sh > "$RUNNER_TEMP/original/check.sh"
+          git show bebdc8ef12205a249155d50b5a641a7f5411f620:.chrono-harness/native-check.sh > "$RUNNER_TEMP/original/.chrono-harness/native-check.sh"
+          rustc --edition=2024 fixture/239/replay.rs -o "$RUNNER_TEMP/replay"
+          "$RUNNER_TEMP/replay" "$PWD" "$RUNNER_TEMP/original" "$mock" "$RUNNER_TEMP/working-checks" > .chrono-harness/check/replay.stdout 2> .chrono-harness/check/replay.stderr
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: development-check-${{ matrix.asset }}
           path: |
             .chrono-harness/check/chrono-pr-development-check-${{ matrix.asset }}
             .chrono-harness/check/SHA256SUMS
+            .chrono-harness/check/replay.*
           include-hidden-files: true
           retention-days: 2
