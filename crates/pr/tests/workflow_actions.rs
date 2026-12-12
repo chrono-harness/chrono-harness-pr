@@ -10,7 +10,7 @@ verus! {
 fn deployed_roadmap_script() -> (text: &'static str) { include_str!("../../../.github/roadmap.cjs") }
 fn deployed_roadmap() -> (text: &'static str) { include_str!("../../../.github/workflows/issue-roadmap.yml") }
 fn deployed_installer() -> (text: &'static str) { concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json")) }
-fn deployed_ci_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/ci/install.sh") }
+fn deployed_ci_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/ci/component.json") }
 fn deployed_release() -> (text: &'static str) { include_str!("../../../.github/workflows/release.yml") }
 
 spec fn is_hex(c: u8) -> bool { (48 <= c <= 57) || (97 <= c <= 102) }
@@ -145,10 +145,11 @@ mod native {
 
     #[test]
     fn hosted_bootstrap_requests_its_pinned_assets_with_a_fresh_redirect() {
-        let source = deployed_ci_installer();
-        assert!(source.contains("?request=$request"));
-        assert!(source.contains(r#".config/mise/conf.d/chrono-harness.toml > "$stage/mise.toml""#));
-        assert!(source.contains(r#""$manager" -C "$mise_dir" install "http:$tool""#));
+        let install: serde_json::Value = serde_json::from_str(deployed_ci_installer()).unwrap();
+        assert_eq!(install["recipe"], ".config/mise/conf.d/chrono-harness.toml");
+        assert!(install.get("filter").is_none());
+        assert_eq!(install["system_binutils"]["version"], "2.42-4ubuntu2.11");
+        assert!(install["rustc_binding"].is_object());
     }
 
     #[test]
