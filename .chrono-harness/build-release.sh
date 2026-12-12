@@ -12,4 +12,4 @@ case $script in
     */*) directory=${script%/*} ;;
     *) directory=. ;;
 esac
-exec "$directory/../.github/release/python/$native/build-release" "$0" crates/pr/Cargo.toml chrono-pr "$platform" "$destination"
+exec "$directory/../.github/release/python/$native/build-release" "$0" crates/pr/Cargo.toml chrono-pr "$platform" "$destination" "${BASH_VERSINFO[0]}"
