@@ -2800,3 +2800,91 @@ fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
     assert_eq!(call, json!({"args": args, "stdin": ""}));
     assert!(!cwd.join("delivered.jsonl").exists());
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_observes_the_merge_independently_of_checks() {
+    const MERGE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    let step = |state: &str, merged: bool, head: &str, merge_commit: Option<&str>| {
+        let pr = json!({"number":42, "state":state, "merged":merged, "head":{"sha":head},
+            "base":{"repo":{"full_name":"example/host"}, "ref":"integration/topic"},
+            "merge_commit_sha":merge_commit});
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":pr.to_string()})
+    };
+    let open = step("open", false, HEAD, Some(OTHER));
+    let merged = step("closed", true, OTHER, Some(MERGE));
+    let closed = json!({"action":"closed", "repository":{"full_name":"example/host"},
+        "pull_request":{"number":42,"head":{"sha":OTHER},"updated_at":"2026-12-12T03:00:00Z"}});
+    let mut unrelated = closed.clone();
+    unrelated["pull_request"]["number"] = json!(43);
+    let mut second = closed.clone();
+    second["pull_request"]["updated_at"] = json!("2026-12-12T03:02:00Z");
+    let events = format!("{unrelated}\n{closed}\n{closed}\n{second}\n");
+    let args = ["pr-merge-watch", "--pr", "42"];
+    // The first closure predates the canonical reopen. A later close settles the same number.
+    let host = Host::new(vec![open.clone(), open.clone(), merged.clone()]);
+    let (code, result) = host.run_with_input(&args, events.as_bytes(), false);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["pr_state"], "MERGED");
+    assert_eq!(result["merge_commit"], MERGE);
+    assert_eq!(result["notification_readbacks"], 2);
+    assert_eq!(host.calls().len(), 3);
+
+    for (response, exit) in [
+        (merged, 0),
+        (step("closed", false, HEAD, None), 1),
+        (step("open", true, HEAD, None), 2),
+        (step("closed", true, HEAD, None), 2),
+    ] {
+        let host = Host::new(vec![response]);
+        let (code, result) = host.run_with_input(&args, b"", false);
+        assert_eq!(code, exit, "{result}");
+        assert_eq!(host.calls().len(), 1);
+    }
+    let host = Host::new(vec![open.clone()]);
+    let (code, result) = host.run_with_input(&args, b"", false);
+    assert_eq!(code, 2, "{result}");
+    assert_eq!(result["pr_state"], "OPEN");
+    assert!(result["merge_commit"].is_null());
+    assert!(result["error"].is_string());
+
+    for (field, value) in [
+        ("/number", json!(43)),
+        ("/base/repo/full_name", json!("example/other")),
+    ] {
+        let mut response = open.clone();
+        let mut pr: Value = serde_json::from_str(response["stdout"].as_str().unwrap()).unwrap();
+        *pr.pointer_mut(field).unwrap() = value;
+        response["stdout"] = json!(pr.to_string());
+        let host = Host::new(vec![response]);
+        let (code, result) = host.run(&args);
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(
+            result["error"],
+            "unexpected repository or pull request number"
+        );
+        assert_eq!(host.calls().len(), 1);
+    }
+
+    let host = Host::new(vec![open.clone()]);
+    let (code, result) = host.run_with_input(
+        &["pr-merge-watch", "--pr", "42", "--timeout-seconds", "1"],
+        b"",
+        true,
+    );
+    assert_eq!(code, 2, "{result}");
+    assert_eq!(result["notification_deadline_reached"], true, "{result}");
+    assert_eq!(host.calls().len(), 1);
+
+    let mut updated = closed;
+    updated["action"] = json!("synchronize");
+    let host = Host::new(vec![open, step("open", false, OTHER, None)]);
+    let (code, result) = host.run_with_input(
+        &["pr-merge-watch", "--pr", "42", "--head-sha", HEAD],
+        format!("{updated}\n").as_bytes(),
+        false,
+    );
+    assert_eq!(code, 4, "{result}");
+    assert_eq!(result["observed_head"], OTHER);
+    assert_eq!(result["notification_readbacks"], 1);
+}

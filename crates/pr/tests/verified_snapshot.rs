@@ -568,6 +568,28 @@ fn conflicting_base_change_keeps_failure_exit() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn waiting_for_a_merge_observes_open_closed_merged_and_replaced_heads() {
+    let pending = policy::merge_observation(false, true, false);
+    let closed = policy::merge_observation(false, false, false);
+    let merged = policy::merge_observation(false, false, true);
+    let stale = policy::merge_observation(true, false, true);
+    proof {
+        reveal_strlit("opened"); reveal_strlit("existing"); reveal_strlit("passed");
+        reveal_strlit("failed"); reveal_strlit("closed"); reveal_strlit("conflict");
+        reveal_strlit("pending"); reveal_strlit("changed"); reveal_strlit("stale");
+        assert("opened"@[0] == 'o'); assert("existing"@[0] == 'e');
+        assert("passed"@[1] == 'a'); assert("pending"@[1] == 'e');
+        assert("closed"@[1] == 'l'); assert("changed"@[1] == 'h');
+        assert("conflict"@[1] == 'o'); assert("failed"@[0] == 'f');
+        assert("stale"@[0] == 's');
+    }
+    expect_snapshot_true(policy::outcome_exit(pending) == 3);
+    expect_snapshot_true(policy::outcome_exit(closed) == 1);
+    expect_snapshot_true(policy::outcome_exit(merged) == 0);
+    expect_snapshot_true(policy::outcome_exit(stale) == 4);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn reminders_end_at_the_recorded_second() {
     let deadline = policy::reminder_deadline(1_000);
     expect_snapshot_true(matches!(deadline, Some(2_593_000)));
