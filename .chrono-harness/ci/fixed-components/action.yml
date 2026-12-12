@@ -6,7 +6,7 @@ runs:
     - id: component-host-bootstrap
       uses: chrono-harness/chrono-harness-host-bootstrap@63501f83d800d87011ca97843e555c857c521696
     - id: component-runner
-      uses: chrono-harness/chrono-harness-runner@ca7b2881070b58c340aca6c7fd6575d0ddbcaf5d
+      uses: chrono-harness/chrono-harness-runner@641224cb6cc2f62c658ab798fac76936e3086e9f
     - id: component-worktree
       uses: chrono-harness/chrono-harness-worktree@6196529be12740d1e2fc6c3ed2ae3f4b5d0ca55f
     - id: component-diagnostics
