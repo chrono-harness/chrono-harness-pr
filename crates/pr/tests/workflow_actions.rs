@@ -163,7 +163,7 @@ mod native {
         };
         assert_eq!(
             digest(deployed_installer()),
-            "e088ba078dcfb22bc7119be8c066721473e272e678fd5672989ae6aeb4d34a8e"
+            "5b5c9dd6030c10b3767ea0015512bb71682b82c364a627013a121d6f65257a99"
         );
         assert_eq!(
             digest(deployed_roadmap_script()),
