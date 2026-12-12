@@ -1,0 +1,23 @@
+[package]
+name = "chrono-pr-release-commands"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "pr_release"
+crate-type = ["cdylib"]
+
+[dependencies]
+release_diagnostics = { package = "copier-release-diagnostics", git = "https://github.com/chrono-harness/chrono-harness-copier.git", rev = "954794fe458caf27521fbaf27a2ecfefabc226ff" }
+tempfile = "3"
+chrono-host-release = { git = "https://github.com/chrono-harness/chrono-harness-host-release.git", rev = "044fa8c3bab661a9b68908ff6c8a93964b1b431e" }
+pyo3 = { version = "=0.25.1", features = ["abi3-py39", "extension-module"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[build-dependencies]
+pyo3-build-config = "=0.25.1"
+
+[profile.release]
+lto = "thin"
+strip = true
