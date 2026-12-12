@@ -1,4 +1,4 @@
-name: Compare the original release commands and verify the distributed native launchers
+name: Accept the four original commands from the published chrono-pr source
 on:
   push:
     branches: [fixture/221-release-commands]
@@ -14,6 +14,8 @@ jobs:
           - {os: macos-15, host: darwin-arm64, lib: dylib}
     runs-on: ${{ matrix.os }}
     env:
+      ACCEPTED_TAG: v0.1.32-alpha.386
+      ACCEPTED_SOURCE: 55831a8cbeef09334da560147763929041c48f94
       HOST: ${{ matrix.host }}
       LIB: ${{ matrix.lib }}
     steps:
@@ -26,6 +28,30 @@ jobs:
           version: 2026.11.12
           install: false
           cache: false
+      - name: Download the published source and verify the release binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          released="$RUNNER_TEMP/shipped"
+          mkdir -p "$released"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse "$ACCEPTED_TAG^{commit}")" = "$ACCEPTED_SOURCE"
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$ACCEPTED_TAG" > source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1 -C "$released"
+          case $HOST in darwin-arm64) suffix=macos-aarch64 ;; linux-x86_64) suffix=linux-x86_64 ;; esac
+          asset=chrono-pr-$suffix
+          gh release download "$ACCEPTED_TAG" -R "$GITHUB_REPOSITORY" -p "$asset" -p SHA256SUMS
+          awk -v asset="$asset" '$2==asset { print; found=1 } END { if(!found) exit 1 }' SHA256SUMS > expected
+          shasum -a 256 -c expected
+          chmod 755 "$asset"
+          "./$asset" --help > product-help
+          test -s product-help
+          for name in pr_release.abi3.so build-release; do
+            git -C "$GITHUB_WORKSPACE" show "$ACCEPTED_SOURCE:.github/release/python/$HOST/$name" | cmp - "$released/.github/release/python/$HOST/$name"
+          done
+          shasum -a 256 "$asset" "$released/.github/release/python/$HOST/"{pr_release.abi3.so,build-release} > shipped-digests
       - name: Prove when the original callers consume subprocess output
         shell: bash
         run: |
@@ -33,24 +59,16 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --no-self-update
           mise trust
           mise install http:verus
-          mise exec -- verus --no-cheating --no-external-by-default --crate-type lib --cfg verus_keep_ghost fixture/221/native/src/policy.rs -o "$RUNNER_TEMP/release-policy.rlib" > "$RUNNER_TEMP/proof.stdout"
-      - name: Compile the fixed Rust release sources
+          mise exec -- verus --no-cheating --no-external-by-default --crate-type lib --cfg verus_keep_ghost "$RUNNER_TEMP/shipped/.github/release/native/src/policy.rs" -o "$RUNNER_TEMP/release-policy.rlib" > "$RUNNER_TEMP/proof.stdout"
+      - name: Compile the isolated HTTP substitute from Rust
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install 1.99.1 --profile minimal --no-self-update
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo +1.99.1 build --locked --release --manifest-path fixture/221/native/Cargo.toml
           CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo +1.99.1 build --release --locked --manifest-path fixture/221/http-mock/Cargo.toml
           mkdir -p "$RUNNER_TEMP/http-mock"
           cp "$RUNNER_TEMP/target/release/librelease_http_mock.$LIB" "$RUNNER_TEMP/http-mock/release_http_mock.abi3.so"
           echo 'import release_http_mock' > "$RUNNER_TEMP/http-mock/sitecustomize.py"
-          asset="$RUNNER_TEMP/release-assets"
-          mkdir -p "$asset" ".github/release/python/$HOST"
-          cp "$RUNNER_TEMP/target/release/libpr_release.$LIB" "$asset/pr_release.abi3.so"
-          cp "$RUNNER_TEMP/target/release/build-release" "$asset/"
-          cp "$asset/pr_release.abi3.so" "$asset/build-release" ".github/release/python/$HOST/"
-          cp fixture/221/{plan.py,publish.py,test_plan.py,diagnostic-sources.json} .github/release/
-          cp fixture/221/build-release.sh .chrono-harness/build-release.sh
       - name: Exercise the four original commands with controlled external processes
         shell: bash
         run: |
@@ -62,16 +80,17 @@ jobs:
             git show 528ff1386ae7d17e889af27ec4f3c464df23da68^:.github/release/$name.py > "$suite/old/.github/release/$name.py"
           done
           git show b114bff8871b11f66a667d45ed4bfd38d445f6b2^:.chrono-harness/build-release.sh > "$suite/old/.chrono-harness/build-release.sh"
-          cp -R .github/release/. "$suite/new/.github/release"
-          cp .chrono-harness/build-release.sh "$suite/new/.chrono-harness/"
-          "$RUNNER_TEMP/replay" "$(command -v python3)" "$suite" "$PWD" "$RUNNER_TEMP/http-mock" > "$RUNNER_TEMP/results"
+          cp -R "$RUNNER_TEMP/shipped/.github/release/." "$suite/new/.github/release"
+          cp "$RUNNER_TEMP/shipped/.chrono-harness/build-release.sh" "$suite/new/.chrono-harness/"
+          "$RUNNER_TEMP/replay" "$(command -v python3)" "$suite" "$RUNNER_TEMP/shipped" "$RUNNER_TEMP/http-mock" > "$RUNNER_TEMP/results"
           cat "$RUNNER_TEMP/results"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: release-commands-${{ matrix.host }}
+          name: shipped-release-commands-${{ matrix.host }}
           path: |
-            ${{ runner.temp }}/release-assets/
+            ${{ runner.temp }}/shipped-digests
+            ${{ runner.temp }}/product-help
             ${{ runner.temp }}/results
             ${{ runner.temp }}/proof.stdout
           if-no-files-found: error
