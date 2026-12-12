@@ -144,7 +144,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           repository: chrono-harness/chrono-harness-copier
-          ref: feacacf9d405d476299c1040529a9ad19dccd904
+          ref: a826da1d5f493d4c52d7f12702efcf2b01c7a97e
           path: copier-action-template
           persist-credentials: false
       - name: Publish the stable install action for Dependabot
