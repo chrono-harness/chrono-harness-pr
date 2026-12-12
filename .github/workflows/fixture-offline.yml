@@ -25,7 +25,7 @@ jobs:
           cd "$RUNNER_TEMP"
           mkdir installed distribution empty
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "chrono-pr-$PLATFORM" -p SHA256SUMS -D installed
-          (cd installed && rg "  chrono-pr-$PLATFORM$" SHA256SUMS | shasum -a 256 -c -)
+          (cd installed && grep "  chrono-pr-$PLATFORM$" SHA256SUMS | shasum -a 256 -c -)
           chmod +x "installed/chrono-pr-$PLATFORM"
           gh api "repos/$GITHUB_REPOSITORY/tarball/$TAG" > source.tar.gz
           python3 - <<'PY'
