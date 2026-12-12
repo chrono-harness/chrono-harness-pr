@@ -7,6 +7,7 @@ description = "Head-bound pull request operations for AI callers"
 
 [features]
 test-gh = []
+development-check = []
 
 [dev-dependencies]
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
@@ -49,3 +50,15 @@ opt-level = 1
 [[example]]
 name = "contribution-queue-contract"
 path = "tests/contribution_queue_contract/contract.rs"
+
+[[test]]
+name = "development_commands"
+path = "tests/development_commands.rs"
+harness = false
+
+[[bin]]
+name = "chrono-pr-development-check"
+path = "src/bin/development-check.rs"
+required-features = ["development-check"]
+test = false
+bench = false
