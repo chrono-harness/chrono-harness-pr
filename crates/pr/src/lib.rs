@@ -39,7 +39,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -130,7 +130,15 @@ impl Args {
             .map(|s| s.to_str().ok_or("arguments must be UTF-8"))
             .collect::<Result<Vec<_>, _>>()?;
         let command = *raw.first().ok_or("missing command; use --help")?;
-        if !["pr-open", "pr-status", "pr-watch", "run-watch"].contains(&command) {
+        if ![
+            "pr-open",
+            "pr-status",
+            "pr-watch",
+            "pr-merge-watch",
+            "run-watch",
+        ]
+        .contains(&command)
+        {
             return Err("unknown command; use --help".into());
         }
         let mut result = Self {
@@ -148,7 +156,8 @@ impl Args {
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
-            if flag == "--allow-conflict" && command != "run-watch" {
+            if flag == "--allow-conflict" && matches!(command, "pr-open" | "pr-status" | "pr-watch")
+            {
                 if result.allow_conflict {
                     return Err("duplicate --allow-conflict".into());
                 }
@@ -199,6 +208,8 @@ impl Args {
             let common = ["--host-root", "--config", "--head-sha"];
             let specific = if command == "run-watch" {
                 &["--run"][..]
+            } else if command == "pr-merge-watch" {
+                &["--pr", "--repository", "--timeout-seconds"][..]
             } else if command == "pr-status" {
                 &["--pr", "--base"][..]
             } else if command == "pr-open" {
@@ -247,6 +258,12 @@ impl Args {
         }
         if command == "run-watch" {
             result.run_id()?;
+            if !result.values.contains_key("--head-sha") {
+                return Ok(result);
+            }
+        }
+        if command == "pr-merge-watch" {
+            result.number()?;
             if !result.values.contains_key("--head-sha") {
                 return Ok(result);
             }
@@ -432,7 +449,10 @@ impl Client {
         let config_bytes = read_bounded(&path, 1048576)?;
         let mut config: Config =
             serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
-        if matches!(args.command.as_str(), "pr-open" | "pr-watch") {
+        if matches!(
+            args.command.as_str(),
+            "pr-open" | "pr-watch" | "pr-merge-watch"
+        ) {
             if let Some(repository) = args.values.get("--repository") {
                 config.repository = repository.clone();
             }
@@ -483,7 +503,10 @@ impl Client {
         let executable = which::which_in(&config.gh, env.get("PATH"), &root)
             .map_err(|e| format!("cannot resolve {}: {e}", config.gh))?;
         let budget = Duration::from_secs(
-            if matches!(args.command.as_str(), "pr-watch" | "run-watch") {
+            if matches!(
+                args.command.as_str(),
+                "pr-watch" | "pr-merge-watch" | "run-watch"
+            ) {
                 config.watch_timeout_seconds
             } else {
                 config.api_timeout_seconds.saturating_mul(4)
@@ -1183,7 +1206,101 @@ impl Client {
         }
     }
 
+    fn read_merge(&mut self, number: u64, expected: Option<&str>) -> Result<bool, String> {
+        let repository = self.config.repository.clone();
+        let endpoint = format!("repos/{repository}/pulls/{number}");
+        let pr = self.call(vec!["api".into(), endpoint], &[])?;
+        if pr["number"].as_u64() != Some(number)
+            || snapshot::field(&pr, "/base/repo/full_name")? != repository
+        {
+            return Err("unexpected repository or pull request number".into());
+        }
+        let head = snapshot::field(&pr, "/head/sha")?;
+        if !snapshot::sha(head) {
+            return Err("invalid observed head".into());
+        }
+        let base = snapshot::field(&pr, "/base/ref")?;
+        let state = snapshot::field(&pr, "/state")?;
+        let merged = pr["merged"].as_bool().ok_or("missing merged flag")?;
+        let reported = match (state, merged) {
+            ("open", false) => "OPEN",
+            ("closed", false) => "CLOSED",
+            ("closed", true) => "MERGED",
+            _ => return Err("inconsistent pull request merge state".into()),
+        };
+        let commit = if merged {
+            let oid = snapshot::field(&pr, "/merge_commit_sha")?;
+            if !snapshot::sha(oid) {
+                return Err("invalid pull request merge commit".into());
+            }
+            Some(oid)
+        } else {
+            None
+        };
+        let outcome = verified_snapshot::merge_observation(
+            expected.is_some_and(|sha| sha != head),
+            state == "open",
+            merged,
+        );
+        self.result["pr_state"] = json!(reported);
+        self.result["base"] = json!(base);
+        self.result["observed_head"] = json!(head);
+        self.result["merge_commit"] = json!(commit);
+        self.result["outcome"] = json!(outcome);
+        Ok(outcome == "pending")
+    }
+
+    fn watch_merge(&mut self, args: &Args) -> Result<(), String> {
+        let number = args.number()?;
+        let expected = args.values.get("--head-sha").map(String::as_str);
+        if !self.read_merge(number, expected)? {
+            return Ok(());
+        }
+        let mut frames = notification::Frames::stdin(
+            self.started + self.budget,
+            self.config.output_limit_bytes,
+        )?;
+        let mut readbacks = 0u64;
+        let mut seen = Vec::new();
+        loop {
+            let event = frames.next(&mut self.result)?;
+            if event
+                .pointer("/repository/full_name")
+                .and_then(Value::as_str)
+                != Some(&self.config.repository)
+                || event
+                    .pointer("/pull_request/number")
+                    .and_then(Value::as_u64)
+                    != Some(number)
+            {
+                continue;
+            }
+            let action = event["action"].as_str();
+            if action != Some("closed") && !(expected.is_some() && action == Some("synchronize")) {
+                continue;
+            }
+            let key = json!([
+                action,
+                event.pointer("/pull_request/head/sha"),
+                event.pointer("/pull_request/updated_at"),
+                event.get("after")
+            ]);
+            if !verified_snapshot::remember_pr_event(&mut seen, key.to_string()) {
+                continue;
+            }
+            readbacks += 1;
+            self.result["notification_readbacks"] = json!(readbacks);
+            self.result["receipts"].as_array_mut().unwrap().truncate(1);
+            if !self.read_merge(number, expected)? {
+                return Ok(());
+            }
+        }
+    }
+
     fn execute(&mut self, args: &Args) -> Result<(), String> {
+        if args.command == "pr-merge-watch" {
+            return self.watch_merge(args);
+        }
         if args.command == "run-watch" {
             return run_watch::watch(
                 self,

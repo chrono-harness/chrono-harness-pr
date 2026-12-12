@@ -431,6 +431,14 @@ pub fn report_base_change(state: &str, previous_head: &str, next_head: &str,
         && !same_text(outcome, "conflict") && !same_text(outcome, "failed")
 }
 
+/// An open pull request remains pending until GitHub reports its merge.
+pub fn merge_observation(stale: bool, open: bool, merged: bool) -> (outcome: &'static str)
+    ensures outcome@ == (if stale { "stale"@ } else if open { "pending"@ }
+        else if merged { "passed"@ } else { "closed"@ }),
+{
+    if stale { "stale" } else if open { "pending" } else if merged { "passed" } else { "closed" }
+}
+
 pub fn outcome_exit(outcome: &str) -> (code: u8)
     ensures code == (if outcome@ == "opened"@ || outcome@ == "existing"@ || outcome@ == "passed"@ { 0u8 }
         else if outcome@ == "failed"@ || outcome@ == "closed"@ || outcome@ == "conflict"@ { 1 }

@@ -78,7 +78,8 @@
       "title": "区分打开 PR 与完成交付",
       "behavior": "pr-open 回读成功只确认指定仓库、head 与 base 的 PR 已打开。后续检查、合并、落地和发布由各自的真实观察确认。",
       "acceptance": [
-        "成功打开一个仍活跃的 PR 后，输出包含 PR 身份和打开结果。调用方仍能查询其未完成状态。"
+        "成功打开一个仍活跃的 PR 后，输出包含 PR 身份和打开结果。调用方仍能查询其未完成状态。",
+        "pr-merge-watch 以仓库与 PR 编号读回合并状态。打开时等待调用方已接通的通知流；收到对应关闭事件后读回真实合并提交，关闭未合并和固定 head 变化分别退出 1 和 4。"
       ],
       "requires": [
         "pr/requery-and-reminder-size",
@@ -87,7 +88,8 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/223"
       ]
     },
     {

@@ -24,6 +24,7 @@
 ```
 
 ```sh
+chrono-pr pr-merge-watch --pr 42 [--head-sha "$head_sha"] < completion.jsonl
 chrono-pr pr-reminders
 chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --body-file body.md
 chrono-pr pr-open --head my-branch --resolve-head --message-file message.md
@@ -71,6 +72,8 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 `pr-watch --legacy-receipt` 供接受 GitHub 中性或跳过结论的旧调用方选择。它在指定 head 上接受 SUCCESS、NEUTRAL 和 SKIPPED，并复核受保护分支的完整必需集合。观察到其他 head 时继续等候匹配通知，使用原截止时间。收到通知后重新读取 GitHub。关闭的通知输入或交互式终端在仍需等待时返回 69，打开的输入在截止时返回 124。
 
+`pr-merge-watch` 等待指定编号的 PR 实际合并。调用方先连接原始 GitHub 通知流，再启动命令。组件先读取该 PR；已合并时返回 0 并给出 `merge_commit`，关闭未合并返回 1。打开的 PR 即使检查全绿也继续等待。匹配的关闭通知触发 GitHub 回读。给出 `--head-sha` 时，推送更新通知也触发回读，提交不符返回 4。通道关闭、超时或回读失败返回 2，JSON 保留错误原因。
+
 `pr-watch --until-terminal` 在中间读数仍为 pending 时保留同一通知流和截止时间，继续等下一个匹配事件。已读到终态、head 变化、无法判定的结果或通知失败时返回。缺省模式可在观察到进展后返回。
 
 旧预览版 v0.1.0-alpha.1 使用 v2 配置与操作账本。升级时将配置改为 v3，删除 `state_directory`、`state_producer`，重新查询指定 PR。旧预览版及其原校验文件仍可从对应标签取得。
@@ -109,13 +112,15 @@ cargo build --locked --manifest-path crates/pr/Cargo.toml --example contribution
 /absolute/path/to/target/debug/examples/contribution-queue-contract /absolute/path/to/chrono-pr
 ```
 
-贡献队列的离线验收也支持原有 Python 命令。把本提交的 `crates/pr/tests/contribution_queue_contract/contract.py` 和相邻的 `historical.json` 放在同一目录，从任意工作目录运行。被测程序单独安装，传入其绝对路径。Linux x86_64 和 macOS arm64 的验收器随启动器分发，离线机器只需 Python 3 和能执行临时文件的目录。
+贡献队列的离线验收也支持原有 Python 命令。把本提交的 `crates/pr/tests/contribution_queue_contract/contract.py` 和相邻的 `historical.json` 放在同一目录，从任意工作目录运行。被测程序单独安装，传入其绝对路径。Linux x86_64 和 macOS arm64 的验收器随启动器分发，离线机器使用 CPython 3.7 或更新版本，并需要能执行临时文件的目录。
 
 ```sh
 python3 -I -B /absolute/path/to/contract.py /absolute/path/to/chrono-pr
 ```
 
-`contract.py` 是标准 Python zipapp。`launcher/__main__.py` 是可读的启动源码，负责参数、选择平台和临时目录。归档内的两个原生程序来自 [`v0.1.31-alpha.335`](https://github.com/chrono-harness/chrono-harness-pr/releases/tag/v0.1.31-alpha.335)，按该发行的 `SHA256SUMS` 核对。Rust 验收器使用调用方相邻的历史样本，逐场景输出结果，完成 75 个场景后退出 0。旧驱动的 `contract.py --mock-gh ...` 也由同一 Rust 程序执行。它从当前目录读取 `tape.json`，先追加 `calls.jsonl`，成功送出响应后追加 `delivered.jsonl`。重新打包时，将已核对摘要的两个发行文件和 `launcher/__main__.py` 平放在同一暂存目录，再运行 `python3 -m zipapp --compress STAGE -o contract.py`。
+`contract.py` 是标准 Python zipapp。`launcher/__main__.py` 是可读的启动源码，按解释器平台加载 Rust 扩展。在没有对应原生扩展的平台上，启动器保留原参数诊断和平台错误。归档内的两个原生程序来自 [`v0.1.31-alpha.335`](https://github.com/chrono-harness/chrono-harness-pr/releases/tag/v0.1.31-alpha.335)，按该发行的 `SHA256SUMS` 核对。Rust 验收器使用调用方相邻的历史样本，逐场景输出结果，完成 75 个场景后退出 0。旧驱动的 `contract.py --mock-gh ...` 也由同一 Rust 程序执行。它从当前目录读取 `tape.json`，先追加 `calls.jsonl`，成功送出响应后追加 `delivered.jsonl`。启动脚本先核对对应平台解释器扩展的 SHA-256，再加载使用 CPython 稳定 ABI 的 Rust 程序。Rust 调用当前解释器的 argparse、zipfile、subprocess 和异常 API，先核对离线验证器摘要，再传递实参并处理收据。Verus 验证实际使用的模式、平台、摘要比较、收据选择、异常类型与原因链、退出码。
+
+两平台分别使用 `cargo build --release --locked --manifest-path crates/pr/tests/contribution_queue_contract/launcher/Cargo.toml` 构建解释器扩展。将产物分别命名为 `launcher-macos-aarch64.abi3.so`、`launcher-linux-x86_64.abi3.so`，把各自 SHA-256 写入可读的 `launcher/__main__.py`。将两个扩展、两个已核对摘要的原生验证器和 `__main__.py` 平放在同一暂存目录，运行 `python3 -m zipapp --compress STAGE -o contract.py`。
 
 ## 预览和正式发布
 
