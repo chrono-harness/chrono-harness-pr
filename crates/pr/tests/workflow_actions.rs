@@ -9,7 +9,7 @@ use vstd::prelude::*;
 verus! {
 fn deployed_roadmap_script() -> (text: &'static str) { include_str!("../../../.github/roadmap.cjs") }
 fn deployed_roadmap() -> (text: &'static str) { include_str!("../../../.github/workflows/issue-roadmap.yml") }
-fn deployed_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/install-tools.sh") }
+fn deployed_installer() -> (text: &'static str) { concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json")) }
 fn deployed_ci_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/ci/install.sh") }
 fn deployed_release() -> (text: &'static str) { include_str!("../../../.github/workflows/release.yml") }
 
@@ -152,7 +152,7 @@ mod native {
     }
 
     #[test]
-    fn installer_and_roadmap_script_match_the_published_render() {
+    fn installation_request_and_roadmap_script_match_the_host_selection() {
         use sha2::{Digest, Sha256};
 
         let digest = |source: &str| {
@@ -163,7 +163,7 @@ mod native {
         };
         assert_eq!(
             digest(deployed_installer()),
-            "5b5c9dd6030c10b3767ea0015512bb71682b82c364a627013a121d6f65257a99"
+            "cfd6f7f6a9bc8d87f4520f49779dc62a60161a2f9a833c47cc83b6991a4d0866"
         );
         assert_eq!(
             digest(deployed_roadmap_script()),
