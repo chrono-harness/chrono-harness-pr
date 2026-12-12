@@ -1,4 +1,6 @@
 mod external_judge;
+mod policy;
+mod publication_commands;
 
 use chrono_host_release::publication::{Commands, Reply};
 use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
@@ -165,7 +167,10 @@ fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult
     let result = if plan {
         template_plan::host::run_script(&mut external_judge::ExternalJudge(py))
     } else {
-        template_publish::host::run_mode(true)
+        template_publish::host::run_original(
+            &mut publication_commands::PublicationCommands::new(py),
+            &mut external_judge::ExternalJudge(py),
+        )
     };
     if result.is_ok() {
         return Ok(0);

@@ -32,10 +32,18 @@ fn controlled(name: &str, args: &[String]) {
                 Some("template-promotion-v1") if input.contains("\"kind\": \"event\"") => print!("\"dev\""),
                 Some("template-promotion-v1") if input.contains("\"kind\": \"contains\"") => (),
                 Some("template-promotion-v1") => print!("false"),
-                Some("template-run-v1") => (),
+                Some("template-run-v1" | "template-release-v1") => (),
+                Some("template-publication-v1") if input.contains("\"kind\": \"state\"") => {
+                    if std::path::Path::new(&env::var("REPLAY_STAGE").unwrap()).is_file() {
+                        print!("{{\"action\":\"resume\",\"missing\":[]}}")
+                    } else { print!("{{\"action\":\"create\",\"create_tag\":true}}") }
+                }
+                Some("template-publication-v1") => (),
                 _ => panic!("unexpected judge {args:?}"),
             }
         }
+        "gh" if args[1].contains("/contents/") && env::var("REPLAY_CASE").unwrap_or_default().starts_with("publish-http") =>
+            print!("{{\"content\":\"eyJraW5kIjoiY29waWVyIn0=\"}}"),
         "gh" if args[1].contains("/contents/") => print!("{{\"content\":\"eyJraW5kIjoiYmluYXJ5IiwidmVyc2lvbiI6IjEuMi4zIiwiY2hlY2siOnsiZmlsZSI6ImNoZWNrLnltbCJ9fQ==\"}}"),
         "gh" if args[1].contains("/compare/") => print!("{{\"status\":\"identical\"}}"),
         "gh" if args[1].contains("/matching-refs/") => print!("[]"),
@@ -94,6 +102,9 @@ fn main() {
         "publish-no-repo",
         "publish-no-mode",
         "publish-bad-sha",
+        "publish-http-error",
+        "publish-http-create",
+        "publish-http-token",
         "build-no-platform",
         "build-no-dest",
         "build-cargo-error",
@@ -180,6 +191,19 @@ fn main() {
                     .env("GITHUB_EVENT_NAME", "workflow_run")
                     .env("GITHUB_SHA", &commit);
             }
+            if case.starts_with("publish-http") {
+                cmd.env("PYTHONPATH", &arguments[4])
+                    .env("REPLAY_CASE", case)
+                    .env("REPLAY_STAGE", work.join("stage"))
+                    .env("MODE", "preview")
+                    .env("TAG", "v1.2.3")
+                    .env("SOURCE_SHA", &commit)
+                    .env("DIST", work.join("dist"))
+                    .env("LANDING", "ignored-by-original");
+                if case != "publish-http-token" {
+                    cmd.env("GH_TOKEN", "source-mock-only");
+                }
+            }
             if case == "publish-bad-sha" {
                 cmd.env("MODE", "stable")
                     .env("TAG", "v1.2.3")
@@ -231,7 +255,10 @@ fn main() {
             );
             std::process::exit(1);
         }
-        if matches!(case, "plan-preview" | "build-success" | "unittest") {
+        if matches!(
+            case,
+            "plan-preview" | "build-success" | "unittest" | "publish-http-create"
+        ) {
             assert!(new.output.status.success(), "{case}");
         }
         println!("{case}: matched {:?}", new.output.status.code());

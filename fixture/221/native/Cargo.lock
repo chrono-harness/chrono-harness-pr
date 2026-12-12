@@ -37,8 +37,8 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chrono-host-release"
-version = "0.1.19"
-source = "git+https://github.com/chrono-harness/chrono-harness-host-release.git?rev=044fa8c3bab661a9b68908ff6c8a93964b1b431e#044fa8c3bab661a9b68908ff6c8a93964b1b431e"
+version = "0.1.20"
+source = "git+https://github.com/chrono-harness/chrono-harness-host-release.git?rev=1d0bc7514b47df205eb62a02b5f4e2a9395e2e60#1d0bc7514b47df205eb62a02b5f4e2a9395e2e60"
 dependencies = [
  "base64",
  "httpdate",
@@ -67,6 +67,7 @@ dependencies = [
  "pyo3-build-config",
  "serde_json",
  "tempfile",
+ "verus_builtin_macros",
 ]
 
 [[package]]

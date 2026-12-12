@@ -27,6 +27,10 @@ jobs:
           set -euo pipefail
           rustup toolchain install 1.99.1 --profile minimal --no-self-update
           CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo +1.99.1 build --locked --release --manifest-path fixture/221/native/Cargo.toml
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo +1.99.1 build --release --locked --manifest-path fixture/221/http-mock/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/http-mock"
+          cp "$RUNNER_TEMP/target/release/librelease_http_mock.$LIB" "$RUNNER_TEMP/http-mock/release_http_mock.abi3.so"
+          echo 'import release_http_mock' > "$RUNNER_TEMP/http-mock/sitecustomize.py"
           asset="$RUNNER_TEMP/release-assets"
           mkdir -p "$asset" ".github/release/python/$HOST"
           cp "$RUNNER_TEMP/target/release/libpr_release.$LIB" "$asset/pr_release.abi3.so"
@@ -47,7 +51,7 @@ jobs:
           git show b114bff8871b11f66a667d45ed4bfd38d445f6b2^:.chrono-harness/build-release.sh > "$suite/old/.chrono-harness/build-release.sh"
           cp -R .github/release/. "$suite/new/.github/release"
           cp .chrono-harness/build-release.sh "$suite/new/.chrono-harness/"
-          "$RUNNER_TEMP/replay" "$(command -v python3)" "$suite" "$PWD" > "$RUNNER_TEMP/results"
+          "$RUNNER_TEMP/replay" "$(command -v python3)" "$suite" "$PWD" "$RUNNER_TEMP/http-mock" > "$RUNNER_TEMP/results"
           cat "$RUNNER_TEMP/results"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
