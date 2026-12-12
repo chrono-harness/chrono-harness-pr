@@ -5,6 +5,8 @@ runs:
   steps:
     - id: component-host-bootstrap
       uses: chrono-harness/chrono-harness-host-bootstrap@63501f83d800d87011ca97843e555c857c521696
+    - id: component-runner
+      uses: chrono-harness/chrono-harness-runner@641224cb6cc2f62c658ab798fac76936e3086e9f
     - id: component-worktree
       uses: chrono-harness/chrono-harness-worktree@6196529be12740d1e2fc6c3ed2ae3f4b5d0ca55f
     - id: component-diagnostics
@@ -28,6 +30,7 @@ runs:
     - shell: bash
       env:
         CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE: ${{ steps.component-host-bootstrap.outputs.executable }}
+        CHRONO_CI_HARNESS_EXECUTABLE: ${{ steps.component-runner.outputs.executable }}
         CHRONO_CI_WORKTREE_EXECUTABLE: ${{ steps.component-worktree.outputs.executable }}
         CHRONO_CI_DIAGNOSTICS_EXECUTABLE: ${{ steps.component-diagnostics.outputs.executable }}
         CHRONO_CI_JUDGE_CI_EXECUTABLE: ${{ steps.component-judge-ci.outputs.executable }}
@@ -40,6 +43,7 @@ runs:
         CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE: ${{ steps.component-judge-projects.outputs.executable }}
       run: |
         printf 'CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE=%s\n' "$CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE" >> "$GITHUB_ENV"
+        printf 'CHRONO_CI_HARNESS_EXECUTABLE=%s\n' "$CHRONO_CI_HARNESS_EXECUTABLE" >> "$GITHUB_ENV"
         printf 'CHRONO_CI_WORKTREE_EXECUTABLE=%s\n' "$CHRONO_CI_WORKTREE_EXECUTABLE" >> "$GITHUB_ENV"
         printf 'CHRONO_CI_DIAGNOSTICS_EXECUTABLE=%s\n' "$CHRONO_CI_DIAGNOSTICS_EXECUTABLE" >> "$GITHUB_ENV"
         printf 'CHRONO_CI_JUDGE_CI_EXECUTABLE=%s\n' "$CHRONO_CI_JUDGE_CI_EXECUTABLE" >> "$GITHUB_ENV"

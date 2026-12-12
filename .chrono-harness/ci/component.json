@@ -2,7 +2,7 @@
   "stage_prefix": "pr-mise.",
   "recipe": ".config/mise/conf.d/chrono-harness.toml",
   "tools": [
-    "chrono-harness",
+    "chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE",
     "chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE",
     "chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE",
     "chrono-ci",
@@ -25,6 +25,7 @@
     "chrono-judge-registration": 70,
     "chrono-judge-projects": 71,
     "chrono-host-bootstrap": 72,
+    "chrono-harness": 73,
     "chrono-worktree": 74,
     "chrono-diagnostics": 75,
     "chrono-judge-ci": 76,
