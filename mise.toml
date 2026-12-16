@@ -1,6 +1,6 @@
 [tools."http:chrono-pr"]
-version = "0.2.1"
+version = "0.2.2"
 bin = "chrono-pr"
 [tools."http:chrono-pr".platforms]
-linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-pr/releases/download/v0.2.1/chrono-pr-linux-x86_64", checksum = "sha256:977fce8a8d682a68811aff544a93c35bb73b72f226c87c15ede38f6f20a264af" }
-macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-pr/releases/download/v0.2.1/chrono-pr-macos-aarch64", checksum = "sha256:a9cecbb80cbaaf61513a1a6092f6c06dac717669abad8ddf0234ca4a1e7b8814" }
+linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-pr/releases/download/v0.2.2/chrono-pr-linux-x86_64", checksum = "sha256:048f8e9209e98c10c1a3d6bb542e0bac19fd0afb6e654960e648498e32556e3a" }
+macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-pr/releases/download/v0.2.2/chrono-pr-macos-aarch64", checksum = "sha256:9ddcedddb976de675df20fb5653ba91cbe18cedac5e42cd2542b58cb58dea940" }
