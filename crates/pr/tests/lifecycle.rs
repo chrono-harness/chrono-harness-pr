@@ -934,6 +934,126 @@ fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn protected_receipt_polls_exact_head_with_closed_stdin() {
+    let name = "chrono / collection";
+    let protection = || branch_protection(&[name]);
+    let mut moved = snapshot();
+    let pr = &mut moved["data"]["repository"]["pullRequest"];
+    pr["headRefOid"] = json!(OTHER);
+    pr["headRef"]["target"]["oid"] = json!(OTHER);
+    let mut wrong_suite = snapshot();
+    wrong_suite.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["commit"]["oid"] =
+        json!(OTHER);
+
+    for (case, readbacks, code, detail) in [
+        (
+            "pending twice before green",
+            vec![api(pending()), api(snapshot()), protection()],
+            0,
+            "green".to_owned(),
+        ),
+        (
+            "head moved",
+            vec![api(moved)],
+            4,
+            format!("stale observed_head={OTHER}"),
+        ),
+        (
+            "wrong suite commit",
+            vec![api(wrong_suite)],
+            69,
+            "query-unavailable step=snapshot attempts=1".to_owned(),
+        ),
+        (
+            "required set changed",
+            vec![
+                api(snapshot()),
+                branch_protection(&[name, "new required check"]),
+            ],
+            69,
+            "query-unavailable step=required-set attempts=1".to_owned(),
+        ),
+        (
+            "pending until deadline",
+            vec![],
+            124,
+            "timeout pending=1 missing=0".to_owned(),
+        ),
+    ] {
+        let mut args = vec![
+            "pr-watch",
+            "--protected-receipt",
+            "--poll",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+        ];
+        if readbacks.is_empty() {
+            // The configured interval exceeds the deadline.
+            args.extend(["--timeout-seconds", "1"]);
+        } else {
+            args.extend(["--timeout-seconds", "10", "--interval-seconds", "1"]);
+        }
+        let mut steps = vec![protection(), api(pending())];
+        steps.extend(readbacks);
+        let expected_calls = steps.len();
+        let host = Host::new(steps);
+        assert_eq!(
+            host.receipt(&args, false, &[]),
+            (
+                code,
+                format!("PR_WATCH_RESULT pr=42 outcome={detail} head_sha={HEAD}\n")
+            ),
+            "{case}"
+        );
+        let calls = host.calls();
+        assert_eq!(calls.len(), expected_calls, "{case}");
+        for call in calls.iter().filter(|call| call["args"][1] == "graphql") {
+            let argv = call["args"].as_array().unwrap();
+            assert!(argv.contains(&json!("number=42")), "{case}");
+            assert!(argv.contains(&json!(format!("head={HEAD}"))), "{case}");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn poll_requires_the_protected_receipt_mode() {
+    for (flags, error) in [
+        (&["--poll"][..], "requires --protected-receipt"),
+        (
+            &["--legacy-receipt", "--poll"],
+            "requires --protected-receipt",
+        ),
+        (
+            &["--protected-receipt", "--poll", "--run", "857"],
+            "incompatible with receipt modes",
+        ),
+        (
+            &["--protected-receipt", "--poll", "--poll"],
+            "duplicate --poll",
+        ),
+        (
+            &["--protected-receipt", "--subscribe"],
+            "unknown option --subscribe",
+        ),
+    ] {
+        let host = Host::new(vec![]);
+        let mut args = vec!["pr-watch", "--pr", "42", "--head-sha", HEAD];
+        args.extend_from_slice(flags);
+        let (code, result) = host.run(&args);
+        assert_eq!(code, 2, "{flags:?}");
+        assert!(
+            result["error"].as_str().unwrap().contains(error),
+            "{flags:?}: {result}"
+        );
+        assert!(host.calls().is_empty(), "{flags:?}");
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn legacy_receipt_accepts_neutral_and_skipped_and_confirms_the_required_set() {
     let name = "chrono / collection";
     for state in ["NEUTRAL", "SKIPPED"] {

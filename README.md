@@ -37,6 +37,7 @@ chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY --pr 42
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.jsonl
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev < completion.jsonl
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --poll --base dev
 ```
 
 配置可选的 `gh_app` 为凭据程序路径。建单前调用 `token --auto` 获取应用凭据。其他 GitHub 调用在已有 `GITHUB_TOKEN` 时刷新该凭据。启用此配置后优先使用新凭据，缺少可用结果时沿用 GitHub CLI 的仓库令牌或本机认证。凭据程序和 GitHub 调用共享命令时限。
@@ -70,7 +71,9 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 `pr-watch` 先查询 GitHub 上的目标 PR、head、base 与合并状态。固定 head 上已有冲突时直接返回 `conflict`（退出 1）。必需检查仍在运行时，从已连接的标准输入逐行读取 GitHub 事件 JSON。支持 `workflow_run.completed`、`pull_request.closed`、`pull_request.synchronize` 和 head 或 base 分支的 `push`。每行的通知内容上限由宿主的 `output_limit_bytes` 指定，超限时错误给出该字段及当前值。来自 fork 的 head 推送需要该 fork 的事件通道，目标仓的 synchronize 事件也可唤醒。无关仓库、无关分支或旧提交的事件会被略过。命令在匹配事件到达后重新读取 PR；head 已变返回 `stale`（退出 4），base 已变且确认冲突返回 `conflict`，base 已变且合并状态仍待计算时返回 `changed`（退出 3）。JSON 的 `observed_base`、`observed_head`、`head_repository` 和 `mergeable` 给出 GitHub 本次观察值。通知通道关闭、超时或查询失败时返回 `unknown`。等待通知的单调时钟到期时，`pr-watch` 的 JSON 含 `notification_deadline_reached: true`。初始查询超时、通道关闭或回读失败时该字段缺省。
 
-`--protected-receipt` 从指定受保护分支读取必需检查，持续消费通知，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查或通知输入关闭返回 69，已观察到待定检查后到达通知截止时间返回 124。
+`--protected-receipt` 从指定受保护分支读取必需检查，默认消费通知，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查或通知输入关闭返回 69，已观察到待定检查后到达通知截止时间返回 124。
+
+`pr-watch --protected-receipt --poll` 在待定时定期回读同一 PR 和指定提交，无需通知流。回读间隔由 `--interval-seconds`、宿主的 `watch_interval_seconds` 或默认值 60 秒依次确定。所有回读共用原截止时间，绿色结果前仍复核保护分支的必需检查集合。待定期间到达等待截止时间返回 124，查询失败返回 69。
 
 `pr-watch --legacy-receipt` 供接受 GitHub 中性或跳过结论的旧调用方选择。它在指定 head 上接受 SUCCESS、NEUTRAL 和 SKIPPED，并复核受保护分支的完整必需集合。观察到其他 head 时继续等候匹配通知，使用原截止时间。收到通知后重新读取 GitHub。关闭的通知输入或交互式终端在仍需等待时返回 69，打开的输入在截止时返回 124。
 

@@ -43,7 +43,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--run ID] [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N | --no-deadline]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nPending pr-watch needs a GitHub JSONL event stream on stdin or --run ID for one Actions run.\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--run ID] [--allow-conflict] [--until-terminal] [--protected-receipt [--poll] | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N | --no-deadline]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nPending pr-watch accepts a GitHub JSONL event stream on stdin, --run ID for one Actions run, or --protected-receipt --poll for bounded API readbacks.\n--poll uses --interval-seconds, then the configured watch interval, then 60 seconds.\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -120,6 +120,7 @@ struct Args {
     no_deadline: bool,
     protected_receipt: bool,
     legacy_receipt: bool,
+    poll: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
@@ -152,6 +153,7 @@ impl Args {
             no_deadline: false,
             protected_receipt: false,
             legacy_receipt: false,
+            poll: false,
         };
         let mut index = 1;
         while index < raw.len() {
@@ -179,6 +181,14 @@ impl Args {
                 }
                 result.protected_receipt = true;
                 result.legacy_receipt = flag == "--legacy-receipt";
+                index += 1;
+                continue;
+            }
+            if flag == "--poll" && command == "pr-watch" {
+                if result.poll {
+                    return Err("duplicate --poll".into());
+                }
+                result.poll = true;
                 index += 1;
                 continue;
             }
@@ -264,6 +274,9 @@ impl Args {
             {
                 return Err("--interval-seconds requires a positive integer".into());
             }
+        }
+        if result.poll && (!result.protected_receipt || result.legacy_receipt) {
+            return Err("--poll requires --protected-receipt".into());
         }
         if command == "pr-watch" && result.values.contains_key("--run") {
             result.run_id()?;
@@ -1597,6 +1610,19 @@ impl Client {
         }
         let number = args.number()?;
         let head = args.get("--head-sha")?;
+        let poll_interval = if args.poll {
+            let seconds = args
+                .values
+                .get("--interval-seconds")
+                .map(|value| value.parse::<u64>())
+                .transpose()
+                .map_err(|_| "invalid polling interval")?
+                .or(self.config.watch_interval_seconds)
+                .unwrap_or(60);
+            Some(Duration::from_secs(seconds))
+        } else {
+            None
+        };
         let read_snapshot = |client: &mut Self| -> Result<snapshot::Snapshot, String> {
             let observed = client.snapshot(number, head, args)?;
             // Protected watch has loaded live requirements and verified the source branch.
@@ -1629,6 +1655,19 @@ impl Client {
         if args.command == "pr-status"
             || !verified_snapshot::wait_for_pr(wait_outcome(current.outcome))
         {
+            return Ok(());
+        }
+        if let Some(interval) = poll_interval {
+            while verified_snapshot::wait_for_pr(current.outcome) {
+                let remaining = self.budget.saturating_sub(self.started.elapsed());
+                std::thread::sleep(interval.min(remaining));
+                if self.started.elapsed() >= self.budget {
+                    self.result["outcome"] = json!("timeout");
+                    break;
+                }
+                self.result["receipts"].as_array_mut().unwrap().truncate(1);
+                current = read_snapshot(self)?;
+            }
             return Ok(());
         }
         if args.values.contains_key("--run") {
