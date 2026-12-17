@@ -842,9 +842,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "verus_builtin_macros"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b7ef02e15f48b4bbf69d20e5dfff51136d2dcab796246232ba033e38313e2c0"
+checksum = "83218c60f867d71850c7c425ad6e401354c8c9a56c93603bb428767a634a88cb"
 dependencies = [
  "convert_case",
  "proc-macro2",
