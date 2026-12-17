@@ -29,6 +29,8 @@ pub struct CliOutput {
     pub stderr: String,
 }
 #[cfg(not(verus_keep_ghost))]
+use protected_policy::ProtectedPolicy;
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
@@ -621,6 +623,172 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+mod protected_policy {
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::num::NonZeroU64;
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ProtectedPolicy {
+        names: Vec<String>,
+        apps: BTreeMap<String, Option<NonZeroU64>>,
+        has_status_rules: bool,
+    }
+
+    impl ProtectedPolicy {
+        pub(crate) fn names(&self) -> &[String] {
+            &self.names
+        }
+
+        pub(crate) fn from_branch(policy: &Value) -> Result<Self, String> {
+            let (contexts, checks) = branch_rows(policy)?;
+            let contexts = contexts
+                .iter()
+                .map(context_name)
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            let mut apps = BTreeMap::new();
+            for row in checks {
+                insert_requirement(&mut apps, row, "app_id")?;
+            }
+            let names = contexts
+                .iter()
+                .copied()
+                .chain(apps.keys().map(String::as_str))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if names.is_empty() {
+                return Err("empty protected check set".into());
+            }
+            let policy = Self {
+                names,
+                apps,
+                has_status_rules: false,
+            };
+            if policy.has_app_bindings() && !policy.apps.keys().map(String::as_str).eq(contexts) {
+                return Err("protected context names disagree with protected checks".into());
+            }
+            Ok(policy)
+        }
+
+        pub(crate) fn has_app_bindings(&self) -> bool {
+            self.apps.values().any(Option::is_some)
+        }
+
+        pub(crate) fn confirm_rules(&mut self, pages: &Value) -> Result<(), String> {
+            let pages = pages
+                .as_array()
+                .filter(|pages| !pages.is_empty())
+                .ok_or("missing effective branch rules pages")?;
+            let mut apps = BTreeMap::new();
+            for page in pages {
+                for rule in page
+                    .as_array()
+                    .ok_or("invalid effective branch rules page")?
+                {
+                    let kind = rule["type"].as_str().ok_or("missing branch rule type")?;
+                    if kind == "required_status_checks" {
+                        let rows = rule
+                            .pointer("/parameters/required_status_checks")
+                            .and_then(Value::as_array)
+                            .filter(|rows| !rows.is_empty())
+                            .ok_or("missing required checks in effective branch rules")?;
+                        for row in rows {
+                            insert_requirement(&mut apps, row, "integration_id")?;
+                        }
+                    }
+                }
+            }
+            // Classic branch protection can bind an App without a matching ruleset.
+            self.has_status_rules = !apps.is_empty();
+            if self.has_status_rules && self.apps != apps {
+                return Err("protected check policy disagrees with effective branch rules".into());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn accepts(&self, name: &str, suite_app: Option<u64>) -> Result<bool, String> {
+            let Some(Some(required)) = self.apps.get(name) else {
+                return Ok(true);
+            };
+            let observed = suite_app
+                .and_then(NonZeroU64::new)
+                .ok_or("missing required check's App identity")?;
+            Ok(observed == *required)
+        }
+
+        pub(crate) fn confirm(&self, fresh: &Self) -> Result<(), String> {
+            if self.names != fresh.names
+                || self.has_status_rules != fresh.has_status_rules
+                || ((self.has_app_bindings() || fresh.has_app_bindings())
+                    && self.apps != fresh.apps)
+            {
+                return Err("protected check policy changed during watch".into());
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn branch_names(policy: &Value) -> Result<Vec<String>, String> {
+        let (contexts, checks) = branch_rows(policy)?;
+        let names = contexts
+            .iter()
+            .chain(checks.iter().map(|check| &check["context"]))
+            .map(context_name)
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if names.is_empty() {
+            return Err("empty protected check set".into());
+        }
+        Ok(names.into_iter().map(str::to_owned).collect())
+    }
+
+    fn branch_rows(policy: &Value) -> Result<(&[Value], &[Value]), String> {
+        let contexts = policy["contexts"]
+            .as_array()
+            .ok_or("missing protection contexts")?;
+        let checks = policy["checks"]
+            .as_array()
+            .ok_or("missing protected checks")?;
+        Ok((contexts, checks))
+    }
+
+    fn context_name(value: &Value) -> Result<&str, String> {
+        let name = value.as_str().ok_or("invalid protected check name")?;
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return Err("invalid protected check name".into());
+        }
+        Ok(name)
+    }
+
+    fn insert_requirement(
+        apps: &mut BTreeMap<String, Option<NonZeroU64>>,
+        row: &Value,
+        id_field: &str,
+    ) -> Result<(), String> {
+        let name = context_name(&row["context"])?;
+        let app = match row.get(id_field) {
+            None | Some(Value::Null) => None,
+            // Branch protection uses -1 to allow any App.
+            Some(value) if id_field == "app_id" && value.as_i64() == Some(-1) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(NonZeroU64::new)
+                    .ok_or("invalid required App ID")?,
+            ),
+        };
+        if apps
+            .insert(name.to_owned(), app)
+            .is_some_and(|previous| previous != app)
+        {
+            return Err("conflicting required App IDs".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 struct Client {
     root: PathBuf,
     config: Config,
@@ -943,10 +1111,17 @@ impl Client {
         number: u64,
         head: &str,
         args: &Args,
+        policy: Option<&ProtectedPolicy>,
     ) -> Result<snapshot::Snapshot, String> {
         let repo = self.config.repository.clone();
         let base = self.config.base.clone();
-        let required = self.config.required_checks.clone();
+        let configured_checks;
+        let required = if let Some(policy) = policy {
+            policy.names()
+        } else {
+            configured_checks = self.config.required_checks.clone();
+            &configured_checks
+        };
         let mut remaining = self.config.output_limit_bytes;
         let mut fetch = |client: &mut Self, query: &str, variables: Vec<(&'static str, String)>| {
             if remaining == 0 {
@@ -985,11 +1160,13 @@ impl Client {
             &raw,
             &mut parsed,
             head,
-            &required,
+            required,
             args.allow_conflict,
             args.legacy_receipt,
             protected,
             args.auto_merge,
+            args.watch_receipt && !args.protected_receipt && protected,
+            policy.filter(|policy| policy.has_app_bindings()),
             &repo,
             &mut |query, variables| fetch(self, query, variables),
         );
@@ -1210,7 +1387,7 @@ impl Client {
             verified_snapshot::OpenCandidate::Reuse(number) => (number, "existing"),
         };
         self.result["pr"] = json!(number);
-        let parsed = self.snapshot(number, head, args)?;
+        let parsed = self.snapshot(number, head, args, None)?;
         if verified_snapshot::accept_open_readback(
             &parsed.branch,
             branch,
@@ -1318,7 +1495,7 @@ impl Client {
         Ok(())
     }
 
-    fn protected_checks(&mut self) -> Result<Vec<String>, String> {
+    fn branch_protection(&mut self) -> Result<(String, Value), String> {
         let mut encoded_base = String::new();
         for byte in self.config.base.bytes() {
             if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
@@ -1329,40 +1506,45 @@ impl Client {
             }
         }
         let path = format!("repos/{}/branches/{encoded_base}", self.config.repository);
-        let raw = self.call(vec!["api".into(), path], &[])?;
+        let mut raw = self.call(vec!["api".into(), path], &[])?;
         if raw["name"].as_str() != Some(&self.config.base) || raw["protected"] != true {
             return Err("branch protection not established".into());
         }
-        let policy = &raw["protection"]["required_status_checks"];
-        let contexts = policy["contexts"]
-            .as_array()
+        let policy = raw
+            .pointer_mut("/protection/required_status_checks")
+            .map(Value::take)
             .ok_or("missing protection contexts")?;
-        let checks = policy["checks"]
-            .as_array()
-            .ok_or("missing protected checks")?;
-        let mut names = std::collections::BTreeSet::new();
-        for name in contexts
-            .iter()
-            .chain(checks.iter().map(|check| &check["context"]))
-        {
-            let name = name.as_str().ok_or("invalid protected check name")?;
-            if name.trim().is_empty() || name.chars().any(char::is_control) {
-                return Err("invalid protected check name".into());
-            }
-            names.insert(name.to_owned());
+        Ok((encoded_base, policy))
+    }
+
+    fn protected_checks(&mut self) -> Result<Vec<String>, String> {
+        let (_, policy) = self.branch_protection()?;
+        protected_policy::branch_names(&policy)
+    }
+
+    fn protected_policy(&mut self) -> Result<ProtectedPolicy, String> {
+        let (encoded_base, branch) = self.branch_protection()?;
+        let mut policy = ProtectedPolicy::from_branch(&branch)?;
+        if policy.has_app_bindings() {
+            let path = format!(
+                "repos/{}/rules/branches/{encoded_base}",
+                self.config.repository
+            );
+            let rules = self.call(
+                vec!["api".into(), path, "--paginate".into(), "--slurp".into()],
+                &[],
+            )?;
+            policy.confirm_rules(&rules)?;
         }
-        if names.is_empty() {
-            return Err("empty protected check set".into());
-        }
-        Ok(names.into_iter().collect())
+        Ok(policy)
     }
 
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
         let mut step = "required-set";
         let verdict: Result<(&str, String), String> = (|| {
-            self.config.required_checks = self.protected_checks()?;
+            let policy = self.protected_policy()?;
             step = "snapshot";
-            let run = self.execute(args);
+            let run = self.execute(args, Some(&policy));
             let deadline = self.result["notification_deadline_reached"] == true;
             if !deadline {
                 run?;
@@ -1375,10 +1557,8 @@ impl Client {
             .to_owned();
             if outcome == "passed" {
                 step = "required-set";
-                let final_checks = self.protected_checks()?;
-                if final_checks != self.config.required_checks
-                    || self.started.elapsed() >= self.budget
-                {
+                policy.confirm(&self.protected_policy()?)?;
+                if self.started.elapsed() >= self.budget {
                     return Err("unconfirmed required check set at deadline".into());
                 }
             }
@@ -1393,9 +1573,8 @@ impl Client {
                 .iter()
                 .map(|row| snapshot::field(row, "/state"))
                 .collect::<Result<Vec<_>, _>>()?;
-            let required = self
-                .config
-                .required_checks
+            let required = policy
+                .names()
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>();
@@ -1580,7 +1759,7 @@ impl Client {
         }
     }
 
-    fn execute(&mut self, args: &Args) -> Result<(), String> {
+    fn execute(&mut self, args: &Args, policy: Option<&ProtectedPolicy>) -> Result<(), String> {
         if args.command == "pr-merge-watch" {
             return self.watch_merge(args);
         }
@@ -1598,7 +1777,7 @@ impl Client {
         let number = args.number()?;
         let head = args.get("--head-sha")?;
         let read_snapshot = |client: &mut Self| -> Result<snapshot::Snapshot, String> {
-            let observed = client.snapshot(number, head, args)?;
+            let observed = client.snapshot(number, head, args, policy)?;
             // Protected watch has loaded live requirements and verified the source branch.
             if args.protected_receipt
                 && client.result["auto_merge_requested"] != true
@@ -1765,7 +1944,7 @@ fn execute_with_receipt(
     if args.protected_receipt {
         return Some(client.protected_watch(args));
     }
-    if let Err(error) = client.execute(args) {
+    if let Err(error) = client.execute(args, None) {
         client.result["outcome"] = json!("unknown");
         client.result["error"] = json!(error);
     } else if args.watch_receipt

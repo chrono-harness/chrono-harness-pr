@@ -49,10 +49,8 @@ pub(crate) fn replay(args: &[String]) -> Value {
     let step = steps
         .get(index)
         .unwrap_or_else(|| panic!("unexpected invocation {args:?}"));
-    assert_eq!(
-        args[0..2],
-        serde_json::from_value::<Vec<String>>(step["prefix"].clone()).unwrap()
-    );
+    let prefix: Vec<String> = serde_json::from_value(step["prefix"].clone()).unwrap();
+    assert_eq!(args.get(..prefix.len()), Some(prefix.as_slice()));
     if let Some(expected) = step["credential"].as_str() {
         let app = std::env::var("GH_TOKEN").ok();
         let repository = std::env::var("GITHUB_TOKEN").ok();

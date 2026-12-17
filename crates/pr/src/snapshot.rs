@@ -1,4 +1,6 @@
 #[cfg(not(verus_keep_ghost))]
+use crate::protected_policy::ProtectedPolicy;
+#[cfg(not(verus_keep_ghost))]
 use crate::verified_snapshot::{self, CheckClass, CheckContext, CheckRunState};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
@@ -26,6 +28,7 @@ pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int
             databaseId name status conclusion
             checkSuite {
               id databaseId
+              app { databaseId }
               workflowRun { workflow { databaseId } }
               commit { oid }
               checkRuns(first:100,filterBy:{checkType:LATEST}) {
@@ -45,7 +48,7 @@ pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int
 const SUITE_QUERY: &str = r#"query($owner:String!,$name:String!,$suite:ID!,$cursor:String!) {
   repository(owner:$owner,name:$name) { nameWithOwner }
   node(id:$suite) { ... on CheckSuite {
-    id databaseId commit { oid repository { nameWithOwner } }
+    id databaseId app { databaseId } commit { oid repository { nameWithOwner } }
     checkRuns(first:100,after:$cursor,filterBy:{checkType:LATEST}) {
       totalCount pageInfo { hasNextPage endCursor } nodes { databaseId }
     }
@@ -251,6 +254,8 @@ pub(crate) fn evaluate_checks(
     legacy_receipt: bool,
     protected: bool,
     auto_merge: bool,
+    open_watch_handoff: bool,
+    policy: Option<&ProtectedPolicy>,
     repo: &str,
     fetch: &mut impl FnMut(&str, Vec<(&'static str, String)>) -> Result<Value, String>,
 ) -> Result<(), String> {
@@ -267,6 +272,11 @@ pub(crate) fn evaluate_checks(
     }
     if verified_snapshot::open_conflict(state, &result.mergeable, allow_conflict) {
         result.outcome = "conflict";
+        return Ok(());
+    }
+    // A non-draft open hands off after validating PR identity. The watcher
+    // evaluates checks once it has read the live required policy.
+    if open_watch_handoff {
         return Ok(());
     }
     let commit = &value["data"]["repository"]["object"];
@@ -322,8 +332,10 @@ pub(crate) fn evaluate_checks(
             Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
         })?;
         let mut suite_pages = BTreeMap::new();
+        let mut suite_apps = BTreeMap::new();
         for node in &nodes {
             let mut empty_suite = None;
+            let mut app_id = None;
             let (name, state) = match verified_snapshot::check_context(field(node, "/__typename")?)
             {
                 CheckContext::Run => {
@@ -358,6 +370,15 @@ pub(crate) fn evaluate_checks(
                     let suite = &node["checkSuite"];
                     let suite_id = verified_snapshot::positive_id(suite["databaseId"].as_u64())
                         .ok_or("invalid check suite ID")?;
+                    if policy.is_some() {
+                        app_id = suite_app_id(suite);
+                        if suite_apps
+                            .insert(suite_id, app_id)
+                            .is_some_and(|previous| previous != app_id)
+                        {
+                            return Err("inconsistent App identity for check suite".into());
+                        }
+                    }
                     let rows = if latest.pointer("/pageInfo/hasNextPage")
                         == Some(&Value::Bool(true))
                     {
@@ -373,6 +394,7 @@ pub(crate) fn evaluate_checks(
                                     let page = &mut reply["data"]["node"];
                                     if field(page, "/id")? != key
                                         || page["databaseId"].as_u64() != Some(suite_id)
+                                        || (policy.is_some() && suite_app_id(page) != app_id)
                                         || field(page, "/commit/oid")? != head
                                         || field(page, "/commit/repository/nameWithOwner")? != repo
                                     {
@@ -451,6 +473,11 @@ pub(crate) fn evaluate_checks(
             if !verified_snapshot::nonempty_check_name(name) {
                 return Err("empty or ambiguous check name".into());
             }
+            if let Some(policy) = policy {
+                if !policy.accepts(name, app_id)? {
+                    continue;
+                }
+            }
             if let Some(suite_id) = empty_suite {
                 // Every unresolved suite can trigger another readback.
                 result.required_suite_ids.insert(suite_id);
@@ -528,6 +555,11 @@ pub(crate) fn evaluate_checks(
         verified_snapshot::snapshot_mergeability(state, &result.mergeable, checks),
     );
     Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn suite_app_id(suite: &Value) -> Option<u64> {
+    verified_snapshot::positive_id(suite.pointer("/app/databaseId").and_then(Value::as_u64))
 }
 
 #[cfg(not(verus_keep_ghost))]
