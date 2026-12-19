@@ -43,7 +43,20 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--run ID] [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N | --no-deadline]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\nPending pr-watch needs a GitHub JSONL event stream on stdin or --run ID for one Actions run.\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n";
+fn chinese() -> bool {
+    std::env::var_os("CHRONO_CLI_LOCALE").is_some_and(|value| value == "zh-CN")
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn help() -> String {
+    const COMMANDS: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--run ID] [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N | --no-deadline]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\n";
+    let usage = if chinese() {
+        "pr-watch 等待时需从标准输入读取 GitHub JSONL 通知，或使用 --run ID 等待一次 Actions 运行。\n所有远端命令可加 [--host-root ROOT] [--config .chrono-harness/pr.json]\nJSON 结果的退出码为 0 完成、1 失败或关闭或冲突、2 未知或错误、3 待定或变化、4 提交已更新。\n"
+    } else {
+        "Pending pr-watch needs a GitHub JSONL event stream on stdin or --run ID for one Actions run.\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n"
+    };
+    format!("{COMMANDS}{usage}CHRONO_CLI_LOCALE=en|zh-CN\n")
+}
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -1476,7 +1489,11 @@ impl Client {
         match verdict {
             Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),
             Err(error) => {
-                eprintln!("watch unavailable: {error}");
+                if chinese() {
+                    eprintln!("无法等待检查：{error}");
+                } else {
+                    eprintln!("watch unavailable: {error}");
+                }
                 protected_receipt(
                     args,
                     "query-unavailable",
@@ -1707,7 +1724,7 @@ pub fn run_with_open_number(
     if raw.len() == 1 && (raw[0] == "--help" || raw[0] == "-h") {
         return CliOutput {
             exit_code: 0,
-            stdout: HELP.into(),
+            stdout: help(),
             stderr: String::new(),
         };
     }

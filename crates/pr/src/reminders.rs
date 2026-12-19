@@ -109,7 +109,11 @@ pub(crate) fn summary(root: &Path, repository: &str, current: Option<u64>) -> Re
     if numbers.is_empty() {
         return Ok(String::new());
     }
-    let mut hint = String::from("Local PR reminders:");
+    let mut hint = String::from(if crate::chinese() {
+        "本地 PR 提醒："
+    } else {
+        "Local PR reminders:"
+    });
     let count = visible_reminders(numbers.len());
     for number in &numbers[..count] {
         hint.push_str(&format!(" #{number}"));

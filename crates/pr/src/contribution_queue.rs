@@ -364,11 +364,17 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn run(args: &[OsString]) -> CliOutput {
-    const HELP: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nRead a fresh external contribution snapshot. Use --pr to select one pull request without listing issues.\n";
     if args.iter().any(|s| s == "--help" || s == "-h") {
+        let description = if crate::chinese() {
+            "读取最新的外部贡献快照。使用 --pr 只查询指定的拉取请求，跳过事项列表。"
+        } else {
+            "Read a fresh external contribution snapshot. Use --pr to select one pull request without listing issues."
+        };
         return CliOutput {
             exit_code: 0,
-            stdout: HELP.into(),
+            stdout: format!(
+                "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\n{description}\n"
+            ),
             stderr: String::new(),
         };
     }
