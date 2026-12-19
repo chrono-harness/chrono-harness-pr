@@ -167,6 +167,41 @@ fn historical_request_cannot_address_the_additional_cases_table() {
 }
 
 #[test]
+#[cfg(not(verus_keep_ghost))]
+fn locale_selects_cli_guidance_and_preserves_json_failures() {
+    let invoke = |locale: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .env("CHRONO_CLI_LOCALE", locale)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (locale, heading, queue) in [
+        ("en", "Pending", "Read a fresh"),
+        ("zh-CN", "等待", "读取"),
+        ("other", "Pending", "Read a fresh"),
+    ] {
+        for (args, needle) in [
+            (vec!["--help"], heading),
+            (vec!["contribution-queue", "-h"], queue),
+        ] {
+            let help = invoke(locale, &args);
+            assert!(help.status.success() && help.stderr.is_empty());
+            assert!(String::from_utf8(help.stdout).unwrap().contains(needle));
+        }
+    }
+    let error = invoke("en", &["unknown"]);
+    let translated = invoke("zh-CN", &["unknown"]);
+    assert_eq!(error.status.code(), Some(2));
+    assert_eq!(translated.status.code(), Some(2));
+    assert_eq!(error.stdout, translated.stdout);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&error.stdout).unwrap()["outcome"],
+        "unknown"
+    );
+}
+
+#[test]
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
 fn cli_read_only_stdout_returns_native_publication_failure() {

@@ -1,50 +1,49 @@
-# chrono-harness-pr 使用说明
+# Developing chrono-harness-pr
 
-组件的用途、开发仓库和示例见 [Chrono Harness 用户与开发者入口](https://github.com/chrono-harness/chrono-harness-main)。
+[简体中文](USAGE.zh-CN.md) · [Product guide](../README.md) · [Agent guide](../CLAUDE.md) · [SPEC](../spec/catalog.json) · [Project overview](https://github.com/chrono-harness/chrono-harness-main)
 
-`chrono-pr` 通过 GitHub CLI 打开 PR、查询指定提交、等待检查。每次远端查询都读取 GitHub。可用 `pr-reminders` 离线查看当前工作树里由本工具创建、仍待跟进的 PR。
+Use `chrono-pr` to open PRs, check exact commits and wait for GitHub checks. Each remote query reads GitHub. Submit PRs to `dev`. Stable releases come from `main`.
 
-开发分支为 `dev`。日常 PR 合入开发分支，正式版从 `main` 发布。
+## Set up a checkout
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓的专用 CI 通过 .chrono-harness/ci/install.sh 安装登记的检查工具。各分支、标签和 detached HEAD 使用相同规则。
+Run these commands at the root. At the start of a task rerun setup, then reread [AGENTS.md](../AGENTS.md). It points to the complete guide with the [selected rules](rules.json) and local instructions.
 
-根 [CLAUDE.md](../CLAUDE.md) 包含本仓接纳的基础指令全文。规则选择在 `.chrono-harness/rules.json`。开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。仓库追加说明见根 `CLAUDE.md`。
+```sh
+mise trust
+mise run harness-setup
+```
 
+The [pinned recipe](../.config/mise/conf.d/chrono-harness.toml) applies to branches, tags and detached HEADs. In [template answers](template-answers.yml), `tool_versions` can select stable, preview or an exact tag per tool. For a temporary install run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. This resolves each selected organization tool to its latest preview. Substitute `stable` or an exact `v` tag as needed. Rerun ordinary setup to restore the host selection. Dedicated CI installs registered tools with `.chrono-harness/ci/install.sh`.
 
-本地检查使用 runner 登记的原件供单元报告、汇总和排错读取。保留期限由本仓 `.chrono-harness/retention.json` 决定，初始窗口为 24 小时。首次启用时运行 `mise run harness-setup` 初始化缺失的策略，并将该文件提交到本仓。以后由宿主管理，切换模板选项时仍可供其他生产者使用。需要长期使用的报告和原件应在窗口内复制到持久存储。维护回收已经到期且引用已释放的原件。启用前生成的未登记文件由原生产者负责。
+The pinned v0.1.35 supports offline `mise exec -- chrono-pr pr-reminders` for PRs opened by this tool in this worktree. From v0.2.1, PR operations include other local reminders on stderr. Routine tasks need no separate reminder query. Check GitHub with `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA`, replacing both values.
 
-本仓选择下列成功的本地完整检查报告。到期后，runner 会核对读者和交接义务，再释放报告的固定路径和引用。
+<a id="本仓验证"></a>
 
-- `.chrono-harness/state/collection/check.json`
+## Check a change
 
+Run `mise exec -- ./check.sh` at the root. [crates/pr](../crates/pr) contains the product. Local and GitHub checks use the same Git changes, proof roots and native test registrations. macOS verifies the production PR status logic and independent expectations, native PR behavior and release configuration. Linux verifies process group exit. The summary job reads the originals.
 
+## Preserve diagnostics
 
+Native checks launch builds or tests through `chrono-host-bootstrap native-scratch run PROGRAM [ARG ...]`. Each child receives its private directory in `CHRONO_NATIVE_SCRATCH`. Successful runs can be reclaimed after readers exit. Failed or interrupted runs stay for 86,400 seconds and live leases extend protection. Copy needed diagnostics and verify their digests within that window.
 
+Unit reports, collectors and troubleshooting use originals registered with the runner. [Retention policy](retention.json) starts at 24 hours. On first adoption, setup initializes missing policy. Commit it and maintain it in the host so other producers can still use it after template changes. Original producers remain responsible for unregistered files created earlier. Copy reports and originals to durable storage within the window.
 
-原生检查入口用 `chrono-host-bootstrap native-scratch run PROGRAM [ARG ...]` 启动编译或测试。子程序从 `CHRONO_NATIVE_SCRATCH` 取得本次专用目录。成功且读者退出后即可回收；失败或中断的目录保留 86400 秒，仍持租约时继续保全。需要留存的诊断应在窗口内转存并核对摘要。
+For successful full local checks, the runner releases the fixed path and references for `.chrono-harness/state/collection/check.json` only after expiry and reader and handoff checks.
 
+Run `mise run harness-maintain-checks` for one maintenance pass. Where event maintenance is configured, business events wake the service and the exclusive coordinator lease holder runs the command. The template supplies only the command. The next successful pass over that directory reclaims expired, unreferenced outputs. Without events or explicit maintenance they stay on disk.
 
-运行 `mise run harness-maintain-checks` 可执行一轮本仓已选的维护。宿主已将此命令接入事件维护服务时，业务事件唤醒服务，由持有协调者独占租约的进程调用它。模板只生成这条命令。保留期届满且读者已释放的产物，由下一次成功处理该目录的维护轮次回收。长期没有事件或显式维护时，已到期的产物会继续占用磁盘。
+## What the proofs cover
 
+- The CLI passes the byte count or system error from `File::write` to `write_step`. It assumes a successful count fits the remaining slice and relies on Rust's `io::ErrorKind` for interruption. Progress strictly increases the offset. Only a complete write flushes. Flush failure preserves the total. Descriptor duplication, write or flush failure exits 2. The error event includes business status and bytes published. Production and independent expectation roots compile the CLI decision source. Actual descriptors determine system call success and stderr availability.
+- `serde_json::Value::pointer` reads GraphQL paths. `Value::as_str` returns original strings. Missing, null and non-string fields reach `snapshot_branch_oids` as absent. The proof covers active field selection, SHA validation and error order. Both `pr-status` and `pr-watch` consume those commits. Independent proofs and a gh double exercise this path.
+- Snapshot proofs consume decoded fields, booleans, IDs and arrays. `serde_json` and `json_syntax` handle syntax and duplicate members. Rust ordered sets sort unique IDs and maps look up suites by original ID. Verus checks each latest set and suite membership. Output retains configured check order. Shared logic determines precedence between missing and failed checks. Only matching events wake the wait. When present, attempt and run ID jointly identify completion. Repeated events in one wait issue no further GraphQL requests.
+- `pr-status`, `pr-open` and `pr-watch` share check-context logic. Lookups return values registered in this observation. JSON distinguishes explicit null conclusions from missing or mistyped ones. The decision preserves rejection order for duplicate IDs, pending conclusions, suite commits and latest sets. The adapter extracts branches via `strip_prefix("refs/heads/")` and uses current suite membership. Verus verifies event dispatch and admission from these inputs.
+- After the proved reply classification, `pr-open` reads the creation receipt. Rust `str::from_utf8` validates bytes and `str::trim` strips Unicode White_Space. The adapter passes that observation and raw configured repository bytes to `creation_number`. Production and independent proofs bind the HTTPS host, repository, `/pull/` path and ASCII decimal number. Only a valid number registers a reminder before GitHub readback. The command receipt retains original child status and output bytes.
 
+## Change the template language
 
-需要核对某个 PR 时，运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` 查询 GitHub。自 v0.2.1 起，PR 操作会在标准错误附带同仓其他本地待办。普通任务无需查询提醒。
-
-## 本仓验证
-
-产品位于 [`crates/pr`](../crates/pr)。在仓库根目录运行 `mise exec -- ./check.sh` 执行本仓的检查。 本地和 GitHub 使用同一份 Git DELTA、证明根与原生测试登记。macOS 单元执行 PR 状态的生产与独立测试证明、原生 PR 行为和发布配置检查，Linux 单元验证进程组退出，汇总作业读取原件。
-
-CLI 把 File::write 实际返回的字节数或系统错误交给 write_step。它假设成功计数不超过传入的剩余切片，Interrupted 由 Rust 的 io::ErrorKind 识别。继续时偏移严格增加，完整写入才刷新，刷新失败保留已写总数。复制文件描述符、写入或刷新失败时以 2 退出，错误事件包含业务退出码和实际发布字节数。生产根与独立预期共同编译 CLI 的判断源码。系统调用是否成功以及错误诊断能否写入 stderr 由实际文件描述符决定。
-
-PR 快照通过 `serde_json::Value::pointer` 读取 GitHub GraphQL 指定路径，并通过 `Value::as_str` 取得原字符串。缺失、null 和非字符串字段都交给 `snapshot_branch_oids` 作为缺失值。活动字段的选择、SHA 校验和错误顺序由该函数证明。`pr-status` 和 `pr-watch` 使用选出的提交，独立证明根和 gh 替身共同验收这条路径。
-
-快照证明读取 GraphQL 解码后的字段、布尔值、ID 和数组。JSON 语法及重复成员由 `serde_json` 和 `json_syntax` 读取。Rust 的有序集合将 ID 排成唯一序列，映射按原 ID 查找 suite，Verus 核对各套 latest 集合及其成员所属的 suite。配置中的必需检查按原顺序输出，缺项和失败的优先级由同源折叠决定。等候只由匹配的通知唤醒。GitHub workflow 通知有 attempt 时，run ID 和 attempt 一起确定完成事件。同一次等待中重复的通知不再发出 GraphQL 查询。
-
-`pr-status`、`pr-open` 和 `pr-watch` 共用检查上下文判定。有序集合和映射的查找返回在当前观察中已经登记的值。JSON 适配器区分显式 null 和缺失或其他类型的 conclusion。同源判定保留重复编号、待定 conclusion、suite 提交和 latest 集合拒绝的先后顺序。通知适配器以 `strip_prefix("refs/heads/")` 提取分支后缀，并用当前快照的集合查询 suite 归属。Verus 根据提取的值决定事件分派和准入。
-
-`pr-open` 在已证明的命令回复类型判定之后读取创建回执。Rust 标准库的 `str::from_utf8` 提供有效 UTF-8 或解码失败，`str::trim` 按 Unicode White_Space 去除两端字符。适配器将该观察和配置仓库的原字节交给 `creation_number`。生产与独立预期证明根绑定 HTTPS 主机、配置仓库、`/pull/` 路径和 ASCII 十进制编号。只有回执返回合法编号才登记提醒，再按编号查询 GitHub。原子进程状态和原输出字节仍随命令回执返回。
-
-要切换项目语言，在干净的工作区运行以下命令选择英文或简体中文。将生成文件和答案一起提交。
+Use the links above to read either edition. To switch the generated project language between English and Simplified Chinese, run this in a clean checkout and commit generated files with the answers.
 
 ```sh
 uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml --skip-answered --ask language
