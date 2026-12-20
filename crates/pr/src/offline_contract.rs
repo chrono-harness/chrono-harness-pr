@@ -14,6 +14,14 @@ verus! {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProcessObservation { Collected, Unfinished, WrongRequestCount, WrongExit, UnexpectedStderr, PrivateOutput }
 
+pub fn local_mock_path(scheme: bool, fragment: bool, authority: bool) -> (valid: bool)
+    ensures valid == (!scheme && !fragment && !authority),
+{ !(scheme || fragment || authority) }
+
+pub fn historical_coverage(count: usize) -> (complete: bool)
+    ensures complete == (count == 50),
+{ count == 50 }
+
 pub fn process_observation(completed: bool, calls: usize, requests: usize, observed: Option<u64>, expected: u64,
     empty_stderr: bool, contains_private: bool) -> (result: ProcessObservation)
     ensures result == if !completed { ProcessObservation::Unfinished }
@@ -162,6 +170,7 @@ mod offline {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+    // verus-boundary c1e1bfc6cfc0f772e30bee2848aa49214660f57ef21b18c547cfab56f41847ce Borrow the JSON fixture array.
     fn list(value: &Value) -> Result<&[Value]> {
         value
             .as_array()
@@ -170,6 +179,7 @@ mod offline {
     }
 
     // The recorded hashes use Python's sorted-key, ASCII JSON with spaced separators.
+    // verus-boundary e30dc129dd434f653ac4033b17c4c8ca9087a7db3768cd19065fb2215633ce25 Serialize JSON with the historical escaping convention.
     fn historical_json(value: &Value) -> String {
         match value {
             Value::Object(fields) => {
@@ -205,6 +215,7 @@ mod offline {
         }
     }
 
+    // verus-boundary 262c387f2778378716e919d5be6f77fd602ca34a8444ddef8b17939c1627d579 Parse calendar and clock fields with time after timestamp_shape.
     fn valid_time(s: &str) -> bool {
         if !super::timestamp_shape(s.as_bytes()) {
             return false;
@@ -222,6 +233,7 @@ mod offline {
         date_time().is_some()
     }
 
+    // verus-boundary 49ea1a6907a02298c0db303e1e86e99031064ec95608d0008843a29611689064 Traverse JSON and normalize observation_time_field values.
     fn normalize(value: &mut Value) -> Result<()> {
         match value {
             Value::Object(fields) => {
@@ -244,6 +256,7 @@ mod offline {
         Ok(())
     }
 
+    // verus-boundary f35b4a7d24a46c1143eb1a0ec7f5baa6bfbf48fd82939ac29e64aca4933ca322 Read JSON lines from the fixture file.
     fn lines(path: &Path) -> Result<Vec<Value>> {
         match fs::read_to_string(path) {
             Ok(s) => s
@@ -259,6 +272,7 @@ mod offline {
     struct FixtureException(Value);
 
     impl std::fmt::Display for FixtureException {
+        // verus-boundary 47a06785b0eb9e565b83268be0d49b1d0fe61ffd80fc854d1b4f8e6825c3262b Display a fixture exception through Rust formatting.
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "{}", self.0)
         }
@@ -266,12 +280,14 @@ mod offline {
 
     impl Error for FixtureException {}
 
+    // verus-boundary 2d8ecdb8f706401401ac874ffb6d5a55dda45694a0f57bfe62d60bba308db921 Serialize fixture assertion details.
     fn assertion(detail: Value, tuple: bool) -> Box<dyn Error> {
         Box::new(FixtureException(json!({
             "exception":"AssertionError", "detail":detail, "tuple":tuple
         })))
     }
 
+    // verus-boundary 0d125ec6bae91e81040635de8dc347bcda216bdd5ff82070c68b4c58978f541f Render the requested driver's exception format.
     fn driver_assertion(
         python_errors: bool,
         message: String,
@@ -285,6 +301,7 @@ mod offline {
         }
     }
 
+    // verus-boundary 03de2f5b3a29cb8bfff7d7645d28d0aaa692f19278581fda80851dc34b1bbec4 Attach the fixture name to serialized exception details.
     fn case_error(name: &str, error: Box<dyn Error>, python_errors: bool) -> Box<dyn Error> {
         if let (true, Some(ex)) = (python_errors, error.downcast_ref::<FixtureException>()) {
             if ex.0["exception"] == "AssertionError" && ex.0["tuple"] == true {
@@ -299,18 +316,21 @@ mod offline {
         format!("{name}: {error}").into()
     }
 
+    // verus-boundary 451be5c4272b7394b49d23b229a501aeba70f0f2307e2b4a7063d12daad41ae0 Borrow a required JSON field or format a fixture error.
     fn required_member<'a>(request: &'a Value, key: &str) -> Result<&'a Value> {
         request.get(key).ok_or_else(|| {
             Box::new(FixtureException(json!({"exception":"KeyError","key":key}))) as Box<dyn Error>
         })
     }
 
+    // verus-boundary baec12daa59d6209eb2d6d6bfdd8f1e1943b51e6e96a336318ff79ca3a331b6b Encode a filesystem exception for the driver.
     fn file_exception(path: &Path, error: std::io::Error) -> Box<dyn Error> {
         Box::new(FixtureException(json!({
             "exception":"OSError","errno":error.raw_os_error(),"path":path
         })))
     }
 
+    // verus-boundary 1abd39523aeaff1d26b98aeb9c2d044d4eb570c25c1b8060a2dd4f40ff365bae Parse mock URL fields for local_mock_path and accepts_mock_query.
     fn validate_url(args: &[String], request: &Value) -> Result<String> {
         let Some((url, prefix)) = args.split_last() else {
             return Err(assertion(json!(args), false));
@@ -328,12 +348,12 @@ mod offline {
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
         });
-        if scheme
-            || !fragment.is_empty()
-            || path
-                .strip_prefix("//")
-                .is_some_and(|v| !v.is_empty() && !v.starts_with('/'))
-        {
+        if !super::local_mock_path(
+            scheme,
+            !fragment.is_empty(),
+            path.strip_prefix("//")
+                .is_some_and(|v| !v.is_empty() && !v.starts_with('/')),
+        ) {
             return Err(assertion(json!(args), false));
         }
         let path = path.strip_prefix("//").unwrap_or(path);
@@ -368,6 +388,7 @@ mod offline {
         Ok(first.to_owned())
     }
 
+    // verus-boundary 4ce06e33a093d3c93c6adc3102ca8d41ec3f4d44a08470b19c3d39d6fa7d97ee Serialize ordered JSON using the fixture number format.
     fn ordered_json(value: &json_syntax::JsonValue) -> String {
         use json_syntax::JsonValue;
         match value {
@@ -420,6 +441,7 @@ mod offline {
         }
     }
 
+    // verus-boundary a908324fcd59dbe2c16ef5457d09de978ed359dabb900757bfafd6f1b61575a1 Decode JSON value kinds using fixture truth semantics.
     fn truthy(value: &Value) -> bool {
         match value {
             Value::Null => false,
@@ -431,6 +453,7 @@ mod offline {
         }
     }
 
+    // verus-boundary 24efded466ddcf5332e027300b7b74521cb377de59c9ac3b2ab7a6c8b7c9355c Normalize newline encodings in captured text.
     fn splitline_count(data: &str) -> usize {
         let normalized = data.replace("\r\n", "\n");
         normalized
@@ -441,6 +464,7 @@ mod offline {
             .count()
     }
 
+    // verus-boundary cf288025ccad1546646d95135565cbfc8ee4a0ab701cbee8e85e4817bd3dedc3 Append a fixture observation to the requested file.
     fn append_line(path: &str, line: &str) -> std::io::Result<()> {
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
@@ -450,6 +474,7 @@ mod offline {
         writeln!(file, "{line}")
     }
 
+    // verus-boundary 4134108206e67b09ab2638cd43dc26e0cbc9df9f64c9303cbdbd0fe85b165961 Write the recorded mock exception or forward the fixture exit.
     pub fn replay_mock(args: &[String], receipt: &Path) -> Result<i32> {
         match consume_mock_request(args) {
             Err(error) if error.is::<FixtureException>() => {
@@ -461,6 +486,7 @@ mod offline {
         }
     }
 
+    // verus-boundary d25f24d335cc0cb18413c2bceee40740a4b2511d0fd8fd9830c6fcff438dda33 Read the recorded exchange and emit the selected mock_reply.
     pub(super) fn consume_mock_request(args: &[String]) -> Result<i32> {
         use json_syntax::{JsonParse, JsonValue};
         use std::io::{Read, Write};
@@ -532,6 +558,7 @@ mod offline {
         Ok(exit)
     }
 
+    // verus-boundary 2386595b3527a5722fca9d27ef453b45204274334e770a381f696af6373691d8 Decode stdin and URL fields from recorded command JSON.
     fn validate_call(call: &Value, request: &Value) -> Result<String> {
         let args: Vec<String> = serde_json::from_value(call["args"].clone())?;
         if call["stdin"] != "" {
@@ -540,6 +567,7 @@ mod offline {
         validate_url(&args, request)
     }
 
+    // verus-boundary 6b04be8cd79f96e10ab8e0f646ace896f88dd7d053da1e39429d2ba2051984e5 Execute the isolated fixture and compare process_observation against its receipts.
     fn run(
         binary: &Path,
         case: &Value,
@@ -692,6 +720,7 @@ mod offline {
         Ok(value)
     }
 
+    // verus-boundary a4ac4f115d07d509382e19f235f99d47828c57581beabd553096e8bc6272e1c0 Load historical and additional JSON snapshots under historical_coverage and replay their commands.
     pub fn check(binary: &Path, fixture: Option<&Path>, python_errors: bool) -> Result<()> {
         let history: Value = match fixture {
             Some(path) => serde_json::from_slice(&fs::read(path)?)?,
@@ -706,7 +735,7 @@ mod offline {
         let additional_requests = list(&extra["requests"])?;
         let additional_start = serde_json::from_value(extra["additional_request_start"].clone())?;
         let cases = list(&history["cases"])?;
-        if cases.len() != 50 {
+        if !super::historical_coverage(cases.len()) {
             return Err("all 50 historical snapshots are required".into());
         }
         let mut baseline = None;
@@ -820,6 +849,7 @@ mod offline {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a8f2aa4d06a9de5e8d2d774ec682e639e5cd5b7c92a0397e76058e914962f0dc Inspect process arguments for the fixture invocation.
 fn is_fixture(program: &std::ffi::OsStr) -> bool {
     let program = std::path::Path::new(program);
     program.file_name() == Some("gh".as_ref())
@@ -832,6 +862,7 @@ fn is_fixture(program: &std::ffi::OsStr) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f0477469f4c27ca4d6abaa2fafa21966ed6a1b24b8733313833d7f33b8961c13 Dispatch the fixture process and report its diagnostics.
 pub fn dispatch_fixture(program: &std::ffi::OsStr) {
     if !is_fixture(program) {
         return;
@@ -846,6 +877,7 @@ pub fn dispatch_fixture(program: &std::ffi::OsStr) {
 
 /// Run the offline suite against the binary selected by the caller.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c13e9351395af76890b502048b28e3f8c7e9de43510213752b601f939f98d2df Read fixture paths and present the offline verification result.
 pub fn verify(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let (binary, fixture, python_errors) = match args {
         [binary] => (binary, None, false),

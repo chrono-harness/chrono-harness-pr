@@ -68,6 +68,7 @@ const DEFAULT: &[u8] = br#"{
 "#;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ca15fa5e7489f700baa9edcec4f789eddb19c89b99135d3aa380d4c613826ce7 Apply initial and published to filesystem metadata and link results.
 pub fn setup(
     policy: &Path,
     stage: impl FnOnce(&Path) -> Result<PathBuf, u8>,
@@ -119,6 +120,7 @@ pub fn setup(
 
 #[cfg(not(verus_keep_ghost))]
 #[allow(dead_code)]
+// verus-boundary d513d0a7fca3abe689f0a32f9f6390b1104fc65dbd60b360a17c734edf774013 Install signal handlers and invoke filesystem staging helpers.
 fn main() -> std::process::ExitCode {
     use std::{
         ffi::OsString,
@@ -127,6 +129,7 @@ fn main() -> std::process::ExitCode {
         sync::atomic::{AtomicBool, Ordering},
     };
     static STOP: AtomicBool = AtomicBool::new(false);
+    // verus-boundary d345224a7a2dbecd1966f33a6781c3082c122bcc7433f1f96b11ff0797346ddb Store the Unix interruption signal in the process atomic.
     extern "C" fn stop(_: i32) {
         STOP.store(true, Ordering::Relaxed);
     }

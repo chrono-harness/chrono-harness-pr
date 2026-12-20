@@ -153,6 +153,55 @@ verus! {
 
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn request_identity_and_conflicting_inputs() {
+    expect_snapshot_true(matches!(policy::contribution(true, None, 7, false), policy::Contribution::ExcludeOwner));
+    expect_snapshot_true(matches!(policy::contribution(false, Some(7), 7, false), policy::Contribution::RejectChanged));
+    expect_snapshot_true(matches!(policy::contribution(false, Some(8), 7, true), policy::Contribution::RejectChanged));
+    expect_snapshot_true(matches!(policy::contribution(false, Some(7), 7, true), policy::Contribution::Inspect));
+    expect_snapshot_true(policy::head_options(true, true).is_err());
+    expect_snapshot_true(policy::message_options(false, true, true).is_ok());
+    expect_snapshot_true(policy::message_options(false, false, true).is_err());
+    expect_snapshot_true(policy::message_options(true, true, false).is_err());
+    expect_snapshot_true(policy::message_options(true, false, false).is_ok());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn queue_rejects_unbound_evidence_and_rechecks_merge_policy() {
+    expect_snapshot_true(policy::merge_wakeup(true, true, false, true, true));
+    expect_snapshot_true(!policy::merge_wakeup(false, true, true, true, true));
+    expect_snapshot_true(!policy::merge_wakeup(true, true, false, false, true));
+    expect_snapshot_true(policy::queue_pending(true, false, false, false, true, false, policy::AutoMerge::Queue));
+    expect_snapshot_true(!policy::queue_pending(true, false, false, true, true, false, policy::AutoMerge::Queue));
+    expect_snapshot_true(!policy::queue_pending(true, false, true, false, true, false, policy::AutoMerge::Queue));
+    let no_rows = policy::receipt_detail("passed", "h", "h", true, &[], false, false);
+    expect_snapshot_true(no_rows.is_err());
+    expect_snapshot_true(!policy::github_name(&[], policy::NameKind::Login));
+    expect_snapshot_true(policy::github_name(&[97,91,93], policy::NameKind::Login));
+    expect_snapshot_true(!policy::github_name(&[97,91,93], policy::NameKind::Organization));
+    expect_snapshot_true(policy::github_name(&[46,97], policy::NameKind::Project));
+    expect_snapshot_true(!policy::github_name(&[46,97], policy::NameKind::RepositoryPart));
+    let dirty = policy::queue_rejections(true, Some(false), None, true, true, true, true, true);
+    expect_snapshot_true(dirty.conflict && !dirty.unknown);
+    let missing = policy::queue_rejections(true, None, None, false, false, true, false, true);
+    expect_snapshot_true(missing.unknown && missing.draft && missing.candidate && missing.identity);
+    let latest = policy::select_check(&[(9, true), (7, true), (9, true)]);
+    expect_snapshot_true(matches!(latest, policy::CheckSelection::Latest(2)));
+    let mismatch = policy::select_check(&[(1, false), (2, true)]);
+    expect_snapshot_true(matches!(mismatch, policy::CheckSelection::Mismatch));
+    let invalid = policy::select_check(&[(0, true)]);
+    expect_snapshot_true(matches!(invalid, policy::CheckSelection::Mismatch));
+    expect_snapshot_true(matches!(policy::select_check(&[]), policy::CheckSelection::Missing));
+    expect_snapshot_true(policy::confirmed_requirements(true, false));
+    expect_snapshot_true(!policy::confirmed_requirements(true, true));
+    expect_snapshot_true(!policy::confirmed_requirements(false, false));
+    expect_snapshot_true(!policy::request_after_green(true, true, false, false));
+    expect_snapshot_true(!policy::request_after_green(true, true, true, true));
+    expect_snapshot_true(policy::request_after_green(true, true, true, false));
+    expect_snapshot_true(!policy::queue_receipt(true, false, true));
+    expect_snapshot_true(!policy::queue_receipt(true, true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn protected_receipt_green_binds_head_and_all_required_states() {
     proof {
         reveal_strlit("passed"); reveal_strlit("head"); reveal_strlit("other");

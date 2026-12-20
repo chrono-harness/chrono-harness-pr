@@ -37,6 +37,7 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 495732661efa7ba110659a914a80625fc01073394531f52d5514f47552c2e9a6 Percent-encode branch bytes for GitHub REST paths.
 pub(super) fn encoded(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -51,6 +52,7 @@ pub(super) fn encoded(text: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 22c7a5974b22bcb0c76535c0e54edd32322af8de04d32741b0419d1c7f9b39cd Encode canonical JSON bytes for the policy fingerprint.
 pub(super) fn fingerprint(value: &Value) -> String {
     // The original fingerprint uses sorted compact JSON with Python's ensure_ascii.
     let serialized = serde_json::to_string(value).expect("JSON value");
@@ -79,6 +81,7 @@ pub(super) struct GitHub {
 
 #[cfg(not(verus_keep_ghost))]
 impl GitHub {
+    // verus-boundary 5e3a51da3dd81bad7eb894089b242ba217bfb28fc1164e44bf8d134fb305dd61 Read the process environment for the GitHub transport.
     pub fn new() -> Result<Self> {
         let root = env::current_dir().map_err(|_| Error::response())?;
         let environment = env::vars_os()
@@ -86,6 +89,7 @@ impl GitHub {
             .collect();
         Ok(Self { root, environment })
     }
+    // verus-boundary 49ffa6374652fc238ac4838a5ec82b7e98c676a2396280862ea3a443b134d3df Invoke gh and decode its JSON response or process error.
     pub fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
         let mut query = params
             .iter()
@@ -145,6 +149,7 @@ impl GitHub {
             )
         })
     }
+    // verus-boundary 4e679e32440967477c811f326bad41fc33c13d072519cd592f1865e7c40ddac3 Fetch numbered GitHub pages and apply queue_page_state to their sizes.
     pub fn pages(
         &self,
         path: &str,

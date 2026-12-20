@@ -53,6 +53,7 @@ pub(crate) fn publication_exit(business: u8, published: bool) -> (code: u8)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f407142671e22b008f62c830859201bd11f2d02a77c1d4c5218e705022b384b9 Open process streams and emit CLI output under the publication policy.
 fn main() -> std::process::ExitCode {
     use std::fs::File;
     use std::io::{self, Write};
