@@ -68,6 +68,7 @@ struct Config {
     gh: String,
     gh_app: Option<String>,
     worktree_origin: Option<WorktreeOriginConfig>,
+    worktree_program: Option<String>,
     required_checks: Vec<String>,
     api_timeout_seconds: u64,
     watch_timeout_seconds: u64,
@@ -502,20 +503,7 @@ fn event_base(repository: &str) -> Result<Option<String>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
-    use std::io::{ErrorKind, Write};
-
-    let directory = path.parent().expect("default config has a parent");
-    checked_host_path(directory)?;
-    let policy_path = directory.join("pr-policy.json");
-    checked_host_path(&policy_path)?;
-    let mut policy: serde_json::Map<String, Value> =
-        serde_json::from_slice(&read_bounded(&policy_path, PR_CONFIG_LIMIT)?)
-            .map_err(|e| format!("{}: {e}", policy_path.display()))?;
-    if policy.contains_key("repository") || policy.contains_key("base") {
-        return Err("pr-policy.json must leave repository and base to the origin binding".into());
-    }
-
+fn local_env() -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = [
         "PATH",
         "HOME",
@@ -531,38 +519,58 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
     .filter_map(|key| std::env::var(key).ok().map(|value| (key.into(), value)))
     .collect();
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-    let git = which::which_in("git", env.get("PATH"), root)
+    env
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn git_query(root: &Path, program: &str, timeout: u64, args: &[&str]) -> Result<String, String> {
+    let env = local_env();
+    let git = which::which_in(program, env.get("PATH"), root)
         .map_err(|e| format!("cannot resolve git: {e}"))?;
+    let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let process = gh_process::run(
+        root,
+        &git,
+        &argv,
+        &env,
+        &[],
+        Duration::from_secs(timeout),
+        PR_CONFIG_LIMIT,
+    )
+    .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    let operation = args.join(" ");
+    if let Some(failure) = process.failure {
+        return Err(format!("git {operation}: {failure}"));
+    }
+    if process.exit_code != Some(0) || process.signal.is_some() {
+        // Git diagnostics and an origin URL may contain credentials.
+        return Err(format!(
+            "git {operation} failed (exit {:?}, signal {:?})",
+            process.exit_code, process.signal
+        ));
+    }
+    String::from_utf8(process.stdout).map_err(|_| format!("git {operation}: output is not UTF-8"))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+
+    let directory = path.parent().expect("default config has a parent");
+    checked_host_path(directory)?;
+    let policy_path = directory.join("pr-policy.json");
+    checked_host_path(&policy_path)?;
+    let mut policy: serde_json::Map<String, Value> =
+        serde_json::from_slice(&read_bounded(&policy_path, PR_CONFIG_LIMIT)?)
+            .map_err(|e| format!("{}: {e}", policy_path.display()))?;
+    if policy.contains_key("repository") || policy.contains_key("base") {
+        return Err("pr-policy.json must leave repository and base to the origin binding".into());
+    }
     let timeout = policy["api_timeout_seconds"]
         .as_u64()
         .filter(|seconds| (1..=3600).contains(seconds))
         .ok_or("invalid pr-policy.json API timeout")?;
-    let query = |args: &[&str]| -> Result<String, String> {
-        let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let process = gh_process::run(
-            root,
-            &git,
-            &argv,
-            &env,
-            &[],
-            Duration::from_secs(timeout),
-            PR_CONFIG_LIMIT,
-        )
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
-        let operation = args.join(" ");
-        if let Some(failure) = process.failure {
-            return Err(format!("git {operation}: {failure}"));
-        }
-        if process.exit_code != Some(0) || process.signal.is_some() {
-            // Git diagnostics and an origin URL may contain credentials.
-            return Err(format!(
-                "git {operation} failed (exit {:?}, signal {:?})",
-                process.exit_code, process.signal
-            ));
-        }
-        String::from_utf8(process.stdout)
-            .map_err(|_| format!("git {operation}: output is not UTF-8"))
-    };
+    let query = |args: &[&str]| git_query(root, "git", timeout, args);
     let url = query(&["config", "--get", "remote.origin.url"])?;
     let repository =
         origin_repository(url.trim()).ok_or("origin must identify a GitHub owner/repository")?;
@@ -636,6 +644,7 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
 #[cfg(not(verus_keep_ghost))]
 struct Client {
     root: PathBuf,
+    host_repository: bool,
     config: Config,
     executable: String,
     env: BTreeMap<String, String>,
@@ -678,6 +687,10 @@ impl Client {
         let config_bytes = read_bounded(&path, PR_CONFIG_LIMIT)?;
         let mut config: Config =
             serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
+        let host_repository = args
+            .values
+            .get("--repository")
+            .is_none_or(|repo| repo.eq_ignore_ascii_case(&config.repository));
         if matches!(
             args.command.as_str(),
             "pr-open" | "pr-watch" | "pr-merge-watch"
@@ -743,6 +756,7 @@ impl Client {
         );
         let mut client = Self {
             root,
+            host_repository,
             config,
             executable: executable.to_str().ok_or("gh path must be UTF-8")?.into(),
             env,
@@ -1503,6 +1517,95 @@ impl Client {
         }
     }
 
+    fn sync_default_branch(&mut self) -> Result<Option<Value>, String> {
+        let path = self.root.join(".chrono-harness/worktree.json");
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        checked_host_path(&path)?;
+        let config = snapshot::response(&read_bounded(&path, PR_CONFIG_LIMIT)?)?;
+        if config["schema"] != "chrono-worktree-config/v3" {
+            return Err("unsupported worktree registration".into());
+        }
+        match config.get("sync_default_branch").and_then(Value::as_bool) {
+            Some(false) => return Ok(None),
+            None if config.get("sync_default_branch").is_some() => {
+                return Err("invalid sync_default_branch".into());
+            }
+            _ => {}
+        }
+        let remote = snapshot::field(&config, "/remote")?;
+        if !branch(remote) {
+            return Err("invalid registered remote".into());
+        }
+        let git = snapshot::field(&config, "/git/program")?;
+        let timeout = self.config.api_timeout_seconds;
+        let urls = git_query(
+            &self.root,
+            git,
+            timeout,
+            &["remote", "get-url", "--all", remote],
+        )?;
+        let mut lines = urls.lines();
+        let repo = lines.next().and_then(origin_repository);
+        if lines.next().is_some()
+            || !repo.is_some_and(|r| r.eq_ignore_ascii_case(&self.config.repository))
+        {
+            return Ok(Some(
+                json!({"status":"skipped","reason":"remote_repository_mismatch"}),
+            ));
+        }
+        let program = self
+            .config
+            .worktree_program
+            .as_deref()
+            .unwrap_or("chrono-worktree");
+        let env = local_env();
+        let executable = which::which_in(program, env.get("PATH"), &self.root)
+            .map_err(|e| format!("cannot resolve worktree program: {e}"))?;
+        let argv = [
+            "sync-default".into(),
+            "--host-root".into(),
+            self.root
+                .to_str()
+                .ok_or("worktree root must be UTF-8")?
+                .to_owned(),
+        ];
+        let process = gh_process::run(
+            &self.root,
+            &executable,
+            &argv,
+            &env,
+            &[],
+            Duration::from_secs(timeout),
+            self.config.output_limit_bytes,
+        )
+        .map_err(|e| format!("sync-default: {e}"))?;
+        self.result["receipts"]
+            .as_array_mut()
+            .unwrap()
+            .push(process_receipt(&executable, &argv, &process));
+        if let Some(failure) = process.failure {
+            return Err(format!("sync-default: {failure}"));
+        }
+        if process.exit_code != Some(0) || process.signal.is_some() {
+            return Err(format!(
+                "sync-default failed (exit {:?}, signal {:?})",
+                process.exit_code, process.signal
+            ));
+        }
+        let mut reply = snapshot::response(&process.stdout)?;
+        let sync = reply
+            .get_mut("default_branch_sync")
+            .ok_or("missing default_branch_sync")?;
+        for field in ["status", "reason"] {
+            if !sync[field].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(format!("invalid default_branch_sync.{field}"));
+            }
+        }
+        Ok(Some(sync.take()))
+    }
+
     fn read_merge(&mut self, number: u64, expected: Option<&str>) -> Result<bool, String> {
         let repository = self.config.repository.clone();
         let endpoint = format!("repos/{repository}/pulls/{number}");
@@ -1547,6 +1650,30 @@ impl Client {
         self.result["observed_head"] = json!(head);
         self.result["merge_commit"] = json!(commit);
         self.result["outcome"] = json!(outcome);
+        let ci = ["CI", "GITHUB_ACTIONS"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+        if pr["base"]["repo"]["default_branch"]
+            .as_str()
+            .is_some_and(|default| {
+                branch(default)
+                    && verified_snapshot::sync_after_merge(
+                        outcome,
+                        base,
+                        default,
+                        self.host_repository,
+                        ci,
+                    )
+            })
+        {
+            match self.sync_default_branch() {
+                Ok(None) => {}
+                Ok(Some(sync)) => self.result["default_branch_sync"] = sync,
+                Err(reason) => {
+                    self.result["default_branch_sync"] = json!({"status":"failed","reason":reason})
+                }
+            }
+        }
         Ok(outcome == "pending")
     }
 

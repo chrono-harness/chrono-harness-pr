@@ -54,6 +54,13 @@
   {"requirement":"pr/open-pr-lifetime","criterion":"58f2b77762275ace9407169fa03583043ba6216c","kind":"document","path":"README.md","owner":"host"},
   {"requirement":"pr/open-pr-lifetime","criterion":"58f2b77762275ace9407169fa03583043ba6216c","kind":"rule","rule":"job.wait","repository":"chrono-harness/chrono-harness-instructions","sha256":"121bee2baad3fa5bf8a5dc3432af81f7710ebb4799e9881800eb28d91538c2d5"},
 
+  {"requirement":"pr/open-pr-lifetime","criterion":"a6da9338155fd7f9438c715cd87192ad3632897e","kind":"source","path":"crates/pr/src/lib.rs","owner":"pr"},
+  {"requirement":"pr/open-pr-lifetime","criterion":"a6da9338155fd7f9438c715cd87192ad3632897e","kind":"proof","path":"crates/pr/src/verified_snapshot.rs","owner":"pr"},
+  {"requirement":"pr/open-pr-lifetime","criterion":"a6da9338155fd7f9438c715cd87192ad3632897e","kind":"test","path":"crates/pr/tests/lifecycle.rs","owner":"pr-tests"},
+  {"requirement":"pr/open-pr-lifetime","criterion":"a6da9338155fd7f9438c715cd87192ad3632897e","kind":"test","path":"crates/pr/tests/verified_snapshot.rs","owner":"pr-tests"},
+  {"requirement":"pr/open-pr-lifetime","criterion":"a6da9338155fd7f9438c715cd87192ad3632897e","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"pr/open-pr-lifetime","criterion":"a6da9338155fd7f9438c715cd87192ad3632897e","kind":"rule","rule":"candidate.landing","repository":"chrono-harness/chrono-harness-instructions","sha256":"a536d9b61f625f03410c27cb29b076bca5fb4373e993e7966e3a50631ae9fcfa"},
+
   {"requirement":"pr/pull-request-operations","criterion":"2866be8d436032b28f918015931887d390e1e256","kind":"source","path":"crates/pr/src/lib.rs","owner":"pr"},
   {"requirement":"pr/pull-request-operations","criterion":"2866be8d436032b28f918015931887d390e1e256","kind":"test","path":"crates/pr/tests/lifecycle.rs","owner":"pr-tests"},
   {"requirement":"pr/pull-request-operations","criterion":"2866be8d436032b28f918015931887d390e1e256","kind":"rule","rule":"collaboration.github-contribution","repository":"chrono-harness/chrono-harness-instructions","sha256":"d682b52ebbd0dc507527aeb89ea2b61c90433e3e253437fd7b14cf2292fde668"},

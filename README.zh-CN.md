@@ -88,6 +88,10 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 `pr-merge-watch` 等待指定编号的 PR 实际合并。调用方先连接原始 GitHub 通知流，再启动命令。组件先读取该 PR；已合并时返回 0 并给出 `merge_commit`，关闭未合并返回 1。打开的 PR 即使检查全绿也继续等待。匹配的关闭通知触发 GitHub 回读。给出 `--head-sha` 时，推送更新通知也触发回读，提交不符返回 4。通道关闭、超时或回读失败返回 2，JSON 保留错误原因。需要一直等到合并的入口可以传入 `--no-deadline`。它会等待通知流，直到收到相关事件或通道关闭。每次 GitHub 回读仍使用该宿主的 API 时限。
 
+本地 `pr-merge-watch` 确认合入 GitHub 当前默认分支后，核对宿主仓库和 `.chrono-harness/worktree.json` 登记远端的拉取地址。匹配时在调用方检出根执行一次 `chrono-worktree sync-default --host-root ROOT`。可在 PR 配置中用 `worktree_program` 指定可执行文件。参数直接传递。在工作树配置中将 `sync_default_branch` 设为 `false` 可关闭。CI（`CI` 或 `GITHUB_ACTIONS` 非空）、未登记、仓库或分支不匹配、未确认合并时均不触发同步。
+
+单独读取 `default_branch_sync` 的 `status` 和 `reason`。同步程序成功时返回其报告，保留可选的 `remote`、`branch`、`target` 和 `after`。程序缺失、超时、非零退出或报告无效时，同步报告失败，已确认的合并仍退出 0。同步沿用 API 时限和输出上限，保留子进程回执。未选装的宿主沿用原结果。
+
 `pr-watch --until-terminal` 在中间读数仍为 pending 时保留同一通知流和截止时间，继续等下一个匹配事件。已读到终态、head 变化、无法判定的结果或通知失败时返回。缺省模式可在观察到进展后返回。
 
 旧预览版 v0.1.0-alpha.1 使用 v2 配置与操作账本。升级时将配置改为 v3，删除 `state_directory`、`state_producer`，重新查询指定 PR。旧预览版及其原校验文件仍可从对应标签取得。

@@ -347,6 +347,7 @@ impl Host {
         if self.root.path().join("git").exists() {
             command
                 .env("PATH", self.root.path())
+                .env_remove("CI")
                 .env_remove("GITHUB_ACTIONS");
             let event = self.root.path().join("event.json");
             if event.exists() {
@@ -4318,6 +4319,232 @@ fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
     let call: Value = serde_json::from_slice(&fs::read(cwd.join("calls.jsonl")).unwrap()).unwrap();
     assert_eq!(call, json!({"args": args, "stdin": ""}));
     assert!(!cwd.join("delivered.jsonl").exists());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_syncs_only_the_registered_local_default() {
+    let sync = json!({"status":"updated","reason":"fast_forward","remote":"upstream",
+        "branch":"trunk","target":OTHER,"after":OTHER});
+    let host = merge_host(json!({"default_branch_sync":sync}), 0);
+    let (code, result) = host.run(&["pr-merge-watch", "--pr", "42", "--head-sha", HEAD]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["default_branch_sync"], sync, "{result}");
+    let calls = host.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[1]["args"],
+        json!(["remote", "get-url", "--all", "upstream"])
+    );
+    assert_eq!(
+        calls[2],
+        json!({"args":["sync-default","--host-root",
+        host.root.path().canonicalize().unwrap()],"stdin":""})
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn merged_pull() -> Value {
+    json!({"number":42,"state":"closed","merged":true,"merge_commit_sha":OTHER,
+        "head":{"sha":HEAD},"base":{"repo":{"full_name":"example/host",
+        "default_branch":"trunk"},"ref":"trunk"}})
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn register_sync(host: &Host) {
+    let root = host.root.path();
+    for name in ["git", "chrono-worktree"] {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_chrono-pr-test-gh"), root.join(name))
+            .unwrap();
+    }
+    fs::write(
+        root.join(".chrono-harness/worktree.json"),
+        r#"{"schema":"chrono-worktree-config/v3","remote":"upstream","git":{"program":"git"}}"#,
+    )
+    .unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn merge_host(reply: Value, exit: i32) -> Host {
+    let host = Host::new(vec![
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
+        json!({"prefix":["remote","get-url"],"credential":"native","stdin":"",
+            "stdout":"git@github.com:Example/Host.git\n"}),
+        json!({"prefix":["sync-default","--host-root"],"credential":"native","stdin":"",
+            "stdout":reply.to_string(),"exit":exit,"stderr":"worktree diagnostic"}),
+    ]);
+    register_sync(&host);
+    host
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_notification_runs_the_configured_program_once_after_readback() {
+    let mut open = merged_pull();
+    open["state"] = json!("open");
+    open["merged"] = json!(false);
+    let sync = json!({"status":"skipped","reason":"dirty"});
+    let host = Host::new(vec![
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":open.to_string()}),
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
+        json!({"prefix":["remote","get-url"],"stdout":"https://github.com/example/host\n"}),
+        json!({"prefix":["sync-default","--host-root"],"stdout":json!({"default_branch_sync":sync}).to_string()}),
+    ]);
+    register_sync(&host);
+    let program = "./worktree $(literal)";
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_chrono-pr-test-gh"),
+        host.root.path().join(program),
+    )
+    .unwrap();
+    let path = host.root.path().join(".chrono-harness/pr.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    config["worktree_program"] = json!(program);
+    host.write_config(config);
+    let closed = json!({"action":"closed","repository":{"full_name":"example/host"},
+        "pull_request":{"number":42}});
+    let (code, result) = host.run_with_input(
+        &["pr-merge-watch", "--pr", "42"],
+        format!("{closed}\n").as_bytes(),
+        false,
+    );
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["notification_readbacks"], 1);
+    assert_eq!(result["default_branch_sync"], sync, "{result}");
+    assert!(
+        result["receipts"][2]["argv"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("worktree $(literal)")
+    );
+    assert_eq!(host.calls().len(), 4);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_keeps_the_original_timeout_receipt_without_retrying_sync() {
+    let host = Host::new(vec![
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
+        json!({"prefix":["remote","get-url"],"stdout":"https://github.com/example/host\n"}),
+        json!({"prefix":["sync-default","--host-root"],"sleep_ms":3000}),
+    ]);
+    register_sync(&host);
+    let path = host.root.path().join(".chrono-harness/pr.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    config["api_timeout_seconds"] = json!(1);
+    host.write_config(config);
+    let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["outcome"], "passed");
+    assert_eq!(
+        result["default_branch_sync"]["status"], "failed",
+        "{result}"
+    );
+    assert_eq!(result["receipts"][1]["timed_out"], true);
+    assert_eq!(host.calls().len(), 3);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_leaves_unrelated_hosts_and_unconfirmed_merges_alone() {
+    for (field, value, expected) in [
+        ("/base/ref", json!("dev"), 0),
+        ("/base/repo/default_branch", Value::Null, 0),
+        ("/head/sha", json!(OTHER), 4),
+        ("/merged", json!(false), 1),
+        ("/merge_commit_sha", Value::Null, 2),
+        ("/base/repo/full_name", json!("other/host"), 0),
+        ("ci", Value::Null, 0),
+        ("unregistered", Value::Null, 0),
+        ("disabled", Value::Null, 0),
+    ] {
+        let mut pr = merged_pull();
+        if field.starts_with('/') {
+            *pr.pointer_mut(field).unwrap() = value;
+        }
+        let repo = pr["base"]["repo"]["full_name"].as_str().unwrap();
+        let host = Host::new(vec![
+            json!({"prefix":["api",format!("repos/{repo}/pulls/42")],
+            "stdout":pr.to_string()}),
+        ]);
+        if field != "unregistered" {
+            register_sync(&host);
+        }
+        if field == "ci" {
+            fs::write(host.root.path().join("event.json"), "{}").unwrap();
+        }
+        if field == "disabled" {
+            fs::write(host.root.path().join(".chrono-harness/worktree.json"),
+                r#"{"schema":"chrono-worktree-config/v3","remote":"upstream","git":{"program":"git"},"sync_default_branch":false}"#).unwrap();
+        }
+        let (code, result) = host.run(&[
+            "pr-merge-watch",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--repository",
+            repo,
+        ]);
+        assert_eq!(code, expected, "{field} {result}");
+        assert!(
+            result.get("default_branch_sync").is_none(),
+            "{field} {result}"
+        );
+        assert_eq!(host.calls().len(), 1, "{field}");
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_rejects_a_different_local_remote_without_disclosing_its_url() {
+    let host = Host::new(vec![
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
+        json!({"prefix":["remote","get-url"],"stdout":"https://token@github.com/other/host.git\n"}),
+    ]);
+    register_sync(&host);
+    let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(
+        result["default_branch_sync"]["status"], "skipped",
+        "{result}"
+    );
+    assert_eq!(host.calls().len(), 2);
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+    assert!(!result.to_string().contains("token"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_preserves_the_merge_when_sync_fails() {
+    for (reply, exit) in [
+        (
+            json!({"default_branch_sync":{"status":"updated","reason":"ok"}}),
+            2,
+        ),
+        (json!({"default_branch_sync":{"status":"updated"}}), 0),
+        (
+            json!({"default_branch_sync":{"status":null,"reason":"ok"}}),
+            0,
+        ),
+    ] {
+        let host = merge_host(reply, exit);
+        let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "passed");
+        assert_eq!(result["pr_state"], "MERGED");
+        assert_eq!(result["merge_commit"], OTHER);
+        assert!(result["error"].is_null());
+        assert_eq!(
+            result["default_branch_sync"]["status"], "failed",
+            "{result}"
+        );
+        assert!(result["default_branch_sync"]["reason"].is_string());
+        let receipt = &result["receipts"][1];
+        assert_eq!(receipt["exit_code"], exit);
+        assert_eq!(receipt["stderr_bytes"], json!(b"worktree diagnostic"));
+        assert_eq!(host.calls().len(), 3);
+    }
 }
 
 #[test]

@@ -112,6 +112,10 @@ Closed channels, timeout and query errors yield unknown. Only expiration of the 
 
 Connect the original notification stream before `pr-merge-watch`. An already merged PR returns 0 with `merge_commit`. Closed unmerged returns 1. An open PR keeps waiting even after green checks. A matching close triggers readback. With `--head-sha`, push updates also trigger readback and mismatches exit 4. Channel closure, timeout or readback failure returns 2 with the cause in JSON. `--no-deadline` waits for relevant notifications or closure while keeping the API limit per GitHub read.
 
+On a local merge into GitHub's current default branch, `pr-merge-watch` checks the host repository and the fetch URL of the remote in `.chrono-harness/worktree.json`. A matching registration runs `chrono-worktree sync-default --host-root ROOT` once from the caller checkout. Set `worktree_program` in the PR config to choose another executable. Arguments are passed directly. Set `sync_default_branch` to `false` in the worktree config to opt out. CI (`CI` or `GITHUB_ACTIONS` set to a nonempty value), missing registration, a different repository or base, and unconfirmed merges never trigger sync.
+
+Read `default_branch_sync.status` and `reason` separately from the merge. A successful child returns the worktree report, including any `remote`, `branch`, `target` and `after`. Missing programs, timeouts, nonzero exits and invalid reports yield a sync failure while the confirmed merge still exits 0. The command uses the API timeout and output limit and retains the child receipt. Hosts without this integration keep the existing result.
+
 For the old v0.1.0-alpha.1 preview with v2 configuration and an operation ledger, upgrade to v3, remove `state_directory` and `state_producer` and requery the PR. The old tag retains that preview and its checksums.
 
 <a id="只有-actions-运行编号时等待-pr-检查"></a>
