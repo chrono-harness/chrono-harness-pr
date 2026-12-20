@@ -126,6 +126,43 @@ pub fn valid_config(base: bool, gh: bool, app: bool, total: usize, unique: usize
     ensures ok == (base && gh && app && total > 0 && total == unique && valid_names && limits),
 { base && gh && app && total != 0 && unique == total && valid_names && limits }
 
+pub enum Contribution { ExcludeOwner, RejectChanged, Inspect }
+
+pub fn contribution(owner: bool, id: Option<u64>, requested: u64, same_author: bool)
+    -> (decision: Contribution)
+    ensures
+        (decision == Contribution::ExcludeOwner) == owner,
+        (decision == Contribution::Inspect) == (!owner && id == Some(requested) && same_author),
+        (decision == Contribution::RejectChanged) == (!owner && (id != Some(requested) || !same_author)),
+{
+    if owner { Contribution::ExcludeOwner }
+    else if id != Some(requested) || !same_author { Contribution::RejectChanged }
+    else { Contribution::Inspect }
+}
+
+pub fn message_options(file: bool, title: bool, body: bool) -> (result: Result<(), &'static str>)
+    ensures
+        result.is_ok() == (if file { !title && !body } else { title && body }),
+        !file && !title ==> result == Err("missing --title"),
+        !file && title && !body ==> result == Err("missing --body-file"),
+        file && (title || body) ==> result == Err("--message-file conflicts with --title and --body-file"),
+{
+    if file && (title || body) { Err("--message-file conflicts with --title and --body-file") }
+    else if !file && !title { Err("missing --title") }
+    else if !file && !body { Err("missing --body-file") }
+    else { Ok(()) }
+}
+
+pub fn head_options(resolve: bool, supplied: bool) -> (read_sha: Result<bool, &'static str>)
+    ensures
+        read_sha.is_ok() == !(resolve && supplied),
+        read_sha == (if !resolve { Ok(true) }
+            else if supplied { Err("choose either --resolve-head or --head-sha") } else { Ok(false) }),
+{
+    if resolve && supplied { return Err("choose either --resolve-head or --head-sha"); }
+    Ok(!resolve)
+}
+
 pub fn watch_run_options(receipt: bool, terminal: bool, interval: bool) -> (ok: bool)
     ensures ok == (!receipt && !terminal && !interval),
 { !(receipt || terminal || interval) }

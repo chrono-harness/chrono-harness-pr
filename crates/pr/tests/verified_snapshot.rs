@@ -153,6 +153,19 @@ verus! {
 
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn request_identity_and_conflicting_inputs() {
+    expect_snapshot_true(matches!(policy::contribution(true, None, 7, false), policy::Contribution::ExcludeOwner));
+    expect_snapshot_true(matches!(policy::contribution(false, Some(7), 7, false), policy::Contribution::RejectChanged));
+    expect_snapshot_true(matches!(policy::contribution(false, Some(8), 7, true), policy::Contribution::RejectChanged));
+    expect_snapshot_true(matches!(policy::contribution(false, Some(7), 7, true), policy::Contribution::Inspect));
+    expect_snapshot_true(policy::head_options(true, true).is_err());
+    expect_snapshot_true(policy::message_options(false, true, true).is_ok());
+    expect_snapshot_true(policy::message_options(false, false, true).is_err());
+    expect_snapshot_true(policy::message_options(true, true, false).is_err());
+    expect_snapshot_true(policy::message_options(true, false, false).is_ok());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn queue_rejects_unbound_evidence_and_rechecks_merge_policy() {
     expect_snapshot_true(policy::merge_wakeup(true, true, false, true, true));
     expect_snapshot_true(!policy::merge_wakeup(false, true, true, true, true));

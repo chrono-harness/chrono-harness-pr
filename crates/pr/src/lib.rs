@@ -135,7 +135,7 @@ struct Args {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
-    // verus-boundary 5e911f40cc75061ddad05e6cc4e688529dddec7032ccb11629d6a8d03ce60694 Decode OS option syntax and apply watch_run_options and typed argument validators.
+    // verus-boundary 1f56ff4321e05d747e8bf31c90a274d588ae20babea77bb0934a15ba60439657 Decode OS arguments for watch_run_options, head_options and message_options.
     fn parse(raw: &[OsString]) -> Result<Self, String> {
         let raw = raw
             .iter()
@@ -303,25 +303,20 @@ impl Args {
                 return Ok(result);
             }
         }
-        if result.resolve_head {
-            if result.values.contains_key("--head-sha") {
-                return Err("choose either --resolve-head or --head-sha".into());
-            }
-        } else if !snapshot::sha(result.get("--head-sha")?) {
+        if verified_snapshot::head_options(
+            result.resolve_head,
+            result.values.contains_key("--head-sha"),
+        )? && !snapshot::sha(result.get("--head-sha")?)
+        {
             return Err("--head-sha must be 40 lowercase hex digits".into());
         }
         if command == "pr-open" {
             open_head(result.get("--head")?)?;
-            if result.values.contains_key("--message-file") {
-                if result.values.contains_key("--title")
-                    || result.values.contains_key("--body-file")
-                {
-                    return Err("--message-file conflicts with --title and --body-file".into());
-                }
-            } else {
-                result.get("--title")?;
-                result.get("--body-file")?;
-            }
+            verified_snapshot::message_options(
+                result.values.contains_key("--message-file"),
+                result.values.contains_key("--title"),
+                result.values.contains_key("--body-file"),
+            )?;
         } else if command != "run-watch" {
             result.number()?;
         }

@@ -39,11 +39,15 @@ pub fn queue_rejections(open: bool, draft: Option<bool>, mergeable: Option<bool>
     }
 }
 
+fn can_list_owners(active: bool, member: bool, admin: bool) -> (permitted: bool)
+    ensures permitted == (active && (member || admin)),
+{ active && (member || admin) }
+
 fn visible_owners(active: bool, member: bool, admin: bool, empty: bool, includes_actor: bool)
     -> (ok: bool)
     ensures ok == (active && (member || admin) && !empty && (!admin || includes_actor)),
 {
-    active && !empty && if admin { includes_actor } else { member }
+    can_list_owners(active, member, admin) && !empty && (!admin || includes_actor)
 }
 
 fn matches_focused_pr(id: u64, requested: Option<i64>) -> (ok: bool)
@@ -149,13 +153,14 @@ fn login(user: &Value) -> Result<&str> {
         })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4ad89161be4266df81d644704e3cb51a40f5b77fbe59acc04b79813661cc315b Read GitHub membership and admin pages for visible_owners.
+// verus-boundary 8601318a7161c53112f3fdc4512ba2ebb08955314bb85f797753fe7f77855b5e Read GitHub membership and admin pages for visible_owners.
 fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
     let actor = login(&api.get("/user", &[])?)?.to_ascii_lowercase();
     let membership = api.get(&format!("/user/memberships/orgs/{org}"), &[])?;
-    if membership["state"] != "active"
-        || !matches!(membership["role"].as_str(), Some("member" | "admin"))
-    {
+    let active = membership["state"] == "active";
+    let member = membership["role"] == "member";
+    let admin = membership["role"] == "admin";
+    if !can_list_owners(active, member, admin) {
         return Err(Error::new(
             "owner_visibility_unknown",
             "Active organization membership with Members read visibility is required",
@@ -171,9 +176,9 @@ fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
         .map(|u| login(u).map(str::to_ascii_lowercase))
         .collect::<Result<BTreeSet<_>>>()?;
     if !visible_owners(
-        membership["state"] == "active",
-        membership["role"] == "member",
-        membership["role"] == "admin",
+        active,
+        member,
+        admin,
         roster.is_empty(),
         roster.contains(&actor),
     ) {
@@ -247,7 +252,7 @@ fn snapshot(repo: &str, number: Option<i64>) -> Value {
         "prs":{"ready":[],"waiting":[]},"issues":{"triage":[]},"excluded_owners":{"prs":0,"issues":0}})
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9082dfa6a879dbebbc8abffc480f7bf651ae34c6c27c3d41e53432ddfad9b0ba Fetch GitHub pages and project queue_rejections, select_check and queue_refresh onto rows.
+// verus-boundary a8a420545ce4e35c829498f9ff563768cf4f313e359be4901bb328e7f9c43f98 Read GitHub pages and serialize contribution, queue_rejections, select_check and queue_refresh decisions.
 fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
     let (org, project) = repo.split_once('/').unwrap_or(("", ""));
     use crate::verified_snapshot::{NameKind, github_name};
@@ -316,15 +321,24 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
             api.get(&format!("{root}/pulls/{id}"), &[])?
         };
         let observed = login(&pr["user"])?;
-        if roster.contains(&observed.to_ascii_lowercase()) {
-            excluded_prs += 1;
-            continue;
-        }
-        if pr["number"].as_u64() != Some(id) || !observed.eq_ignore_ascii_case(&author) {
-            return Err(Error::new(
-                "pr_identity_changed",
-                "PR identity changed during observation",
-            ));
+        use crate::verified_snapshot::{Contribution, contribution};
+        match contribution(
+            roster.contains(&observed.to_ascii_lowercase()),
+            pr["number"].as_u64(),
+            id,
+            observed.eq_ignore_ascii_case(&author),
+        ) {
+            Contribution::ExcludeOwner => {
+                excluded_prs += 1;
+                continue;
+            }
+            Contribution::RejectChanged => {
+                return Err(Error::new(
+                    "pr_identity_changed",
+                    "PR identity changed during observation",
+                ));
+            }
+            Contribution::Inspect => {}
         }
         let head = pr
             .get("head")
