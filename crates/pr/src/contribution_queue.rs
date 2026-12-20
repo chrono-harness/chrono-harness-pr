@@ -4,6 +4,57 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Keep conflict and unknown mutually exclusive, including a stale "dirty" state.
+pub struct QueueRejections {
+    pub closed: bool,
+    pub draft: bool,
+    pub conflict: bool,
+    pub unknown: bool,
+    pub candidate: bool,
+    pub identity: bool,
+}
+
+pub fn queue_rejections(open: bool, draft: Option<bool>, mergeable: Option<bool>, dirty: bool,
+    candidate_sha: bool, head_sha: bool, same_base: bool, head_repo: bool) -> (r: QueueRejections)
+    ensures
+        r.closed == !open,
+        r.draft == (draft != Some(false)),
+        r.conflict == (dirty || mergeable == Some(false)),
+        r.unknown == (!dirty && mergeable.is_none()),
+        !(r.conflict && r.unknown),
+        r.candidate == !candidate_sha,
+        r.identity == !(head_sha && same_base && head_repo),
+        (!(r.closed || r.draft || r.conflict || r.unknown || r.candidate || r.identity))
+            == (open && draft == Some(false) && mergeable == Some(true) && !dirty
+                && candidate_sha && head_sha && same_base && head_repo),
+{
+    let (conflict, unknown) = match mergeable {
+        Some(can_merge) => (dirty || !can_merge, false),
+        None => (dirty, !dirty),
+    };
+    QueueRejections {
+        closed: !open, draft: draft != Some(false), conflict,
+        unknown, candidate: !candidate_sha,
+        identity: !head_sha || !same_base || !head_repo,
+    }
+}
+
+fn visible_owners(active: bool, member: bool, admin: bool, empty: bool, includes_actor: bool)
+    -> (ok: bool)
+    ensures ok == (active && (member || admin) && !empty && (!admin || includes_actor)),
+{
+    active && !empty && if admin { includes_actor } else { member }
+}
+
+fn matches_focused_pr(id: u64, requested: Option<i64>) -> (ok: bool)
+    ensures ok == (id > 0 && (requested.is_none() || requested.unwrap() as int == id as int)),
+{
+    id > 0 && match requested {
+        Some(n) => n > 0 && id == n as u64,
+        None => true,
+    }
+}
+
 /// Invalidate the previously eligible PR for exactly the evidence that changed.
 pub fn queue_refresh(policy_stable: bool, checks_stable: bool, identity_stable: bool) -> (flags: (bool,bool,bool,bool))
     ensures
@@ -46,12 +97,14 @@ struct Error {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Error {
+    // verus-boundary 737971ee034600d38184becc4c4ad2fa0b94eaf354f0c5c238d1ba6b070e7647 Convert diagnostic text into owned storage.
     fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
+    // verus-boundary e52506501822fa8432cfe0e4f0a056fda41c35c352f607b7cbef27e90055c353 Build the JSON schema error reported to CLI users.
     fn response() -> Self {
         Self::new(
             "invalid_api_response",
@@ -61,20 +114,24 @@ impl Error {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1067696aad2b601824124575062480280d79ab7ff9f68b3639bbde7d9523a0c2 Obtain and format the OS clock as RFC3339.
 fn now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .expect("UTC timestamp")
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 77664baa6fb74b774f238b0a2a02cd0381cc1a4c543cd215b8c015fcc7757f17 Borrow a string from serde_json.
 fn text(value: &Value) -> Result<&str> {
     value.as_str().ok_or_else(Error::response)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eb818c00f9eff8578ea3460237b1cd07db7b4775ca39fc273663378f5ee7cb49 Decode a JSON integer for positive_id.
 fn positive(value: &Value) -> bool {
-    value.as_u64().is_some_and(|v| v > 0)
+    crate::verified_snapshot::positive_id(value.as_u64()).is_some()
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 581ed8e9891524c8ff92a5f1c6dc8d224c4f90fe3a208bdcc81ca7671de4fb69 Extract GitHub login bytes for the identity grammar.
 fn login(user: &Value) -> Result<&str> {
     user["login"]
         .as_str()
@@ -91,6 +148,7 @@ fn login(user: &Value) -> Result<&str> {
         })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4ad89161be4266df81d644704e3cb51a40f5b77fbe59acc04b79813661cc315b Read GitHub membership and admin pages for visible_owners.
 fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
     let actor = login(&api.get("/user", &[])?)?.to_ascii_lowercase();
     let membership = api.get(&format!("/user/memberships/orgs/{org}"), &[])?;
@@ -111,7 +169,13 @@ fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
         .iter()
         .map(|u| login(u).map(str::to_ascii_lowercase))
         .collect::<Result<BTreeSet<_>>>()?;
-    if roster.is_empty() || (membership["role"] == "admin" && !roster.contains(&actor)) {
+    if !visible_owners(
+        membership["state"] == "active",
+        membership["role"] == "member",
+        membership["role"] == "admin",
+        roster.is_empty(),
+        roster.contains(&actor),
+    ) {
         return Err(Error::new(
             "owner_visibility_unknown",
             "Full organization admin enumeration could not be verified",
@@ -120,36 +184,46 @@ fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
     Ok(roster)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 35aac6905ec2fc61b4c323767b19b8f6ac19e4e2920f96a26512ad12d26f1c1d Borrow the JSON SHA for valid_sha_text.
 fn valid_sha(value: &Value) -> bool {
     value.as_str().is_some_and(crate::snapshot::sha)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 89dd922fbe11f4ea283e40f2d4da342564530f15125b861e05c5a016746640c3 Project queue_rejections onto ordered JSON reason codes.
 fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
     let mut reasons = Vec::new();
     let mut add = |code| reasons.push(json!({"code":code}));
-    if pr["state"] != "open" {
+    let rejected = queue_rejections(
+        pr["state"] == "open",
+        pr["draft"].as_bool(),
+        pr["mergeable"].as_bool(),
+        pr["mergeable_state"] == "dirty",
+        valid_sha(&pr["merge_commit_sha"]),
+        valid_sha(&pr["head"]["sha"]),
+        &pr["base"]["repo"]["id"] == repo_id,
+        positive(&pr["head"]["repo"]["id"]),
+    );
+    if rejected.closed {
         add("not_open");
     }
-    if pr["draft"] != false {
+    if rejected.draft {
         add("draft");
     }
-    if pr["mergeable"] == false || pr["mergeable_state"] == "dirty" {
+    if rejected.conflict {
         add("conflict");
-    } else if pr["mergeable"] != true {
+    } else if rejected.unknown {
         add("mergeability_unknown");
     }
-    if !valid_sha(&pr["merge_commit_sha"]) {
+    if rejected.candidate {
         add("merge_candidate_unknown");
     }
-    if !valid_sha(&pr["head"]["sha"])
-        || &pr["base"]["repo"]["id"] != repo_id
-        || !positive(&pr["head"]["repo"]["id"])
-    {
+    if rejected.identity {
         add("pr_identity_unknown");
     }
     reasons
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 57ae47962a0afba4ae4008a9a05aa264fd1b8f5f0cdd0c6e7eb47d0a2411999a Serialize the fields compared across GitHub reads.
 fn pr_identity(pr: &Value) -> Result<Value> {
     Ok(json!([
         pr["number"],
@@ -165,12 +239,14 @@ fn pr_identity(pr: &Value) -> Result<Value> {
     ]))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 86ae7db4d008aefcda7ef20262e14224f85910c3e5e3ebffec25335644ffb3f6 Create the timestamped JSON envelope used by both CLI outcomes.
 fn snapshot(repo: &str, number: Option<i64>) -> Value {
     json!({"schema_version":"contribution-queue.v1","status":"ok","repo":repo,
         "snapshot":{"started_at":now(),"completed_at":null,"focused_pr":number,"atomic":false,"owner_visibility":"unverified","issues_scanned":number.is_none()},
         "prs":{"ready":[],"waiting":[]},"issues":{"triage":[]},"excluded_owners":{"prs":0,"issues":0}})
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b33bd6c7350b5d2b804c5ba4593453be2ae1f40bd8d862bd4af272286f71058d Fetch GitHub pages and project queue_rejections, select_check and queue_refresh onto rows.
 fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
     let (org, project) = repo.split_once('/').unwrap_or(("", ""));
     let valid_org = org
@@ -237,7 +313,7 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
         }
         let id = stub["number"]
             .as_u64()
-            .filter(|&n| n > 0 && number.is_none_or(|v| n == v as u64))
+            .filter(|&n| matches_focused_pr(n, number))
             .ok_or_else(|| Error::new("invalid_api_response", "Invalid PR number"))?;
         let pr = if number.is_some() {
             stub
@@ -363,6 +439,7 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9299ff3f6b545dfe1f7cf7d5d94cfb675548e3a493aac6cf3dcebab1fe5f676c Parse OS options and write the contribution queue response.
 pub(super) fn run(args: &[OsString]) -> CliOutput {
     if args.iter().any(|s| s == "--help" || s == "-h") {
         let description = if crate::chinese() {

@@ -113,6 +113,7 @@ pub(crate) struct Frames {
 
 #[cfg(not(verus_keep_ghost))]
 impl Frames {
+    // verus-boundary c84593d2eec7eb6a350337b39b237ddbbf5a8cd0322227d6d002e9a1355d2632 Open the noninteractive notification stream.
     pub(crate) fn stdin(deadline: Option<Instant>, limit: usize) -> Result<Self, String> {
         let stdin = io::stdin();
         if stdin.is_terminal() {
@@ -130,6 +131,7 @@ impl Frames {
         })
     }
 
+    // verus-boundary c31221d9525bdd69b23f211eecec586ed3664512dcdb96f888c4e0b8c6d8d4b3 Poll stdin and decode bounded frames under notification_timeout and frame_part.
     pub(crate) fn next(&mut self, receipt: &mut Value) -> Result<Value, String> {
         let mut frame = Vec::new();
         loop {
@@ -200,6 +202,7 @@ impl Frames {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fdd1e0859b460f3042ac4048b9b0ac49e9eebd6d878c2d29acfa8cb006c36775 Decode event JSON for pr_notice and the workflow and branch predicates.
 pub(crate) fn pr_event(
     body: &Value,
     repository: &str,

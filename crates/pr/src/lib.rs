@@ -43,11 +43,13 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a1235a80ecf1323e751afc29d2c3b5369d604a766e58851d75c3e93a68a80e7a Read the locale environment variable.
 fn chinese() -> bool {
     std::env::var_os("CHRONO_CLI_LOCALE").is_some_and(|value| value == "zh-CN")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a66636b5552945a73b5349b33cbdcbb84515385794a7bd2d35e45193bd7087da Render localized usage strings.
 fn help() -> String {
     const COMMANDS: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--run ID] [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N | --no-deadline]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\n";
     let usage = if chinese() {
@@ -86,35 +88,31 @@ struct WorktreeOriginConfig {
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
+    // verus-boundary 592c7f7950350de2915d8a23d21c23901d4f0074e61efa1375e4ec12654e6b81 Decode host strings and sets for valid_config and config_limits.
     fn validate(&self) -> Result<(), String> {
         if self.schema != "chrono-pr-config/v3" || !valid_repository(&self.repository) {
             return Err("invalid config schema or owner/repository".into());
         }
-        if !branch(&self.base)
-            || self.gh.is_empty()
-            || self.gh.contains('\0')
-            || self
-                .gh_app
-                .as_ref()
-                .is_some_and(|s| s.is_empty() || s.contains('\0'))
-            || self.required_checks.is_empty()
-            || self
-                .required_checks
-                .iter()
-                .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
-            || self
-                .required_checks
+        let tool = |s: &str| !s.is_empty() && !s.contains('\0');
+        if !verified_snapshot::valid_config(
+            branch(&self.base),
+            tool(&self.gh),
+            self.gh_app.as_deref().is_none_or(tool),
+            self.required_checks.len(),
+            self.required_checks
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != self.required_checks.len()
-            || !(1..=3600).contains(&self.api_timeout_seconds)
-            || !(1..=86400).contains(&self.watch_timeout_seconds)
-            || self
-                .watch_interval_seconds
-                .is_some_and(|interval| !(60..=3600).contains(&interval))
-            || !(4096..=16777216).contains(&self.output_limit_bytes)
-        {
+                .len(),
+            self.required_checks
+                .iter()
+                .all(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
+            verified_snapshot::config_limits(
+                self.api_timeout_seconds,
+                self.watch_timeout_seconds,
+                self.watch_interval_seconds,
+                self.output_limit_bytes,
+            ),
+        ) {
             return Err("invalid PR config: branch, tool, checks or resource bounds".into());
         }
         Ok(())
@@ -137,6 +135,7 @@ struct Args {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
+    // verus-boundary 5e911f40cc75061ddad05e6cc4e688529dddec7032ccb11629d6a8d03ce60694 Decode OS option syntax and apply watch_run_options and typed argument validators.
     fn parse(raw: &[OsString]) -> Result<Self, String> {
         let raw = raw
             .iter()
@@ -281,10 +280,11 @@ impl Args {
         }
         if command == "pr-watch" && result.values.contains_key("--run") {
             result.run_id()?;
-            if result.protected_receipt
-                || result.until_terminal
-                || result.values.contains_key("--interval-seconds")
-            {
+            if !verified_snapshot::watch_run_options(
+                result.protected_receipt,
+                result.until_terminal,
+                result.values.contains_key("--interval-seconds"),
+            ) {
                 return Err("--run selects one run using the configured interval; incompatible with receipt modes, --until-terminal and --interval-seconds".into());
             }
         }
@@ -327,22 +327,23 @@ impl Args {
         }
         Ok(result)
     }
+    // verus-boundary 8cd62e3901d628710ca7f43789fa33dfa0aacde909a2355cb1c14ae7f6e167fd Look up a borrowed command-line value.
     fn get(&self, key: &str) -> Result<&str, String> {
         self.values
             .get(key)
             .map(String::as_str)
             .ok_or_else(|| format!("missing {key}"))
     }
+    // verus-boundary f73657b9ac00d6d2f7c9b7f6041095752b682ed1270f4f6192009ee00c754c64 Decode a decimal CLI value for positive_id.
     fn run_id(&self) -> Result<u64, String> {
         let raw = self.get("--run")?;
         if !raw.bytes().all(|b| b.is_ascii_digit()) {
             return Err("invalid run ID".into());
         }
-        raw.parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)
+        verified_snapshot::positive_id(raw.parse::<u64>().ok())
             .ok_or_else(|| "invalid run ID".into())
     }
+    // verus-boundary 95dbeef6685be74e2ef59e4cb8cf9ad9c8cafc1aa13d916f8e2e05de72f66a49 Decode the PR argument for parse_pr_number.
     fn number(&self) -> Result<u64, String> {
         verified_snapshot::parse_pr_number(self.get("--pr")?.as_bytes(), 0)
             .ok_or_else(|| "invalid PR number".into())
@@ -350,6 +351,7 @@ impl Args {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d8a5da3b7c351091c6dd1c3672074bb7d20b13eda96773e392dc34bdf937a4c3 Split the GitHub path into owner and project strings.
 fn valid_repository(value: &str) -> bool {
     value.split_once('/').is_some_and(|(owner, name)| {
         repository_part(owner) && (name == ".github" || repository_part(name))
@@ -357,6 +359,7 @@ fn valid_repository(value: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c1c4206ac66f8c78a990225e8becb2a461e5e1667b574df6ccf30bc1309ef41 Read the ASCII components of a repository name.
 fn repository_part(part: &str) -> bool {
     part.as_bytes()
         .first()
@@ -367,6 +370,7 @@ fn repository_part(part: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5f2b51d03d5e231ac54378ae77e6ff720b54e078d607b7cbcdc1386ea5ea0c17 Split an optional owner from the CLI branch reference.
 fn open_head(value: &str) -> Result<(Option<&str>, &str), String> {
     let (owner, name) = match value.split_once(':') {
         Some((owner, name)) if repository_part(owner) => (Some(owner), name),
@@ -380,24 +384,24 @@ fn open_head(value: &str) -> Result<(Option<&str>, &str), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b5262843813fa1b78d8a49115eea6e071f92fee37357073f64cfa583787c244e Extract Git reference syntax facts for valid_branch.
 fn branch(value: &str) -> bool {
-    !value.is_empty()
-        && value != "@"
-        && !value.starts_with('-')
-        && !value.starts_with('/')
-        && !value.ends_with('/')
-        && !value.contains("..")
-        && !value.contains("@{")
-        && !value.contains("//")
-        && !value
+    verified_snapshot::valid_branch(
+        !value.is_empty(),
+        value == "@",
+        value.starts_with(['-', '/']) || value.ends_with('/'),
+        value.contains("..") || value.contains("@{") || value.contains("//"),
+        value
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
-        && value
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c)),
+        value
             .split('/')
-            .all(|p| !p.starts_with('.') && !p.ends_with('.') && !p.ends_with(".lock"))
+            .any(|p| p.starts_with('.') || p.ends_with('.') || p.ends_with(".lock")),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 47dcd976683ce859bc1ce115f92c57a643305f2fce70b4956d2416f9b9e025c7 Read file bytes with a bounded OS reader.
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
     fs::File::open(path)
@@ -412,6 +416,7 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 30cf1ea70f81119540b17be943b95b1124673b423b016c48a35509cb401e59ee Serialize original process streams, argv and status.
 fn process_receipt(executable: &Path, argv: &[String], process: &gh_process::Call) -> Value {
     let executable = executable.to_string_lossy();
     let argv = std::iter::once(executable.as_ref())
@@ -424,6 +429,7 @@ fn process_receipt(executable: &Path, argv: &[String], process: &gh_process::Cal
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e3f9feac74684430c86e262122de3908f62fb674f866a90289a9c23d547bef00 Decode the single worktree JSON record and bind its requested branch.
 fn worktree_origin_line<'a>(bytes: &'a [u8], branch: &str) -> Result<&'a str, String> {
     #[derive(Deserialize)]
     struct OriginBranch {
@@ -456,6 +462,7 @@ fn worktree_origin_line<'a>(bytes: &'a [u8], branch: &str) -> Result<&'a str, St
 const PR_CONFIG_LIMIT: usize = 1048576;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1eca5e1c9775ecaed6d24abb7ded140e386054858adb2d9b7e4de22e794eb737 Compare the supplied path to the filesystem canonical path.
 fn checked_host_path(path: &Path) -> Result<(), String> {
     if fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))? != path {
         return Err(format!("{} must not contain symlinks", path.display()));
@@ -464,6 +471,7 @@ fn checked_host_path(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d093a6863e3e29cb3e5a899efd4a5ce8a0aeaf9a33a14d367485859088f775c5 Split Git remote URL syntax into host and repository.
 fn origin_repository(url: &str) -> Option<&str> {
     let (host, path) = match url.split_once("://") {
         Some(("https" | "http" | "ssh" | "git", rest)) => {
@@ -483,6 +491,7 @@ fn origin_repository(url: &str) -> Option<&str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 066c7abde3ee789b28376bcc9e580c1375ef7e7acd2fe6ae7474cab370ed7f18 Read the Actions event file and decode its base ref.
 fn event_base(repository: &str) -> Result<Option<String>, String> {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return Ok(None);
@@ -503,6 +512,7 @@ fn event_base(repository: &str) -> Result<Option<String>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c88928b9921ba3e69e95815321213b67e9fdb0516c8ff2ad24d75677f0b4cdf6 Collect allowed process environment entries.
 fn local_env() -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = [
         "PATH",
@@ -523,6 +533,7 @@ fn local_env() -> BTreeMap<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c2c8f85899798d2bba136c55e95d9947ee76fbd279d09b2b9de5cdded84b0d5 Run Git with bounded streams and decode its response.
 fn git_query(root: &Path, program: &str, timeout: u64, args: &[&str]) -> Result<String, String> {
     let env = local_env();
     let git = which::which_in(program, env.get("PATH"), root)
@@ -553,6 +564,7 @@ fn git_query(root: &Path, program: &str, timeout: u64, args: &[&str]) -> Result<
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 655ec5107a2726b9b5199f4b96c55dc8c77acbffd1dee51fe97f2c9675cadbb5 Read repo and policy JSON then install the host config without clobbering.
 fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
     use std::io::{ErrorKind, Write};
 
@@ -657,6 +669,7 @@ struct Client {
 
 #[cfg(not(verus_keep_ghost))]
 impl Client {
+    // verus-boundary 86cf5c38ec3721096ea3c43f9380f3d88cc24f8b952a412dc12dfac7a0b2e9da Read and validate host config, process environment and clock budget.
     fn new(args: &Args, result: Value) -> Result<Self, String> {
         let root = fs::canonicalize(
             args.values
@@ -771,6 +784,7 @@ impl Client {
         Ok(client)
     }
 
+    // verus-boundary 6b8705f0b9efbfc4ed3238e8ff38daa0613322e1d853b5d26e818a5bb677f8ab Fetch application credentials under refresh_app_token and the OS deadline.
     fn command_env(&self, creating: bool, deadline: Instant) -> BTreeMap<String, String> {
         let mut env = self.env.clone();
         let Some(helper) = &self.config.gh_app else {
@@ -815,11 +829,13 @@ impl Client {
         env
     }
 
+    // verus-boundary 5c911378b8e46eec5986e3f2f6b746c42eb0363c1996ff95aa61d6ff364a3be2 Pass gh argv through the bounded process adapter.
     fn call(&mut self, argv: Vec<String>, input: &[u8]) -> Result<Value, String> {
         self.call_bounded(argv, input, self.config.output_limit_bytes)
             .map(|(value, _)| value)
     }
 
+    // verus-boundary edb8b12036e2bdb04b432937dcf896c7f156b9309212fd31da558ce82edfa06d Run gh with a monotonic budget and decode command_reply into JSON.
     fn call_bounded(
         &mut self,
         argv: Vec<String>,
@@ -899,12 +915,14 @@ impl Client {
         Ok((value, bytes))
     }
 
+    // verus-boundary 3ea09690ec381f9b8ca66cce6dca020bed89e0182014b45a71b60a8c5503298a Write the SQLite reminder or report its error.
     fn update_reminder(&mut self, number: u64, head: Option<&str>) {
         if let Err(err) = reminders::update(&self.root, &self.config.repository, number, head) {
             self.result["reminder_error"] = json!(err.to_string());
         }
     }
 
+    // verus-boundary 70251e7cfb4f65c90218ed8530d48af2d940cdddb065815cd32e860b6d6e1b33 Render SQLite reminders on stderr for PR commands.
     fn reminder_hint(&mut self, command: &str) -> String {
         if !matches!(
             command,
@@ -924,6 +942,7 @@ impl Client {
         })
     }
 
+    // verus-boundary 228f5123dea4ccbf81fa025c7af4542c6eef56b381aed0afc4844085d06e15db Forward GraphQL variables to the bounded gh request.
     fn graphql_in(
         &mut self,
         repository: &str,
@@ -934,6 +953,7 @@ impl Client {
             .map(|(value, _)| value)
     }
 
+    // verus-boundary 52893b74cdd92574ff276f8f0e65e934c74d5da63ee29ccd611eb2736be12fd9 Encode the GraphQL request as gh argv.
     fn graphql_bounded(
         &mut self,
         repository: &str,
@@ -965,6 +985,7 @@ impl Client {
         self.call_bounded(argv, &[], limit)
     }
 
+    // verus-boundary 481871cc8d91c370d096bc8e2997d1a6a4fd876e45b7f1ecd5948e39778351ce Read GraphQL pages and persist observations according to record_pr_observation.
     fn snapshot(
         &mut self,
         number: u64,
@@ -1048,6 +1069,7 @@ impl Client {
         Ok(parsed)
     }
 
+    // verus-boundary c4d507d6f993fbd11dc6f2bf5b646747a66b86636487da88af2ca097c3277788 Read and split UTF-8 PR message files.
     fn open_message(&self, args: &Args) -> Result<(String, String), String> {
         let file = args.values.get("--message-file");
         let path = match file {
@@ -1071,6 +1093,7 @@ impl Client {
         Ok((title, body))
     }
 
+    // verus-boundary 5da67c1f4bfa44d9ecdcb2a238263aab60a1f41c9753b58a2c2d60de086e378f Fetch the registered worktree origin record and render the PR body.
     fn creation_body(&mut self, branch: &str, body: String) -> Result<String, String> {
         let Some(config) = &self.config.worktree_origin else {
             return Ok(body);
@@ -1143,6 +1166,7 @@ impl Client {
         Ok(format!("{line}\n\n{body}"))
     }
 
+    // verus-boundary bd6b405d594af979d384e5f767f0590d99eb0ffe0d74c80349041144c1359766 Issue GitHub reads and writes selected by open_candidate, accept_open_readback and open_auto_merge.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1292,6 +1316,7 @@ impl Client {
         Ok(())
     }
 
+    // verus-boundary 5a14f4e1d8935fa603d4818680d0a6383d9f546167beafdd3452f838bba599ac Send the GraphQL mutation and validate its decoded queue_receipt.
     fn queue_auto_merge(&mut self, parsed: &snapshot::Snapshot, head: &str) -> Result<(), String> {
         if parsed.auto_merge_enabled {
             return Ok(());
@@ -1316,16 +1341,18 @@ impl Client {
             &[],
         )?;
         let pr = &reply["data"]["enablePullRequestAutoMerge"]["pullRequest"];
-        if pr["id"].as_str() != Some(id)
-            || pr["headRefOid"].as_str() != Some(head)
-            || snapshot::field(pr, "/autoMergeRequest/enabledAt")?.is_empty()
-        {
+        let same_pr = pr["id"].as_str() == Some(id);
+        let same_head = pr["headRefOid"].as_str() == Some(head);
+        let enabled =
+            same_pr && same_head && !snapshot::field(pr, "/autoMergeRequest/enabledAt")?.is_empty();
+        if !verified_snapshot::queue_receipt(same_pr, same_head, enabled) {
             return Err("auto-merge queue receipt does not match requested PR and head".into());
         }
         self.result["auto_merge_requested"] = json!(true);
         Ok(())
     }
 
+    // verus-boundary 92e86001e8a10dfba90fc96367d58bdfeab2c14ae38dce52c25b60b9d1a01157 Issue the GitHub auto-merge command with the expected head.
     fn request_auto_merge(&mut self, number: u64, head: &str) -> Result<(), String> {
         self.call(
             vec![
@@ -1345,6 +1372,7 @@ impl Client {
         Ok(())
     }
 
+    // verus-boundary 62fcdc6b40409f197c5ca650fcf9635a95365b282c07daa6e5772d6dbaae700d Read branch protection JSON and collect GitHub context names.
     fn protected_checks(&mut self) -> Result<Vec<String>, String> {
         let mut encoded_base = String::new();
         for byte in self.config.base.bytes() {
@@ -1384,6 +1412,7 @@ impl Client {
         Ok(names.into_iter().collect())
     }
 
+    // verus-boundary 79d4b74bdf7d9a35938b7a7d1a1b699ec53b3d1b6058c1fb0a399553796fa27b Read protection twice and dispatch watch_green and request_after_green using the OS deadline.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
         let mut step = "required-set";
         let verdict: Result<(&str, String), String> = (|| {
@@ -1403,9 +1432,10 @@ impl Client {
             if outcome == "passed" {
                 step = "required-set";
                 let final_checks = self.protected_checks()?;
-                if final_checks != self.config.required_checks
-                    || self.started.elapsed() >= self.budget
-                {
+                if !verified_snapshot::confirmed_requirements(
+                    final_checks == self.config.required_checks,
+                    self.started.elapsed() >= self.budget,
+                ) {
                     return Err("unconfirmed required check set at deadline".into());
                 }
             }
@@ -1442,11 +1472,12 @@ impl Client {
                 complete,
                 &policy_states,
             ) {
-                if args.auto_merge
-                    && self.result["pr_state"] == "OPEN"
-                    && self.result["draft"] == false
-                    && self.result["auto_merge_requested"] != true
-                {
+                if verified_snapshot::request_after_green(
+                    args.auto_merge,
+                    self.result["pr_state"] == "OPEN",
+                    self.result["draft"] == false,
+                    self.result["auto_merge_requested"] == true,
+                ) {
                     step = "auto-merge";
                     self.request_auto_merge(args.number()?, expected)?;
                 }
@@ -1517,6 +1548,7 @@ impl Client {
         }
     }
 
+    // verus-boundary 2acfc76abee5b0c16b1a370d001622ec52e12ad3f2f569d68204043e91a78dae Read worktree settings and invoke the registered synchronization process.
     fn sync_default_branch(&mut self) -> Result<Option<Value>, String> {
         let path = self.root.join(".chrono-harness/worktree.json");
         if !path.try_exists().map_err(|e| e.to_string())? {
@@ -1606,6 +1638,7 @@ impl Client {
         Ok(Some(sync.take()))
     }
 
+    // verus-boundary 53065727791c93fdf6ebe4e8fd672233bc613441f740c080fb216a8c6af7f3ec Decode REST fields for merge_state, merge_observation and sync_after_merge.
     fn read_merge(&mut self, number: u64, expected: Option<&str>) -> Result<bool, String> {
         let repository = self.config.repository.clone();
         let endpoint = format!("repos/{repository}/pulls/{number}");
@@ -1622,12 +1655,8 @@ impl Client {
         let base = snapshot::field(&pr, "/base/ref")?;
         let state = snapshot::field(&pr, "/state")?;
         let merged = pr["merged"].as_bool().ok_or("missing merged flag")?;
-        let reported = match (state, merged) {
-            ("open", false) => "OPEN",
-            ("closed", false) => "CLOSED",
-            ("closed", true) => "MERGED",
-            _ => return Err("inconsistent pull request merge state".into()),
-        };
+        let reported = verified_snapshot::merge_state(state, merged)
+            .ok_or("inconsistent pull request merge state")?;
         let commit = if merged {
             let oid = snapshot::field(&pr, "/merge_commit_sha")?;
             if !snapshot::sha(oid) {
@@ -1677,6 +1706,7 @@ impl Client {
         Ok(outcome == "pending")
     }
 
+    // verus-boundary e19bacb16e3442d3bd51ba3b063cfbeb779a635d3399944160c1338a084bfcda Consume notification frames and re-read merge state on selected events.
     fn watch_merge(&mut self, args: &Args) -> Result<(), String> {
         let number = args.number()?;
         let expected = args.values.get("--head-sha").map(String::as_str);
@@ -1724,6 +1754,7 @@ impl Client {
         }
     }
 
+    // verus-boundary 8a88b75fc2f225b3d74703f960a83fa2fbf2cb265dd3c5438c273254bb023f07 Dispatch client I/O and wait according to finish_watch_mode and run_watch_outcome.
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         if args.command == "pr-merge-watch" {
             return self.watch_merge(args);
@@ -1833,6 +1864,7 @@ impl Client {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9bb7ecb897aa28ccd6a46284a58c1dd9ce9b14af5d633209adbd1d85fa4e1fe4 Pass OS arguments to the CLI with the default output sink.
 pub fn run(raw: &[OsString]) -> CliOutput {
     let mut prefix = String::new();
     let mut result = run_with_open_number(raw, |number| {
@@ -1844,6 +1876,7 @@ pub fn run(raw: &[OsString]) -> CliOutput {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 100cbd94e932c9d156899b215c63e21e127c306939491840a1afecd636581f66 Decode the command and publish results through the caller's sink.
 pub fn run_with_open_number(
     raw: &[OsString],
     publish: impl FnMut(u64) -> std::io::Result<()>,
@@ -1901,6 +1934,7 @@ pub fn run_with_open_number(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 08588a852957a4aacb46948d0f3133c8238b5b5a2d9aeab70e2407c14d01adb1 Publish PR output and surface receipt callback failures.
 fn execute_with_receipt(
     client: &mut Client,
     args: &mut Args,
@@ -1978,6 +2012,7 @@ fn execute_with_receipt(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 11881a9f24e932395c58a57e80ad6d3c685b435134df05376ba796264ae00821 Format watch_receipt_exit and observed PR fields.
 fn protected_receipt(args: &Args, outcome: &str, detail: &str) -> CliOutput {
     let number = args.number().unwrap();
     let head = args.get("--head-sha").unwrap();
@@ -1989,6 +2024,7 @@ fn protected_receipt(args: &Args, outcome: &str, detail: &str) -> CliOutput {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d2f0fb4450c3190b4a5b4f4de654d82e13f1a3bbab1d6469d94377d698d68c6 Read a JSON outcome for outcome_exit.
 fn exit_code(result: &Value) -> u8 {
     verified_snapshot::outcome_exit(result["outcome"].as_str().unwrap_or("unknown"))
 }

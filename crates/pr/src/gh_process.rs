@@ -54,11 +54,13 @@ struct Stream {
 
 #[cfg(not(verus_keep_ghost))]
 impl Write for Stream {
+    // verus-boundary c9a1dc3fd3afa7f4011f2e2b894c67343a68f5285c3ac34bf3aeff3134e28b99 Implement std::io::Write using the proved append_output bound.
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         append_output(&mut self.bytes, input, self.limit)
             .ok_or_else(|| io::Error::new(io::ErrorKind::FileTooLarge, "gh output limit exceeded"))
     }
 
+    // verus-boundary 59b864887d118afab03a745e4e66878bb5f8ed718132c9e84d489cfba16b98b1 A memory buffer has no external flush operation.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -75,12 +77,16 @@ pub(crate) struct Call {
     pub timed_out: bool,
 }
 
-#[cfg(not(verus_keep_ghost))]
-pub(crate) fn is_run_watch(args: &[String]) -> bool {
-    matches!(args, [command, action, ..] if command == "run" && action == "watch")
+verus! {
+pub(crate) fn is_run_watch(args: &[String]) -> (watch: bool)
+    ensures watch == (args.len() >= 2 && args@[0]@ == "run"@ && args@[1]@ == "watch"@),
+{
+    args.len() >= 2 && args[0] == "run".to_string() && args[1] == "watch".to_string()
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d3d845aa4e2225eb62eaaab929b81f6e9f2c797d0455e07c99d2e56fe20c3756 Spawn gh in a process group and retain bounded streams and kernel status.
 pub(crate) fn run(
     root: &Path,
     executable: &Path,

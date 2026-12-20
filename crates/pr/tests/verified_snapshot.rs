@@ -153,6 +153,29 @@ verus! {
 
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn queue_rejects_unbound_evidence_and_rechecks_merge_policy() {
+    let dirty = policy::queue_rejections(true, Some(false), None, true, true, true, true, true);
+    expect_snapshot_true(dirty.conflict && !dirty.unknown);
+    let missing = policy::queue_rejections(true, None, None, false, false, true, false, true);
+    expect_snapshot_true(missing.unknown && missing.draft && missing.candidate && missing.identity);
+    let latest = policy::select_check(&[(9, true), (7, true), (9, true)]);
+    expect_snapshot_true(matches!(latest, policy::CheckSelection::Latest(2)));
+    let mismatch = policy::select_check(&[(1, false), (2, true)]);
+    expect_snapshot_true(matches!(mismatch, policy::CheckSelection::Mismatch));
+    let invalid = policy::select_check(&[(0, true)]);
+    expect_snapshot_true(matches!(invalid, policy::CheckSelection::Mismatch));
+    expect_snapshot_true(matches!(policy::select_check(&[]), policy::CheckSelection::Missing));
+    expect_snapshot_true(policy::confirmed_requirements(true, false));
+    expect_snapshot_true(!policy::confirmed_requirements(true, true));
+    expect_snapshot_true(!policy::confirmed_requirements(false, false));
+    expect_snapshot_true(!policy::request_after_green(true, true, false, false));
+    expect_snapshot_true(!policy::request_after_green(true, true, true, true));
+    expect_snapshot_true(policy::request_after_green(true, true, true, false));
+    expect_snapshot_true(!policy::queue_receipt(true, false, true));
+    expect_snapshot_true(!policy::queue_receipt(true, true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn protected_receipt_green_binds_head_and_all_required_states() {
     proof {
         reveal_strlit("passed"); reveal_strlit("head"); reveal_strlit("other");

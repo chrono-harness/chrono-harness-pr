@@ -107,6 +107,7 @@ struct Run {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3330c5418faf8fe4ace5a4e5bd11befa96293cb5543a31680a825de12962fed1 Decode the Actions API response for valid_run_header and valid_job_ids.
 fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, String> {
     let mut args = vec![
         "run".into(),
@@ -153,6 +154,7 @@ fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ab8fe1b2a97499bd82cba7f44a6de2f8d1679590eed0442deffdefb47511d141 Project matches_pr_run and workflow_outcome onto the JSON receipt.
 fn record(
     client: &mut Client,
     run: &Run,
@@ -178,6 +180,7 @@ fn record(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 532deffeacad94eb14212f46910ed818480c3a44fca795a79767bd503e791042 Invoke gh run watch and read back the completed attempt.
 pub(crate) fn watch(
     client: &mut Client,
     id: u64,

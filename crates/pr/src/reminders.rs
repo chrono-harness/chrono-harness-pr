@@ -46,6 +46,7 @@ use std::{error::Error, ffi::OsString, path::Path, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2ca926f08d87e69b3bc73e8e7948651fd386fe2681d94a1e22c13041f0b02a7a Open SQLite with the requested filesystem and journal settings.
 fn database(root: &Path, create: bool) -> Result<Option<Connection>> {
     let dir = root.join(".chrono-harness");
     let path = dir.join("pr-reminders.sqlite3");
@@ -94,6 +95,7 @@ fn database(root: &Path, create: bool) -> Result<Option<Connection>> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d95d94bdc660da25edc978daf144e4a67a1db3107991af9721be5b73078056a5 Format up to visible_reminders SQLite rows for stderr.
 pub(crate) fn summary(root: &Path, repository: &str, current: Option<u64>) -> Result<String> {
     let Some(db) = database(root, false)? else {
         return Ok(String::new());
@@ -126,6 +128,7 @@ pub(crate) fn summary(root: &Path, repository: &str, current: Option<u64>) -> Re
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c9bc26866f5277c673f18a2e7201ab2a2428b119d0fd814ac2476183db8819ac Apply reminder_change to the repository SQLite table.
 pub(crate) fn update(root: &Path, repository: &str, number: u64, head: Option<&str>) -> Result<()> {
     let change = reminder_change(head);
     let Some(db) = database(root, matches!(change, ReminderChange::RememberFirst(_)))? else {
@@ -146,6 +149,7 @@ pub(crate) fn update(root: &Path, repository: &str, number: u64, head: Option<&s
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ce587a28a08ea1daba4608865f35d0c76a9078057b16600377a69c8480efcea3 Decode host arguments and read reminders from SQLite.
 fn read(raw: &[OsString]) -> Result<Vec<Value>> {
     let root = match raw {
         [_] => Path::new("."),
@@ -171,6 +175,7 @@ fn read(raw: &[OsString]) -> Result<Vec<Value>> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c2acb8d6c13b910460a9528a060fb012d2204cb744a1d5eb1b4bd0068ce01375 Serialize the SQLite query result for the CLI.
 pub(crate) fn list(raw: &[OsString]) -> CliOutput {
     let (exit_code, body) = match read(raw) {
         Ok(prs) => (

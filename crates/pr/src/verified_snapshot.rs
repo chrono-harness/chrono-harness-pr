@@ -9,6 +9,22 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
+#[path = "bin/development-check.rs"]
+mod checkout_launcher;
+#[cfg(verus_keep_ghost)]
+#[path = "../../../.github/release/native/build.rs"]
+mod extension_build;
+#[cfg(verus_keep_ghost)]
+#[path = "../../../.github/release/native/src/lib.rs"]
+mod release;
+#[cfg(verus_keep_ghost)]
+#[path = "../../../.github/release/native/src/bin/build-release.rs"]
+mod release_build;
+#[cfg(verus_keep_ghost)]
+#[path = "../../../.chrono-harness/setup_check_retention.rs"]
+mod retention;
+
+#[cfg(verus_keep_ghost)]
 #[path = "reminders.rs"]
 pub mod reminders;
 
@@ -49,19 +65,26 @@ pub use crate::{
 
 #[cfg(not(verus_keep_ghost))]
 pub use crate::contribution_queue::{
-    evidence::{queue_check_passed, queue_checks_supported, queue_rule_supported},
-    queue_refresh,
+    evidence::{
+        CheckSelection, queue_check_passed, queue_checks_supported, queue_rule_supported,
+        select_check,
+    },
+    queue_refresh, queue_rejections,
     transport::queue_page_state,
 };
 #[cfg(verus_keep_ghost)]
 pub use client::contribution_queue::{
-    evidence::{queue_check_passed, queue_checks_supported, queue_rule_supported},
-    queue_refresh,
+    evidence::{
+        CheckSelection, queue_check_passed, queue_checks_supported, queue_rule_supported,
+        select_check,
+    },
+    queue_refresh, queue_rejections,
     transport::queue_page_state,
 };
 
 /// Bind the standard UTF-8 and whitespace observations to the creation policy.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5722265084d72ee43a6344857206d87c208405c85164ce85cdbc9a0712ba36f9 Apply Rust UTF-8 and whitespace decoding before creation_number.
 pub fn decode_creation_receipt(stdout: &[u8], repository: &str) -> Result<u64, &'static str> {
     let url = std::str::from_utf8(stdout)
         .ok()
@@ -72,6 +95,67 @@ pub fn decode_creation_receipt(stdout: &[u8], repository: &str) -> Result<u64, &
 verus! {
 
 
+
+pub fn continuation(same_state: bool, same_head: bool, same_branch: bool, same_repo: bool,
+    same_draft: bool, same_mergeability: bool, same_queue: bool) -> (result: Result<(), &'static str>)
+    ensures
+        result.is_ok() == (same_state && same_head && same_branch && same_repo && same_draft
+            && same_mergeability && same_queue),
+        (!same_state || !same_head || !same_branch || !same_repo)
+            ==> result == Err("check continuation PR branch mismatch"),
+{
+    if !same_state || !same_head || !same_branch || !same_repo {
+        Err("check continuation PR branch mismatch")
+    } else if !same_draft || !same_mergeability || !same_queue {
+        Err("check continuation PR merge eligibility changed")
+    } else { Ok(()) }
+}
+
+pub fn config_limits(api: u64, watch: u64, interval: Option<u64>, bytes: usize) -> (ok: bool)
+    ensures ok == (1 <= api <= 3600 && 1 <= watch <= 86400
+        && (interval.is_none() || 60 <= interval.unwrap() <= 3600)
+        && 4096 <= bytes <= 16777216),
+{
+    let frequency_ok = match interval { None => true, Some(n) => n >= 60 && n <= 3600 };
+    api > 0 && api <= 3600 && watch > 0 && watch <= 86400
+        && frequency_ok && bytes >= 4096 && bytes <= 16777216
+}
+
+pub fn valid_config(base: bool, gh: bool, app: bool, total: usize, unique: usize,
+    valid_names: bool, limits: bool) -> (ok: bool)
+    ensures ok == (base && gh && app && total > 0 && total == unique && valid_names && limits),
+{ base && gh && app && total != 0 && unique == total && valid_names && limits }
+
+pub fn watch_run_options(receipt: bool, terminal: bool, interval: bool) -> (ok: bool)
+    ensures ok == (!receipt && !terminal && !interval),
+{ !(receipt || terminal || interval) }
+
+pub fn valid_branch(nonempty: bool, reserved: bool, bad_edge: bool, bad_pair: bool,
+    forbidden: bool, invalid_part: bool) -> (ok: bool)
+    ensures ok == (nonempty && !reserved && !bad_edge && !bad_pair && !forbidden && !invalid_part),
+{ nonempty && !(reserved || bad_edge || bad_pair || forbidden || invalid_part) }
+
+pub fn confirmed_requirements(unchanged: bool, expired: bool) -> (ok: bool)
+    ensures ok == (unchanged && !expired),
+{ unchanged && !expired }
+
+pub fn request_after_green(requested: bool, open: bool, ready: bool, queued: bool) -> (send: bool)
+    ensures send == (requested && open && ready && !queued),
+{ requested && open && ready && !queued }
+
+pub fn queue_receipt(same_pr: bool, same_head: bool, enabled: bool) -> (ok: bool)
+    ensures ok == (same_pr && same_head && enabled),
+{ same_pr && same_head && enabled }
+
+pub fn merge_state(state: &str, merged: bool) -> (label: Option<&'static str>)
+    ensures label == (if state@ == "open"@ && !merged { Some("OPEN") }
+        else if state@ == "closed"@ { Some(if merged { "MERGED" } else { "CLOSED" }) }
+        else { None }),
+{
+    if !merged && same_text(state, "open") { Some("OPEN") }
+    else if same_text(state, "closed") { Some(if merged { "MERGED" } else { "CLOSED" }) }
+    else { None }
+}
 
 /// Only a successfully completed gh invocation supplies bytes for an operation response.
 pub enum CommandReply<E> {

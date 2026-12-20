@@ -54,6 +54,7 @@ const SUITE_QUERY: &str = r#"query($owner:String!,$name:String!,$suite:ID!,$curs
 
 /// Concatenate a GitHub connection only after all pages agree on its size.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0fbc3fdbb62d9f25a9273a357c5d3df5c3d2fc811194ba4b3500b5ed2c893a57 Follow GraphQL cursors with page_count_agrees and a seen-cursor set.
 fn read_pages(
     first: &Value,
     mut next: impl FnMut(&str) -> Result<Value, String>,
@@ -110,16 +111,19 @@ fn read_pages(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 862a07eb38e3d0ae90407a237199c52aa92dda6d123768607386fe90ea7c5741 Borrow text at a JSON pointer.
 fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 734f87bfec84052d9a6aee6576d4940f2c83c86525f781c661745b4772e73883 Report missing or mistyped GraphQL string fields.
 pub(crate) fn field<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, String> {
     text_at(value, pointer).ok_or_else(|| format!("invalid remote field {pointer}"))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eb20a485a94aa62f4c788023adcfc42fef6b8e657ae574b71cd6000529bbbc7e Decode GraphQL errors and object shape for repository_envelope.
 pub(crate) fn repository(value: &Value, expected: &str) -> Result<(), String> {
     let errors = value.get("errors").is_some_and(|errors| {
         verified_snapshot::graphql_errors(errors.is_null(), errors.as_array().map(Vec::len))
@@ -133,6 +137,7 @@ pub(crate) fn repository(value: &Value, expected: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3bb933c8c7cf00668d87063315433878fc98249eb6ae7bcd794b9c4733ee5eeb Pass borrowed text to valid_sha_text.
 pub(crate) fn sha(value: &str) -> bool {
     verified_snapshot::valid_sha_text(value)
 }
@@ -160,6 +165,7 @@ pub(crate) struct Snapshot {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 04c0ce19d0f6cc9914f9a904942a172f0da80fd12e7f9a97085945d8ee08fbd3 Decode PR JSON for state, SHA, repository and mergeability validators.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
@@ -242,6 +248,7 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 420306daa1cfcea271db92cbf673ccd8f71cebc8778ec5a538b29f54b8db7bbd Feed GraphQL pages and suite indexes to continuation, check_run_state and fold_required_checks.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -305,19 +312,15 @@ pub(crate) fn evaluate_checks(
             if protected || auto_merge {
                 let base = field(value, "/data/repository/pullRequest/baseRefName")?;
                 let page = pull_request(&raw, repo, base, result.number)?;
-                if page.state != result.state
-                    || page.head != head
-                    || page.branch != result.branch
-                    || page.head_repository != result.head_repository
-                {
-                    return Err("check continuation PR branch mismatch".into());
-                }
-                if page.draft != result.draft
-                    || page.mergeable != result.mergeable
-                    || page.auto_merge_enabled != result.auto_merge_enabled
-                {
-                    return Err("check continuation PR merge eligibility changed".into());
-                }
+                verified_snapshot::continuation(
+                    page.state == result.state,
+                    page.head == head,
+                    page.branch == result.branch,
+                    page.head_repository == result.head_repository,
+                    page.draft == result.draft,
+                    page.mergeable == result.mergeable,
+                    page.auto_merge_enabled == result.auto_merge_enabled,
+                )?;
             }
             Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
         })?;
@@ -531,6 +534,7 @@ pub(crate) fn evaluate_checks(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6c64aa4dcbdf818e563f19ca73e94bda72adc64c393f0195687f80cc864d57e4 Read page metadata for complete_check_page.
 fn complete(value: &Value) -> Result<(), String> {
     let has_next = value
         .pointer("/pageInfo/hasNextPage")
@@ -561,6 +565,7 @@ pub fn pull_request_merged(state: &str) -> (merged: bool)
 /// Keep serde_json's depth and number limits; inspect object entries before
 /// accepting a response, because selecting one of two remote facts is ambiguous.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4fc85114caefbe1dd6d2e9e6884941e479e56ada0d4331052c08625bacbfd12b Parse JSON and reject duplicate object keys before field lookup.
 pub(crate) fn response(bytes: &[u8]) -> Result<Value, String> {
     use json_syntax::{JsonFragment, JsonParse, JsonValue};
     let parsed = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
