@@ -968,6 +968,308 @@ fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
     );
 }
 
+#[cfg(not(verus_keep_ghost))]
+const ACTIONS_APP: u64 = 15368;
+
+#[cfg(not(verus_keep_ghost))]
+fn app_protection(app: u64) -> Value {
+    let mut step = branch_protection(&["chrono / collection"]);
+    let mut branch: Value = serde_json::from_str(step["stdout"].as_str().unwrap()).unwrap();
+    branch["protection"]["required_status_checks"]["checks"][0]["app_id"] = json!(app);
+    step["stdout"] = json!(branch.to_string());
+    step
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn app_rules(app: u64) -> Value {
+    branch_rules(
+        json!([[{"type":"required_status_checks","parameters":{"required_status_checks":[
+            {"context":"chrono / collection","integration_id":app}
+        ]}}]]),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn branch_rules(pages: Value) -> Value {
+    json!({
+        "prefix":["api","repos/example/host/rules/branches/dev","--paginate","--slurp"],
+        "stdout":pages.to_string()
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn app_snapshot(mut value: Value, app: u64) -> Value {
+    value.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["app"] = json!({"databaseId":app});
+    value
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_watch_binds_check_results_to_verified_apps() {
+    let app = ACTIONS_APP;
+    let good = app_snapshot(snapshot(), app);
+    let wrong = app_snapshot(snapshot(), app + 1);
+    let mut both = good.clone();
+    let mut wrong_row = wrong.pointer(CONTEXT_NODES).unwrap()[0].clone();
+    wrong_row["databaseId"] = json!(101);
+    wrong_row["checkSuite"]["databaseId"] = json!(201);
+    wrong_row["checkSuite"]["checkRuns"]["nodes"][0]["databaseId"] = json!(101);
+    wrong_row["conclusion"] = json!("FAILURE");
+    both.pointer_mut(CONTEXT_NODES)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(wrong_row);
+
+    let mut ambiguous = good.clone();
+    ambiguous
+        .pointer_mut(CONTEXT_NODES)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "__typename":"StatusContext", "context":"chrono / collection", "state":"SUCCESS",
+            "commit":{"oid":HEAD}
+        }));
+    let mut failed = good.clone();
+    failed.pointer_mut(CONTEXT_NODES).unwrap()[0]["conclusion"] = json!("FAILURE");
+    for (observed, hold, code, detail, reread) in [
+        (good, false, 0, "green", true),
+        (both, false, 0, "green", true),
+        (
+            failed,
+            false,
+            1,
+            "red check=chrono / collection state=FAILURE",
+            false,
+        ),
+        (wrong, true, 124, "timeout pending=0 missing=1", false),
+        (
+            app_snapshot(pending(), app),
+            true,
+            124,
+            "timeout pending=1 missing=0",
+            false,
+        ),
+        (
+            app_snapshot(empty_latest(), app),
+            true,
+            124,
+            "timeout pending=0 missing=1",
+            false,
+        ),
+        (
+            snapshot(),
+            false,
+            69,
+            "query-unavailable step=snapshot attempts=1",
+            false,
+        ),
+        (
+            ambiguous,
+            false,
+            69,
+            "query-unavailable step=snapshot attempts=1",
+            false,
+        ),
+    ] {
+        let mut steps = vec![app_protection(app), app_rules(app), api(observed)];
+        if reread {
+            steps.extend([app_protection(app), app_rules(app)]);
+        }
+        assert_eq!(
+            protected_case(steps, HEAD, hold),
+            (
+                code,
+                format!("PR_WATCH_RESULT pr=42 outcome={detail} head_sha={HEAD}\n")
+            ),
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_watch_keeps_unbound_contexts_name_based_in_a_mixed_policy() {
+    let app = ACTIONS_APP;
+    let mut protection = app_protection(app);
+    let mut branch: Value = serde_json::from_str(protection["stdout"].as_str().unwrap()).unwrap();
+    let required = &mut branch["protection"]["required_status_checks"];
+    required["contexts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("legacy"));
+    required["checks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"context":"legacy","app_id":-1}));
+    protection["stdout"] = json!(branch.to_string());
+
+    let mut rules = app_rules(app);
+    let mut pages: Value = serde_json::from_str(rules["stdout"].as_str().unwrap()).unwrap();
+    pages[0][0]["parameters"]["required_status_checks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"context":"legacy"}));
+    rules["stdout"] = json!(pages.to_string());
+
+    let mut observed = app_snapshot(snapshot(), app);
+    observed
+        .pointer_mut(CONTEXT_NODES)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "__typename":"StatusContext", "context":"legacy", "state":"SUCCESS",
+            "commit":{"oid":HEAD}
+        }));
+    assert_eq!(
+        protected_case(
+            vec![
+                protection.clone(),
+                rules.clone(),
+                api(observed),
+                protection,
+                rules
+            ],
+            HEAD,
+            false,
+        ),
+        (
+            0,
+            format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+        ),
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_watch_uses_bound_branch_protection_without_a_status_ruleset() {
+    let app = ACTIONS_APP;
+    let steps = vec![
+        app_protection(app),
+        branch_rules(json!([[]])),
+        api(app_snapshot(snapshot(), app)),
+        app_protection(app),
+        branch_rules(json!([[]])),
+    ];
+    assert_eq!(
+        protected_case(steps, HEAD, false),
+        (
+            0,
+            format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n"),
+        ),
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_watch_requires_policy_agreement_before_and_after_green() {
+    let app = ACTIONS_APP;
+    for steps in [
+        vec![app_protection(app), app_rules(app + 1)],
+        vec![app_protection(app), branch_rules(json!([]))],
+        vec![
+            app_protection(app),
+            branch_rules(
+                json!([[{"type":"required_status_checks","parameters":{"required_status_checks":[]}}]]),
+            ),
+        ],
+        vec![
+            app_protection(app),
+            app_rules(app),
+            api(app_snapshot(snapshot(), app)),
+            app_protection(app + 1),
+            app_rules(app + 1),
+        ],
+        vec![
+            app_protection(app),
+            app_rules(app),
+            api(app_snapshot(snapshot(), app)),
+            app_protection(app),
+            app_rules(app + 1),
+        ],
+        vec![
+            app_protection(app),
+            app_rules(app),
+            api(app_snapshot(snapshot(), app)),
+            app_protection(app),
+            branch_rules(json!([[]])),
+        ],
+    ] {
+        assert_eq!(
+            protected_case(steps, HEAD, false),
+            (
+                69,
+                format!(
+                    "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=required-set attempts=1 head_sha={HEAD}\n"
+                )
+            ),
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_watch_checks_app_identity_across_rollup_pages() {
+    let app = ACTIONS_APP;
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    let mut first = app_snapshot(snapshot(), app);
+    let page = first.pointer_mut(path).unwrap();
+    page["totalCount"] = json!(2);
+    page["pageInfo"] = json!({"hasNextPage":true,"endCursor":"c1"});
+    page["nodes"][0]["checkSuite"]["checkRuns"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"databaseId":101}));
+    let mut next = first.clone();
+    let page = next.pointer_mut(path).unwrap();
+    page["pageInfo"] = json!({"hasNextPage":false});
+    page["nodes"][0]["databaseId"] = json!(101);
+    page["nodes"][0]["name"] = json!("optional");
+    page["nodes"][0]["checkSuite"]["app"]["databaseId"] = json!(app + 1);
+
+    assert_eq!(
+        protected_case(
+            vec![app_protection(app), app_rules(app), api(first), api(next)],
+            HEAD,
+            false
+        ),
+        (
+            69,
+            format!(
+                "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=snapshot attempts=1 head_sha={HEAD}\n"
+            )
+        ),
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn open_watch_handoff_uses_the_verified_app_policy() {
+    let app = ACTIONS_APP;
+    let wrong = app_snapshot(snapshot(), app + 1);
+    let observed = app_snapshot(snapshot(), app);
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(wrong),
+        app_protection(app),
+        app_rules(app),
+        api(observed),
+        app_protection(app),
+        app_rules(app),
+    ]);
+    let mut args = open_args();
+    args.push("--watch-receipt");
+    assert_eq!(
+        host.receipt(&args, false, &[]),
+        (
+            0,
+            format!("42\nPR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+        ),
+    );
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn legacy_receipt_accepts_neutral_and_skipped_and_confirms_the_required_set() {
