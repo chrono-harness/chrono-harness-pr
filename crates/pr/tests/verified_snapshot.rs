@@ -698,6 +698,17 @@ fn waiting_for_a_merge_observes_open_closed_merged_and_replaced_heads() {
     expect_snapshot_true(policy::outcome_exit(closed) == 1);
     expect_snapshot_true(policy::outcome_exit(merged) == 0);
     expect_snapshot_true(policy::outcome_exit(stale) == 4);
+    proof {
+        reveal_strlit("dev"); reveal_strlit("topic");
+        assert("dev"@[0] == 'd'); assert("topic"@[0] == 't');
+    }
+    expect_snapshot_true(policy::sync_after_merge(merged, "dev", "dev", true, false));
+    expect_snapshot_true(!policy::sync_after_merge(stale, "dev", "dev", true, false));
+    expect_snapshot_true(!policy::sync_after_merge(pending, "dev", "dev", true, false));
+    expect_snapshot_true(!policy::sync_after_merge(closed, "dev", "dev", true, false));
+    expect_snapshot_true(!policy::sync_after_merge(merged, "topic", "dev", true, false));
+    expect_snapshot_true(!policy::sync_after_merge(merged, "dev", "dev", false, false));
+    expect_snapshot_true(!policy::sync_after_merge(merged, "dev", "dev", true, true));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

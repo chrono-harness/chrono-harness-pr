@@ -79,7 +79,8 @@
       "behavior": "A successful pr-open readback confirms only an open PR for the specified repository, head and base. Checks, merge, landing and release each require their own observations.",
       "acceptance": [
         "Opening a still-active PR reports its identity and opening result. Callers can still query its unfinished state.",
-        "pr-merge-watch reads merge state by repository and PR number. While open, it waits on the connected caller notification stream. A matching close event triggers readback of the actual merge commit. Closing unmerged exits 1 and a changed pinned head exits 4. Explicit --no-deadline allows waiting past the host default while each GitHub read remains subject to the API timeout."
+        "pr-merge-watch reads merge state by repository and PR number. While open, it waits on the connected caller notification stream. A matching close event triggers readback of the actual merge commit. Closing unmerged exits 1 and a changed pinned head exits 4. Explicit --no-deadline allows waiting past the host default while each GitHub read remains subject to the API timeout.",
+        "In v0.2.3 a successful local pr-merge-watch readback for the registered repository and its GitHub default branch may run sync-default once from the caller checkout. Require worktree registration, enabled sync and a matching Git remote. Skip CI and unrelated targets. Report sync status or failure separately and preserve the confirmed merge and exit code."
       ],
       "requires": [
         "pr/requery-and-reminder-size",
@@ -89,7 +90,8 @@
         "https://github.com/chrono-harness/chrono-harness-pr/issues/12",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/223"
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/223",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/321"
       ]
     },
     {

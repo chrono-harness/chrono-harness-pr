@@ -439,6 +439,14 @@ pub fn merge_observation(stale: bool, open: bool, merged: bool) -> (outcome: &'s
     if stale { "stale" } else if open { "pending" } else if merged { "passed" } else { "closed" }
 }
 
+/// The caller validates the PR identity, merge SHA and GitHub default branch first.
+pub fn sync_after_merge(outcome: &str, base: &str, default: &str, host_repo: bool, ci: bool)
+    -> (sync: bool)
+    ensures sync == (outcome@ == "passed"@ && base@ == default@ && host_repo && !ci),
+{
+    same_text(outcome, "passed") && same_text(base, default) && host_repo && !ci
+}
+
 pub fn outcome_exit(outcome: &str) -> (code: u8)
     ensures code == (if outcome@ == "opened"@ || outcome@ == "existing"@ || outcome@ == "passed"@ { 0u8 }
         else if outcome@ == "failed"@ || outcome@ == "closed"@ || outcome@ == "conflict"@ { 1 }
