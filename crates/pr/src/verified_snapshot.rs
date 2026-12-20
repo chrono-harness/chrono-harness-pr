@@ -130,10 +130,93 @@ pub fn watch_run_options(receipt: bool, terminal: bool, interval: bool) -> (ok: 
     ensures ok == (!receipt && !terminal && !interval),
 { !(receipt || terminal || interval) }
 
+pub enum NameKind { Login, Organization, Project, RepositoryPart }
+
+pub open spec fn name_byte(kind: NameKind, i: int, b: u8) -> bool {
+    48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122 ||
+    ((i > 0 || kind == NameKind::Project) && (b == 45
+        || (kind == NameKind::Login && (b == 91 || b == 93))
+        || ((kind == NameKind::Project || kind == NameKind::RepositoryPart) && (b == 95 || b == 46))))
+}
+
+pub fn github_name(bytes: &[u8], kind: NameKind) -> (ok: bool)
+    ensures ok == (bytes.len() > 0 && forall|i:int| 0 <= i < bytes.len() ==>
+        name_byte(kind, i, #[trigger] bytes@[i])),
+{
+    if bytes.is_empty() { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(),
+            forall|j:int| 0 <= j < i ==> name_byte(kind, j, #[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        let letter_or_digit = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+        let extra = match kind {
+            NameKind::Login => b == 91 || b == 93,
+            NameKind::Organization => false,
+            NameKind::Project | NameKind::RepositoryPart => b == 95 || b == 46,
+        };
+        if !letter_or_digit && ((i == 0 && !matches!(kind, NameKind::Project)) || (b != 45 && !extra)) {
+            assert(!name_byte(kind, i as int, bytes@[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn valid_branch(nonempty: bool, reserved: bool, bad_edge: bool, bad_pair: bool,
     forbidden: bool, invalid_part: bool) -> (ok: bool)
     ensures ok == (nonempty && !reserved && !bad_edge && !bad_pair && !forbidden && !invalid_part),
 { nonempty && !(reserved || bad_edge || bad_pair || forbidden || invalid_part) }
+
+pub fn merge_wakeup(same_repository: bool, same_number: bool, closed: bool,
+    pinned: bool, synchronized: bool) -> (read: bool)
+    ensures read == (same_repository && same_number && (closed || (pinned && synchronized))),
+{ same_repository && same_number && (closed || (pinned && synchronized)) }
+
+pub fn queue_pending(protected: bool, requested: bool, enabled: bool, empty: bool, open: bool,
+    conflict: bool, decision: AutoMerge) -> (queue: bool)
+    ensures queue == (protected && !requested && !enabled && !empty && open && !conflict
+        && decision == AutoMerge::Queue),
+{
+    protected && open && !(requested || enabled || empty || conflict)
+        && matches!(decision, AutoMerge::Queue)
+}
+
+pub enum ReceiptDetail { Green, LegacyDeadline, Stale, Closed, Conflict, Failure, Timeout }
+
+pub fn receipt_detail(outcome: &str, expected: &str, head: &str, complete: bool,
+    states: &[&str], deadline: bool, legacy: bool) -> (result: Result<ReceiptDetail, &'static str>)
+    ensures
+        (result == Ok(ReceiptDetail::Green)) == (outcome@ == "passed"@
+            && expected@ == head@ && complete && states.len() > 0
+            && forall|i: int| 0 <= i < states.len() ==> (#[trigger] states@[i])@ == "SUCCESS"@),
+        head@ != expected@ ==> result == (if deadline && legacy { Ok(ReceiptDetail::LegacyDeadline) }
+            else if outcome@ == "stale"@ { Ok(ReceiptDetail::Stale) } else { Err("head mismatch") }),
+        head@ == expected@ && outcome@ != "passed"@ ==> result == (
+            if outcome@ == "closed"@ { Ok(ReceiptDetail::Closed) }
+            else if outcome@ == "conflict"@ { Ok(ReceiptDetail::Conflict) }
+            else if complete && outcome@ == "failed"@ { Ok(ReceiptDetail::Failure) }
+            else if complete && outcome@ == "timeout"@ { Ok(ReceiptDetail::Timeout) }
+            else { Err("incomplete terminal evidence") }),
+        head@ == expected@ && outcome@ == "passed"@ && result != Ok(ReceiptDetail::Green)
+            ==> result.is_err(),
+{
+    if watch_green(outcome, expected, head, complete, states) { return Ok(ReceiptDetail::Green); }
+    if !same_text(head, expected) {
+        if deadline && legacy { return Ok(ReceiptDetail::LegacyDeadline); }
+        if same_text(outcome, "stale") { return Ok(ReceiptDetail::Stale); }
+        return Err("head mismatch");
+    }
+    if same_text(outcome, "passed") { return Err("incomplete terminal evidence"); }
+    if same_text(outcome, "closed") { Ok(ReceiptDetail::Closed) }
+    else if same_text(outcome, "conflict") { Ok(ReceiptDetail::Conflict) }
+    else if complete && same_text(outcome, "failed") { Ok(ReceiptDetail::Failure) }
+    else if complete && same_text(outcome, "timeout") { Ok(ReceiptDetail::Timeout) }
+    else { Err("incomplete terminal evidence") }
+}
 
 pub fn confirmed_requirements(unchanged: bool, expired: bool) -> (ok: bool)
     ensures ok == (unchanged && !expired),

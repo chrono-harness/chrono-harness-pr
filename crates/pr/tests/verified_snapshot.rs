@@ -154,6 +154,19 @@ verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn queue_rejects_unbound_evidence_and_rechecks_merge_policy() {
+    expect_snapshot_true(policy::merge_wakeup(true, true, false, true, true));
+    expect_snapshot_true(!policy::merge_wakeup(false, true, true, true, true));
+    expect_snapshot_true(!policy::merge_wakeup(true, true, false, false, true));
+    expect_snapshot_true(policy::queue_pending(true, false, false, false, true, false, policy::AutoMerge::Queue));
+    expect_snapshot_true(!policy::queue_pending(true, false, false, true, true, false, policy::AutoMerge::Queue));
+    expect_snapshot_true(!policy::queue_pending(true, false, true, false, true, false, policy::AutoMerge::Queue));
+    let no_rows = policy::receipt_detail("passed", "h", "h", true, &[], false, false);
+    expect_snapshot_true(no_rows.is_err());
+    expect_snapshot_true(!policy::github_name(&[], policy::NameKind::Login));
+    expect_snapshot_true(policy::github_name(&[97,91,93], policy::NameKind::Login));
+    expect_snapshot_true(!policy::github_name(&[97,91,93], policy::NameKind::Organization));
+    expect_snapshot_true(policy::github_name(&[46,97], policy::NameKind::Project));
+    expect_snapshot_true(!policy::github_name(&[46,97], policy::NameKind::RepositoryPart));
     let dirty = policy::queue_rejections(true, Some(false), None, true, true, true, true, true);
     expect_snapshot_true(dirty.conflict && !dirty.unknown);
     let missing = policy::queue_rejections(true, None, None, false, false, true, false, true);

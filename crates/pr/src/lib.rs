@@ -359,14 +359,9 @@ fn valid_repository(value: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4c1c4206ac66f8c78a990225e8becb2a461e5e1667b574df6ccf30bc1309ef41 Read the ASCII components of a repository name.
+// verus-boundary 6977886325734c9f3aeb392ba867bcf9850ab6ff58c89323882b0d885cc501e5 Pass repository string bytes to github_name in RepositoryPart mode.
 fn repository_part(part: &str) -> bool {
-    part.as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    verified_snapshot::github_name(part.as_bytes(), verified_snapshot::NameKind::RepositoryPart)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1412,7 +1407,7 @@ impl Client {
         Ok(names.into_iter().collect())
     }
 
-    // verus-boundary 79d4b74bdf7d9a35938b7a7d1a1b699ec53b3d1b6058c1fb0a399553796fa27b Read protection twice and dispatch watch_green and request_after_green using the OS deadline.
+    // verus-boundary 737ef8a938678d4b4f8fed0f8d8b1ece4b56ea0b78f3436a6887e82d10c62f32 Read live protection, render receipt_detail and send the selected mutation.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
         let mut step = "required-set";
         let verdict: Result<(&str, String), String> = (|| {
@@ -1465,68 +1460,65 @@ impl Client {
                 .iter()
                 .map(|state| verified_snapshot::receipt_state(state, args.legacy_receipt))
                 .collect();
-            let detail = if verified_snapshot::watch_green(
+            use verified_snapshot::ReceiptDetail;
+            let detail = match verified_snapshot::receipt_detail(
                 &outcome,
                 expected,
                 head,
                 complete,
                 &policy_states,
-            ) {
-                if verified_snapshot::request_after_green(
-                    args.auto_merge,
-                    self.result["pr_state"] == "OPEN",
-                    self.result["draft"] == false,
-                    self.result["auto_merge_requested"] == true,
-                ) {
-                    step = "auto-merge";
-                    self.request_auto_merge(args.number()?, expected)?;
+                deadline,
+                args.legacy_receipt,
+            )? {
+                ReceiptDetail::Green => {
+                    if verified_snapshot::request_after_green(
+                        args.auto_merge,
+                        self.result["pr_state"] == "OPEN",
+                        self.result["draft"] == false,
+                        self.result["auto_merge_requested"] == true,
+                    ) {
+                        step = "auto-merge";
+                        self.request_auto_merge(args.number()?, expected)?;
+                    }
+                    ("green", String::new())
                 }
-                ("green", String::new())
-            } else if deadline && args.legacy_receipt && head != expected {
-                ("timeout", format!(" observed_head={head}"))
-            } else if outcome == "stale" && head != expected {
-                ("stale", format!(" observed_head={head}"))
-            } else if head != expected {
-                return Err("head mismatch".into());
-            } else {
-                match outcome.as_str() {
-                    "closed" => ("closed", String::new()),
-                    "conflict" => ("red", " check=mergeability state=CONFLICTING".into()),
-                    "failed" if complete => {
-                        let i = policy_states
-                            .iter()
-                            .position(|s| {
-                                matches!(
-                                    verified_snapshot::classify_check(s),
-                                    verified_snapshot::CheckClass::Failed
-                                )
-                            })
-                            .ok_or("no failed context")?;
-                        (
-                            "red",
-                            format!(" check={} state={}", observed_names[i], states[i]),
-                        )
+                ReceiptDetail::LegacyDeadline => ("timeout", format!(" observed_head={head}")),
+                ReceiptDetail::Stale => ("stale", format!(" observed_head={head}")),
+                ReceiptDetail::Closed => ("closed", String::new()),
+                ReceiptDetail::Conflict => ("red", " check=mergeability state=CONFLICTING".into()),
+                ReceiptDetail::Failure => {
+                    let i = policy_states
+                        .iter()
+                        .position(|s| {
+                            matches!(
+                                verified_snapshot::classify_check(s),
+                                verified_snapshot::CheckClass::Failed
+                            )
+                        })
+                        .ok_or("no failed context")?;
+                    (
+                        "red",
+                        format!(" check={} state={}", observed_names[i], states[i]),
+                    )
+                }
+                ReceiptDetail::Timeout => {
+                    let missing = states.iter().filter(|s| **s == "MISSING").count();
+                    let unfinished = states
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                verified_snapshot::classify_check(s),
+                                verified_snapshot::CheckClass::Pending
+                            )
+                        })
+                        .count();
+                    if unfinished == 0 {
+                        return Err("missing pending observation".into());
                     }
-                    "timeout" if complete => {
-                        let missing = states.iter().filter(|s| **s == "MISSING").count();
-                        let unfinished = states
-                            .iter()
-                            .filter(|s| {
-                                matches!(
-                                    verified_snapshot::classify_check(s),
-                                    verified_snapshot::CheckClass::Pending
-                                )
-                            })
-                            .count();
-                        if unfinished == 0 {
-                            return Err("missing pending observation".into());
-                        }
-                        (
-                            "timeout",
-                            format!(" pending={} missing={missing}", unfinished - missing),
-                        )
-                    }
-                    _ => return Err("incomplete terminal evidence".into()),
+                    (
+                        "timeout",
+                        format!(" pending={} missing={missing}", unfinished - missing),
+                    )
                 }
             };
             Ok(detail)
@@ -1706,7 +1698,7 @@ impl Client {
         Ok(outcome == "pending")
     }
 
-    // verus-boundary e19bacb16e3442d3bd51ba3b063cfbeb779a635d3399944160c1338a084bfcda Consume notification frames and re-read merge state on selected events.
+    // verus-boundary 5e2b61590dfb36b86204d04031c0161344f6c17e777765877b8a3ffa79e258f1 Consume notification frames and re-read merge state on merge_wakeup.
     fn watch_merge(&mut self, args: &Args) -> Result<(), String> {
         let number = args.number()?;
         let expected = args.values.get("--head-sha").map(String::as_str);
@@ -1721,19 +1713,20 @@ impl Client {
         let mut seen = Vec::new();
         loop {
             let event = frames.next(&mut self.result)?;
-            if event
-                .pointer("/repository/full_name")
-                .and_then(Value::as_str)
-                != Some(&self.config.repository)
-                || event
+            let action = event["action"].as_str();
+            if !verified_snapshot::merge_wakeup(
+                event
+                    .pointer("/repository/full_name")
+                    .and_then(Value::as_str)
+                    == Some(&self.config.repository),
+                event
                     .pointer("/pull_request/number")
                     .and_then(Value::as_u64)
-                    != Some(number)
-            {
-                continue;
-            }
-            let action = event["action"].as_str();
-            if action != Some("closed") && !(expected.is_some() && action == Some("synchronize")) {
+                    == Some(number),
+                action == Some("closed"),
+                expected.is_some(),
+                action == Some("synchronize"),
+            ) {
                 continue;
             }
             let key = json!([
@@ -1754,7 +1747,7 @@ impl Client {
         }
     }
 
-    // verus-boundary 8a88b75fc2f225b3d74703f960a83fa2fbf2cb265dd3c5438c273254bb023f07 Dispatch client I/O and wait according to finish_watch_mode and run_watch_outcome.
+    // verus-boundary ce53b4a530f4fc0b931ae14275e77c1be9ae1fc6455c86df28e78830de7072ba Dispatch the client requests selected by queue_pending and finish_watch_mode.
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         if args.command == "pr-merge-watch" {
             return self.watch_merge(args);
@@ -1775,25 +1768,23 @@ impl Client {
         let read_snapshot = |client: &mut Self| -> Result<snapshot::Snapshot, String> {
             let observed = client.snapshot(number, head, args)?;
             // Protected watch has loaded live requirements and verified the source branch.
-            if args.protected_receipt
-                && client.result["auto_merge_requested"] != true
-                && !observed.auto_merge_enabled
-                && !observed.empty_latest
-                && verified_snapshot::pull_request_open(&observed.state)
-                && observed.mergeable != "CONFLICTING"
-                && matches!(
-                    verified_snapshot::open_auto_merge(
-                        args.auto_merge,
-                        args.draft,
-                        observed.draft,
-                        head,
-                        &observed.head,
-                        &observed.pr_head_oid,
-                        observed.outcome,
-                    ),
-                    verified_snapshot::AutoMerge::Queue
-                )
-            {
+            if verified_snapshot::queue_pending(
+                args.protected_receipt,
+                client.result["auto_merge_requested"] == true,
+                observed.auto_merge_enabled,
+                observed.empty_latest,
+                verified_snapshot::pull_request_open(&observed.state),
+                observed.mergeable == "CONFLICTING",
+                verified_snapshot::open_auto_merge(
+                    args.auto_merge,
+                    args.draft,
+                    observed.draft,
+                    head,
+                    &observed.head,
+                    &observed.pr_head_oid,
+                    observed.outcome,
+                ),
+            ) {
                 client.queue_auto_merge(&observed, head)?;
             }
             Ok(observed)

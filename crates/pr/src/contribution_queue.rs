@@ -131,14 +131,15 @@ fn positive(value: &Value) -> bool {
     crate::verified_snapshot::positive_id(value.as_u64()).is_some()
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 581ed8e9891524c8ff92a5f1c6dc8d224c4f90fe3a208bdcc81ca7671de4fb69 Extract GitHub login bytes for the identity grammar.
+// verus-boundary 05febcdbf6fcb4abe80ea8b267b2723e5bc40d3e4f906b4ac5185a1fe936ac4d Extract GitHub login bytes for the identity grammar.
 fn login(user: &Value) -> Result<&str> {
     user["login"]
         .as_str()
         .filter(|s| {
-            s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-[]".contains(&c))
+            crate::verified_snapshot::github_name(
+                s.as_bytes(),
+                crate::verified_snapshot::NameKind::Login,
+            )
         })
         .ok_or_else(|| {
             Error::new(
@@ -246,18 +247,12 @@ fn snapshot(repo: &str, number: Option<i64>) -> Value {
         "prs":{"ready":[],"waiting":[]},"issues":{"triage":[]},"excluded_owners":{"prs":0,"issues":0}})
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b33bd6c7350b5d2b804c5ba4593453be2ae1f40bd8d862bd4af272286f71058d Fetch GitHub pages and project queue_rejections, select_check and queue_refresh onto rows.
+// verus-boundary 9082dfa6a879dbebbc8abffc480f7bf651ae34c6c27c3d41e53432ddfad9b0ba Fetch GitHub pages and project queue_rejections, select_check and queue_refresh onto rows.
 fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
     let (org, project) = repo.split_once('/').unwrap_or(("", ""));
-    let valid_org = org
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        && org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let valid_project = !project.is_empty()
-        && project
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    use crate::verified_snapshot::{NameKind, github_name};
+    let valid_org = github_name(org.as_bytes(), NameKind::Organization);
+    let valid_project = github_name(project.as_bytes(), NameKind::Project);
     if !valid_org || !valid_project {
         return Err(Error::new(
             "invalid_repository",
