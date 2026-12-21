@@ -97,6 +97,7 @@ pub(crate) fn main() {
     #[cfg(target_os = "linux")]
     if let Some(reap_delay) = step["reap_delay_ms"].as_u64() {
         use std::{
+            io::Read,
             os::unix::process::CommandExt,
             process::{Command, Stdio},
         };
