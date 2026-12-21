@@ -4,11 +4,11 @@
   "requirements": [
     {
       "id": "pr/completion-channel",
-      "title": "启动前选择可取得原结果的通道",
-      "behavior": "调用方在派发 GitHub 工作前确认宿主是否提供主动通知或真正阻塞的原生等待，并确定谁取得终态原件。",
+      "title": "仅用出站 GitHub CLI 核实结果，永久禁用 Webhook",
+      "behavior": "永久冻结。无论使用个人凭据还是 GitHub App，Chrono PR 都禁止创建、订阅、管理、接收、请求或依赖任何 Webhook，包括第三方转发和标准输入事件。开发机无需公网地址、入站端口或中转服务。远端操作只允许使用现有凭据向 GitHub 发出 gh 请求。",
       "acceptance": [
-        "两种都可用时采用通知，只有原生阻塞能力时使用该入口。",
-        "两者皆缺时明确报告缺少的能力，保留尚未启动状态。"
+        "等待检查或合并时，关闭标准输入或输入伪造事件都不能影响请求、时限或结论。只依据 GitHub 回读，不接入任何 Webhook。",
+        "当 GitHub 明确拒绝访问时，保留失败并提示核实凭据或联系仓库或 App 管理员检查所需权限。禁止改用 Webhook、自动提权或重放写操作。"
       ],
       "requires": [
         "pr/remote-result-and-child-exit"
@@ -17,7 +17,9 @@
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11",
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7162124685",
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129093585",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921"
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/329",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/330"
       ]
     },
     {
@@ -79,7 +81,7 @@
       "behavior": "pr-open 回读成功只确认指定仓库、head 与 base 的 PR 已打开。后续检查、合并、落地和发布由各自的真实观察确认。",
       "acceptance": [
         "成功打开一个仍活跃的 PR 后，输出包含 PR 身份和打开结果。调用方仍能查询其未完成状态。",
-        "pr-merge-watch 以仓库与 PR 编号读回合并状态。打开时等待调用方已接通的通知流；收到对应关闭事件后读回真实合并提交，关闭未合并和固定 head 变化分别退出 1 和 4。显式 --no-deadline 允许通知等待跨越宿主默认时限，每次 GitHub 读取仍受 API 时限约束。",
+        "pr-merge-watch 直接按仓库和 PR 编号读取，仍打开时按长间隔核实同一 PR。合并时返回实际合并提交，关闭未合并返回 1，固定 head 变化返回 4。--no-deadline 只取消总时限，保留单次 API 时限。",
         "从 v0.2.3 起，本地 pr-merge-watch 回读确认登记仓库的默认分支已合并后，在调用方检出根执行一次 sync-default。要求宿主已登记工作树、启用同步且 Git 远端匹配。CI 和无关目标跳过。单独报告同步状态或错误，保留已确认的合并结果和退出码。"
       ],
       "requires": [
@@ -106,10 +108,10 @@
         "非草稿 pr-open --auto-merge 在必需检查失败时保留原检查和退出码 1。待定时仅在目标分支保护覆盖登记项后向 GitHub 请求固定 head 排队，检查通过后才允许立即合并。",
         "显式 base 与 GitHub 返回的分支失配时为 unknown。目标分支匹配时仍按宿主登记的必需检查和调用方指定的 head 判定。",
         "stdout 的版本化 JSON 包含仓库、期望与实际提交、逐项检查和进程回执。能分别识别创建成功、检查通过与合并。",
-        "受保护的 pr-watch 和 ready pr-open 在首次读取待定时阻塞读取调用方的标准输入。收到匹配通知后重新读取同一 PR、候选提交和必需检查，再给出终态。通道关闭、事件过大或读取失败返回 69，已观察到 pending 后到达通知截止时间返回 124。",
+        "受保护的 pr-watch 和就绪的 pr-open 在首次读到待定后，按长间隔核对同一 PR、候选提交和必需检查，成功前复核保护集合。读取失败返回 69，待定后等待到期返回 124。",
         "配置 worktree_origin 的宿主创建 PR 时，调用登记的 chrono-ci 兼容程序，从指定本地上下文取得一行来源记录。来源分支须匹配请求的 head 分支。两种消息输入都在原正文前加同一来源行并保留末尾的 agent 记录。输入或程序失败时终止创建并保留已有回执。复用已有 PR 时跳过来源程序，省略配置的宿主按原样提交正文。"
       ],
-      "details": "pr-watch 先读取同一 PR 和提交，未指定运行时在 pending 时读取 stdin 的 GitHub 事件，仅在匹配事件到达后回读。标准输入关闭时区分无事件、完整事件后结束和末条截断。普通 JSON 模式可显式传 --run ID，按原时限复用 run-watch，核对同仓 pull_request 运行、来源分支和指定提交，运行结束后仅回读一次原 PR。其余必需检查未完成时返回 pending，运行不符或中断返回 unknown。事件模式可选 --until-terminal 在回读仍为 pending 时保留同一事件读取器与截止时间，继续等待终态。缺省模式报告检查或分支进展。显式 --legacy-receipt 沿用受保护上下文集合，在期望提交上接受 SUCCESS、NEUTRAL、SKIPPED，在提交暂时不符时继续等候匹配通知。等待通知到期时结果含 notification_deadline_reached=true。通道中断、查询失败或超时均返回 unknown 并保留相应诊断。创建或回读失败时保存回执，再次调用先查询已有 PR。工具使用现有 gh 凭据，推送、合并、落地核验属于调用方。",
+      "details": "pr-watch 首读原 PR 和提交。未指定运行时按配置间隔回读，缺省在有进展时返回，--until-terminal 沿用同一时限至终态。--legacy-receipt 在预期提交上接受 SUCCESS、NEUTRAL、SKIPPED，短暂提交不符时继续核对。普通 JSON 的 --run ID 复用 run-watch，核对同仓库、来源分支和预期提交的 pull_request 运行，原尝试完成后回读一次。其他检查未结束则待定，运行中断或身份不符则未知。等待到期标记 watch_deadline_reached。保留失败回执，再次操作前先查现有 PR。调用方负责推送、合并与落地验证。",
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/131",
@@ -227,12 +229,12 @@
     {
       "id": "pr/task-completion",
       "title": "按任务身份收取完成结果",
-      "behavior": "调用方在启动前选择一个可用的宿主完成通知或原生阻塞等待，保存实际任务身份与结果取得方式。任务生产者等待自有子孙结束后发布终态，调用方加入自己另外启动的工作。",
+      "behavior": "保存原目标身份，使用单一阻塞等待。生产者等待自有子孙结束后发布终态，调用方加入自己另外启动的工作。",
       "acceptance": [
-        "收到匹配通知后一次读取原 stdout、stderr、退出码或 signal。",
+        "原任务结束后一次收取对应的 stdout、stderr、退出码或 signal。",
         "超时、记录错配或通道丢失时，保留原句柄和已取得结果，将未确认的结果标为 unknown。"
       ],
-      "details": "等待使用同一通道。其他独立操作可继续，禁止定时查询、空读会话、按进程名称认领任务或重复启动状态未知的工作。",
+      "details": "指定运行时复用原生等待。PR 等待只按长间隔核对原目标，沿用单一期限。禁止并行通道、短周期查询、空读会话和重复派发。",
       "requires": []
     },
     {

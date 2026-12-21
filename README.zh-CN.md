@@ -29,10 +29,10 @@
 }
 ```
 
-将下列示例中的 PR 编号、分支和变量替换为实际值。先用 `pr-status` 核对完整提交。等待前先接通通知流或取得运行编号。
+将下列示例中的 PR 编号、分支和变量替换为实际值。先用 `pr-status` 核对完整提交。从 v0.3.0 起请移除事件管道和输入重定向。等待命令忽略标准输入。Chrono PR 永久禁用所有 Webhook，包括第三方转发和 GitHub App 订阅。开发机只需能通过 `gh` 主动访问 GitHub，无需公网地址和入站端口。
 
 ```sh
-chrono-pr pr-merge-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
+chrono-pr pr-merge-watch --pr 42 --head-sha "$head_sha"
 chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --body-file body.md
 chrono-pr pr-open --head my-branch --resolve-head --message-file message.md
 chrono-pr pr-status --pr 42 --head-sha "$head_sha"
@@ -40,16 +40,16 @@ chrono-pr pr-status --pr 42 --head-sha "$head_sha" --base integration/topic
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --run "$run_id"
 chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY
 chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY --pr 42
-chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
-chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.jsonl
-chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev < completion.jsonl
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha"
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 ```
 
 ### 创建 PR 与核对来源
 
 配置可选的 `gh_app` 为凭据程序路径。建单前调用 `token --auto` 获取应用凭据。其他 GitHub 调用在已有 `GITHUB_TOKEN` 时刷新该凭据。启用此配置后优先使用新凭据，缺少可用结果时沿用 GitHub CLI 的仓库令牌或本机认证。凭据程序和 GitHub 调用共享命令时限。
 
-`pr-open --watch-receipt` 在建单或复用成功后立即输出编号。草稿到此返回，普通 PR 从标准输入接收完成通知，并使用保护分支上的实时 required checks 输出 `PR_WATCH_RESULT`。建单和等待共用本次操作选定的仓库、base 和 head。
+`pr-open --watch-receipt` 在建单或复用成功后立即输出编号。草稿到此返回，普通 PR 直接等待 GitHub 检查，并使用保护分支上的实时 required checks 输出 `PR_WATCH_RESULT`。建单和等待共用本次操作选定的仓库、base 和 head。
 
 `pr-open --message-file FILE` 读取首行作为标题，允许标题后用一个空行分隔正文。正文中后续空行和行尾按原字节提交。与 `--resolve-head` 搭配时，用远端分支首次回读的提交绑定本次操作。
 
@@ -78,31 +78,31 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 ### 冲突与等待
 
-当 GitHub 确认指定提交的 PR 有合并冲突时，`pr-open`、`pr-status` 和 `pr-watch` 默认立即返回 `conflict`，退出码为 1。建单回读遇到冲突会保留 PR 编号，并在请求自动合并前返回。要继续处理这个 PR，可在本次命令显式传入 `--allow-conflict`。例如 `chrono-pr pr-status --pr 42 --head-sha "$head_sha" --allow-conflict` 会报告必需检查的结果，JSON 的 `mergeable` 仍显示 `CONFLICTING`。检查失败退出 1。等待模式会将这个选项用于后续每次通知回读。
+当 GitHub 确认指定提交的 PR 有合并冲突时，`pr-open`、`pr-status` 和 `pr-watch` 默认立即返回 `conflict`，退出码为 1。建单回读遇到冲突会保留 PR 编号，并在请求自动合并前返回。要继续处理这个 PR，可在本次命令显式传入 `--allow-conflict`。例如 `chrono-pr pr-status --pr 42 --head-sha "$head_sha" --allow-conflict` 会报告必需检查的结果，JSON 的 `mergeable` 仍显示 `CONFLICTING`。检查失败退出 1。等待模式会将这个选项用于后续每次回读。
 
-`pr-watch` 先查询 GitHub 上的目标 PR、head、base 与合并状态。固定 head 上已有冲突时直接返回 `conflict`（退出 1）。必需检查仍在运行时，从已连接的标准输入逐行读取 GitHub 事件 JSON。支持 `workflow_run.completed`、`pull_request.closed`、`pull_request.synchronize` 和 head 或 base 分支的 `push`。每行的通知内容上限由宿主的 `output_limit_bytes` 指定，超限时错误给出该字段及当前值。来自 fork 的 head 推送需要该 fork 的事件通道，目标仓的 synchronize 事件也可唤醒。无关仓库、无关分支或旧提交的事件会被略过。命令在匹配事件到达后重新读取 PR；head 已变返回 `stale`（退出 4），base 已变且确认冲突返回 `conflict`，base 已变且合并状态仍待计算时返回 `changed`（退出 3）。JSON 的 `observed_base`、`observed_head`、`head_repository` 和 `mergeable` 给出 GitHub 本次观察值。通知通道关闭、超时或查询失败时返回 `unknown`。等待通知的单调时钟到期时，`pr-watch` 的 JSON 含 `notification_deadline_reached: true`。初始查询超时、通道关闭或回读失败时该字段缺省。
+`pr-watch` 首次查询 PR、head、base 和合并状态。待定时按 `watch_interval_seconds` 核实同一 PR，默认 60 秒，范围为 60 至 3600 秒。`watch_readbacks` 记录额外回读次数。例如总时限 130 秒，间隔 60 秒，最多追加两次读取，查询本身也计时。提交变化返回 stale（退出 4），目标分支更新后发生冲突返回 conflict，合并状态仍待计算时普通模式返回 changed（退出 3）。可查看 `observed_base`、`observed_head`、`head_repository` 和 `mergeable`。
 
-`--protected-receipt` 从指定受保护分支读取必需检查，持续消费通知，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查或通知输入关闭返回 69，已观察到待定检查后到达通知截止时间返回 124。
+等待到期时设置 `watch_deadline_reached`。查询失败或超时保留未知结果。若 GitHub 拒绝访问，核实当前凭据，请仓库负责人或 App 管理员核对安装范围和失败操作所需的权限。限流时按 GitHub 给出的恢复时间处理。恢复前保留 PR 编号和原始回执。
 
-`pr-watch --legacy-receipt` 供接受 GitHub 中性或跳过结论的旧调用方选择。它在指定 head 上接受 SUCCESS、NEUTRAL 和 SKIPPED，并复核受保护分支的完整必需集合。观察到其他 head 时继续等候匹配通知，使用原截止时间。收到通知后重新读取 GitHub。关闭的通知输入或交互式终端在仍需等待时返回 69，打开的输入在截止时返回 124。
+`--protected-receipt` 从指定受保护分支读取必需检查，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查返回 69，已观察到待定检查后到达等待截止时间返回 124。
 
-`pr-merge-watch` 等待指定编号的 PR 实际合并。调用方先连接原始 GitHub 通知流，再启动命令。组件先读取该 PR；已合并时返回 0 并给出 `merge_commit`，关闭未合并返回 1。打开的 PR 即使检查全绿也继续等待。匹配的关闭通知触发 GitHub 回读。给出 `--head-sha` 时，推送更新通知也触发回读，提交不符返回 4。通道关闭、超时或回读失败返回 2，JSON 保留错误原因。需要一直等到合并的入口可以传入 `--no-deadline`。它会等待通知流，直到收到相关事件或通道关闭。每次 GitHub 回读仍使用该宿主的 API 时限。
+`pr-watch --legacy-receipt` 供接受 GitHub 中性或跳过结论的旧调用方选择。它在指定 head 上接受 SUCCESS、NEUTRAL 和 SKIPPED，并复核受保护分支的完整必需集合。观察到其他 head 时沿用原时限和间隔继续核实。待定后到期返回 124。
+
+`pr-merge-watch` 按配置间隔核对指定 PR。已合并时返回 0 并给出 `merge_commit`，关闭未合并返回 1。打开的 PR 即使检查全绿也继续等待。给出 `--head-sha` 时，提交不符返回 4。超时或回读失败返回 2，JSON 保留错误原因。`--no-deadline` 只取消总时限，每次 GitHub 回读仍使用 API 时限。
 
 本地 `pr-merge-watch` 确认合入 GitHub 当前默认分支后，核对宿主仓库和 `.chrono-harness/worktree.json` 登记远端的拉取地址。匹配时在调用方检出根执行一次 `chrono-worktree sync-default --host-root ROOT`。可在 PR 配置中用 `worktree_program` 指定可执行文件。参数直接传递。在工作树配置中将 `sync_default_branch` 设为 `false` 可关闭。CI（`CI` 或 `GITHUB_ACTIONS` 非空）、未登记、仓库或分支不匹配、未确认合并时均不触发同步。
 
 单独读取 `default_branch_sync` 的 `status` 和 `reason`。同步程序成功时返回其报告，保留可选的 `remote`、`branch`、`target` 和 `after`。程序缺失、超时、非零退出或报告无效时，同步报告失败，已确认的合并仍退出 0。同步沿用 API 时限和输出上限，保留子进程回执。未选装的宿主沿用原结果。
 
-`pr-watch --until-terminal` 在中间读数仍为 pending 时保留同一通知流和截止时间，继续等下一个匹配事件。已读到终态、head 变化、无法判定的结果或通知失败时返回。缺省模式可在观察到进展后返回。
+`pr-watch --until-terminal` 在待定时沿用原截止时间，遇到终态、提交变化或无法判定的结果时返回。缺省模式可在观察到进展后返回。
 
 旧预览版 v0.1.0-alpha.1 使用 v2 配置与操作账本。升级时将配置改为 v3，删除 `state_directory`、`state_producer`，重新查询指定 PR。旧预览版及其原校验文件仍可从对应标签取得。
 
 ### 只有 Actions 运行编号时等待 PR 检查
 
-没有接入事件流时，普通 JSON 调用方可以给 `pr-watch` 指定 `--run ID`。从该 PR 对应的 Actions 运行链接获取编号。首次读取已得到 PR 终态时直接返回。待定时，复用下文的运行等待器核对仓库、运行编号、pull_request 事件、来源分支与期望提交，在同一时限内最多调用一次 `gh run watch`，按原尝试次数核对结束结果。
+普通 JSON 调用方可以给 `pr-watch` 指定 `--run ID`。从该 PR 对应的 Actions 运行链接获取编号。首次读取已得到 PR 终态时直接返回。待定时，复用下文的运行等待器核对仓库、运行编号、pull_request 事件、来源分支与期望提交，在同一时限内最多调用一次 `gh run watch`，按原尝试次数核对结束结果。
 
 匹配的运行结束后，命令重新读取原 PR 的必需检查。JSON 的 `run` 保留运行观察，`outcome` 给出 PR 结论。其余检查尚未结束时返回 pending（退出 3），提交变化返回 stale（退出 4）。如果指定运行不匹配或等待中断，返回 unknown（退出 2）。此模式使用宿主的 `watch_interval_seconds`，不读标准输入，不与 `--until-terminal`、两种回执模式或 `--interval-seconds` 混用。
-
-使用事件流时，`notification_input` 区分没有收到任何事件就关闭的 `no_events`、收过完整事件后结束的 `stream_ended` 和最后一条通知未换行的 `incomplete_event`。这些诊断保留原 PR 的检查观察，不能推断 GitHub 已断线。
 
 ### 在本地查看 GitHub Actions 运行结果
 
