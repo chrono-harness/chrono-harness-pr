@@ -2,7 +2,7 @@
 
 mod contract_replay;
 #[cfg(not(verus_keep_ghost))]
-use std::{fs, io::Read};
+use std::fs;
 
 // Keep the quiet worker in the mock gh group while its parent, outside the
 // group, deliberately postpones reaping. The parent acknowledges registration

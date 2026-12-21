@@ -959,7 +959,7 @@ impl<'a> Client<'a> {
             .map(|(value, _)| value)
     }
 
-    // verus-boundary c1a0dcfec43d4f7a7e1783b580726c1a696d6aae45182783cbe60e1c7bcb7823 Run gh with a monotonic budget and decode command_reply into JSON.
+    // verus-boundary 14ccabe4ffb040146787cabca94d0a0f11e4cded4cc9b638fb9721804faeaaa0 Run gh with a monotonic budget and decode command_reply into JSON.
     fn call_bounded(
         &mut self,
         argv: Vec<String>,
@@ -1048,10 +1048,11 @@ impl<'a> Client<'a> {
                     && body["errors"]
                         .as_array()
                         .is_some_and(|errors| !errors.is_empty())
-                    && let Some(hint) = github_guidance(0, &[], Some(&body))
                 {
-                    let request = github_request(&argv, &self.config.repository);
-                    return Err(format!("GitHub returned GraphQL errors. {request}. {hint}"));
+                    if let Some(hint) = github_guidance(0, &[], Some(&body)) {
+                        let request = github_request(&argv, &self.config.repository);
+                        return Err(format!("GitHub returned GraphQL errors. {request}. {hint}"));
+                    }
                 }
                 Ok(body)
             }
