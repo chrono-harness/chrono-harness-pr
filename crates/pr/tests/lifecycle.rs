@@ -181,9 +181,9 @@ fn locale_selects_cli_guidance_and_preserves_json_failures() {
             .unwrap()
     };
     for (locale, heading, queue) in [
-        ("en", "Pending", "Read a fresh"),
-        ("zh-CN", "等待", "读取"),
-        ("other", "Pending", "Read a fresh"),
+        ("en", "outbound gh calls", "Read a fresh"),
+        ("zh-CN", "通过 gh 出站", "读取"),
+        ("other", "outbound gh calls", "Read a fresh"),
     ] {
         for (args, needle) in [
             (vec!["--help"], heading),
