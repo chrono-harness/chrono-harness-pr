@@ -159,13 +159,12 @@ pub(crate) struct Snapshot {
     pub auto_merge_enabled: bool,
     pub merge_commit: Option<String>,
     pub checks: Vec<Value>,
-    pub required_suite_ids: BTreeSet<u64>,
     pub empty_latest: bool,
     pub outcome: &'static str,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 04c0ce19d0f6cc9914f9a904942a172f0da80fd12e7f9a97085945d8ee08fbd3 Decode PR JSON for state, SHA, repository and mergeability validators.
+// verus-boundary 5581c3957954ff5a6ab5348f7738bdb57f35f4605548f972d4d4e35a2cab84fc Decode PR JSON for state, SHA, repository and mergeability validators.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
@@ -241,14 +240,13 @@ pub(crate) fn pull_request(
         draft: pr["isDraft"].as_bool().ok_or("invalid draft state")?,
         auto_merge_enabled,
         checks: vec![],
-        required_suite_ids: BTreeSet::new(),
         empty_latest: false,
         outcome: "pending",
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 420306daa1cfcea271db92cbf673ccd8f71cebc8778ec5a538b29f54b8db7bbd Feed GraphQL pages and suite indexes to continuation, check_run_state and fold_required_checks.
+// verus-boundary 13c2a7a841a2e36b98ead6ae63297fc9baee437153ca1b98c3271314618048e3 Feed GraphQL pages and suite indexes to continuation, check_run_state and fold_required_checks.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -326,7 +324,7 @@ pub(crate) fn evaluate_checks(
         })?;
         let mut suite_pages = BTreeMap::new();
         for node in &nodes {
-            let mut empty_suite = None;
+            let mut empty_suite = false;
             let (name, state) = match verified_snapshot::check_context(field(node, "/__typename")?)
             {
                 CheckContext::Run => {
@@ -436,7 +434,7 @@ pub(crate) fn evaluate_checks(
                     if !latest && !empty {
                         continue;
                     }
-                    empty_suite = empty.then_some(suite_id);
+                    empty_suite = empty;
                     (name, state)
                 }
                 CheckContext::Status => {
@@ -454,9 +452,7 @@ pub(crate) fn evaluate_checks(
             if !verified_snapshot::nonempty_check_name(name) {
                 return Err("empty or ambiguous check name".into());
             }
-            if let Some(suite_id) = empty_suite {
-                // Every unresolved suite can trigger another readback.
-                result.required_suite_ids.insert(suite_id);
+            if empty_suite {
                 empty_names.insert(name);
                 continue;
             }
@@ -523,9 +519,6 @@ pub(crate) fn evaluate_checks(
         states.push(verified_snapshot::receipt_state(state, legacy_receipt));
         result.checks.push(json!({"name":name,"state":state}));
     }
-    result
-        .required_suite_ids
-        .extend(required_suites.into_values().flat_map(|(_, ids)| ids));
     let checks = verified_snapshot::fold_required_checks(&states);
     result.outcome = verified_snapshot::snapshot_outcome_label(
         verified_snapshot::snapshot_mergeability(state, &result.mergeable, checks),

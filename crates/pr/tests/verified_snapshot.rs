@@ -167,9 +167,6 @@ fn request_identity_and_conflicting_inputs() {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn queue_rejects_unbound_evidence_and_rechecks_merge_policy() {
-    expect_snapshot_true(policy::merge_wakeup(true, true, false, true, true));
-    expect_snapshot_true(!policy::merge_wakeup(false, true, true, true, true));
-    expect_snapshot_true(!policy::merge_wakeup(true, true, false, false, true));
     expect_snapshot_true(policy::queue_pending(true, false, false, false, true, false, policy::AutoMerge::Queue));
     expect_snapshot_true(!policy::queue_pending(true, false, false, true, true, false, policy::AutoMerge::Queue));
     expect_snapshot_true(!policy::queue_pending(true, false, true, false, true, false, policy::AutoMerge::Queue));
@@ -305,32 +302,23 @@ fn check_adapter_rejects_incomplete_or_ambiguous_facts() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
-fn notice_kind_and_fields_must_identify_the_pending_pr() {
-    proof {
-        reveal_strlit("completed"); reveal_strlit("closed"); reveal_strlit("synchronize");
-        reveal_strlit("pull_request"); reveal_strlit("push");
-        reveal_strlit("owner/repo"); reveal_strlit("fork/repo"); reveal_strlit("before"); reveal_strlit("after");
-        assert("completed"@[1] == 'o'); assert("closed"@[1] == 'l');
-        assert("synchronize"@[0] == 's'); assert("owner/repo"@[0] == 'o'); assert("fork/repo"@[0] == 'f');
-        assert("pull_request"@[2] == 'l'); assert("push"@[2] == 's');
-        assert("before"@[0] == 'b'); assert("after"@[0] == 'a');
-    }
-    expect_snapshot_true(matches!(policy::pr_notice(true, "fork/repo", "owner/repo", "closed"),
-        policy::PrNotice::Push));
-    expect_snapshot_true(matches!(policy::pr_notice(false, "fork/repo", "owner/repo", "completed"),
-        policy::PrNotice::Ignored));
-    expect_snapshot_true(matches!(policy::pr_notice(false, "owner/repo", "owner/repo", "completed"),
-        policy::PrNotice::WorkflowCompleted));
-    expect_snapshot_true(matches!(policy::pr_notice(false, "owner/repo", "owner/repo", "synchronize"),
-        policy::PrNotice::Synchronized));
-    expect_snapshot_true(matches!(policy::pr_notice(false, "owner/repo", "owner/repo", "closed"),
-        policy::PrNotice::Closed));
-    expect_snapshot_true(policy::pr_workflow_completed("pull_request", "completed", "before", "before"));
-    expect_snapshot_true(!policy::pr_workflow_completed("push", "completed", "before", "before"));
-    expect_snapshot_true(!policy::pr_workflow_completed("pull_request", "completed", "after", "before"));
-    expect_snapshot_true(policy::pr_closed_notice("closed", Some(42), 42, "before", "before"));
-    expect_snapshot_true(!policy::pr_closed_notice("closed", None, 42, "before", "before"));
-    expect_snapshot_true(!policy::pr_closed_notice("closed", Some(42), 42, "after", "before"));
+fn readback_needs_a_full_interval_and_time_for_the_next_query() {
+    use policy::{valid_watch_interval, watch_delay};
+    expect_snapshot_true(!valid_watch_interval(59));
+    expect_snapshot_true(valid_watch_interval(60));
+    expect_snapshot_true(valid_watch_interval(3600));
+    expect_snapshot_true(!valid_watch_interval(3601));
+
+    let expired = watch_delay(60, Some(0));
+    expect_snapshot_true(expired.0 == 0 && !expired.1);
+    let partial = watch_delay(90, Some(60_000_000_000));
+    expect_snapshot_true(partial.0 == 60_000_000_000 && !partial.1);
+    let exact = watch_delay(60, Some(60_000_000_000));
+    expect_snapshot_true(exact.0 == 60_000_000_000 && !exact.1);
+    let enough = watch_delay(60, Some(60_000_000_001));
+    expect_snapshot_true(enough.0 == 60_000_000_000 && enough.1);
+    let unlimited = watch_delay(3600, None);
+    expect_snapshot_true(unlimited.0 == 3_600_000_000_000 && unlimited.1);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -379,25 +367,14 @@ fn required_checks_settle_only_from_compatible_latest_facts() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
-fn only_fresh_events_trigger_readback_and_verified_progress_ends_wait() {
+fn only_verified_progress_ends_an_ordinary_wait() {
     proof {
-        reveal_strlit("857/1"); reveal_strlit("858/1"); reveal_strlit("857/2");
-        assert("857/1"@[2] == '7'); assert("858/1"@[2] == '8');
-        assert("857/2"@[2] == '7'); assert("857/1"@[4] == '1');
-        assert("857/2"@[4] == '2');
         reveal_strlit("pending"); reveal_strlit("passed"); reveal_strlit("unknown");
         reveal_strlit("UNKNOWN"); reveal_strlit("MERGEABLE");
         assert("pending"@.len() == 7); assert("passed"@.len() == 6);
         assert("pending"@[0] == 'p'); assert("unknown"@[0] == 'u');
         assert("UNKNOWN"@.len() == 7); assert("MERGEABLE"@.len() == 9);
     }
-    let mut seen = Vec::new();
-    expect_snapshot_true(policy::remember_pr_event(&mut seen, "857/1".to_string()));
-    expect_snapshot_true(policy::remember_pr_event(&mut seen, "858/1".to_string()));
-    let duplicate = "857/1".to_string();
-    proof { assert(seen@[0]@ == duplicate@); }
-    expect_snapshot_true(!policy::remember_pr_event(&mut seen, duplicate));
-    expect_snapshot_true(policy::remember_pr_event(&mut seen, "857/2".to_string()));
     expect_snapshot_true(policy::wait_for_pr("pending"));
     expect_snapshot_true(!policy::wait_for_pr("unknown"));
     expect_snapshot_true(!policy::finish_pr_wait("pending", false, "UNKNOWN", "UNKNOWN"));
@@ -430,44 +407,6 @@ fn group_exit_requires_observed_absence_or_the_requested_pidfd_event() {
     if policy::observed_pidfd_event(1, 8, 1, 16) { panic!(); }
     if policy::observed_pidfd_event(0, 16, 16, 16) { panic!(); }
     if policy::observed_pidfd_event(-1, 16, 16, 16) { panic!(); }
-}
-
-#[cfg_attr(not(verus_keep_ghost), test)]
-fn adjacent_notifications_keep_the_tail_and_enforce_the_accumulated_limit() {
-    use policy::{FramePart, frame_part, notification_timeout};
-    if notification_timeout(None) != Some(-1i32) { panic!(); }
-    if notification_timeout(Some(0)) != None { panic!(); }
-    if !matches!(notification_timeout(Some(1)), Some(ms) if ms > 0) { panic!(); }
-    let input = [255u8, 10u8, 7u8, 10u8];
-    match frame_part(&input, 2, 3) {
-        FramePart::Bytes { payload, consumed, complete } => {
-            if !complete || consumed != 2 || payload.len() != 1 || payload[0] != 255 { panic!(); }
-            let (_, tail) = input.split_at(consumed);
-            assert(tail.len() == 2 && tail@[0] == 7u8 && tail@[1] == 10u8);
-            match frame_part(tail, 0, 1) {
-                FramePart::Bytes { payload, consumed, complete } => {
-                    if !complete || consumed != 2 || payload.len() != 1 || payload[0] != 7 { panic!(); }
-                }
-                _ => panic!(),
-            }
-        }
-        _ => panic!(),
-    }
-    let empty: [u8; 0] = [];
-    if !matches!(frame_part(&empty, 0, 1), FramePart::EndOfStream) { panic!(); }
-    if !matches!(frame_part(&input, 3, 3), FramePart::AboveLimit) { panic!(); }
-    match frame_part(&[10u8], 3, 3) {
-        FramePart::Bytes { payload, consumed, complete } => {
-            if !complete || !payload.is_empty() || consumed != 1 { panic!(); }
-        }
-        _ => panic!(),
-    }
-    match frame_part(&[6u8, 9u8], 1, 3) {
-        FramePart::Bytes { payload, consumed, complete } => {
-            if complete || consumed != 2 || payload.len() != 2 || payload[1] != 9 { panic!(); }
-        }
-        _ => panic!(),
-    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -564,53 +503,6 @@ fn gh_completion_retains_errors_and_selects_only_successful_replies() {
 fn same_run_label(actual: &str, expected: &str) -> (equal: bool)
     ensures equal == (actual@ == expected@),
 { actual.to_string() == expected.to_string() }
-
-// Use arbitrary valid pushed OIDs; native command tests supply the GitHub wire values.
-fn pr_branch_notifications_bind_both_ends(
-    old: &str, next: &str, base_old: &str,
-)
-    requires old@ != next@, base_old@ != old@, base_old@ != next@,
-        policy::sha_format(next.spec_bytes()),
-{
-    use policy::{WatchedBranch, PushedBranch};
-    proof {
-        reveal_strlit("f"); reveal_strlit("r"); reveal_strlit("x"); reveal_strlit("b");
-        assert("f"@[0] == 'f'); assert("r"@[0] == 'r');
-        assert("x"@[0] == 'x'); assert("b"@[0] == 'b');
-    }
-    let head = WatchedBranch { repository: "f", branch: "x", oid: old };
-    let base = WatchedBranch { repository: "r", branch: "b", oid: base_old };
-    let fork = policy::pushed_branch(&head, &base, "f", "x", old, next);
-    let base_push = policy::pushed_branch(&head, &base, "r", "b", base_old, next);
-    let different_fork = policy::pushed_branch(&head, &base, "r", "x", old, next);
-    let wrong_before = policy::pushed_branch(&head, &base, "f", "x", base_old, next);
-    let no_change = policy::pushed_branch(&head, &base, "f", "x", old, old);
-    assert(matches!(fork, Some(PushedBranch::Head)));
-    assert(matches!(base_push, Some(PushedBranch::Base)));
-    assert(different_fork.is_none() && wrong_before.is_none() && no_change.is_none());
-
-    let same_ref = WatchedBranch { repository: "f", branch: "x", oid: base_old };
-    let head_first = policy::pushed_branch(&head, &same_ref, "f", "x", old, next);
-    let no_fallback = policy::pushed_branch(&head, &same_ref, "f", "x", base_old, next);
-    assert(matches!(head_first, Some(PushedBranch::Head)) && no_fallback.is_none());
-
-    let sync = policy::synchronized_head(42, 42, &head, &base, "f", "x", "r", "b", old, next, next);
-    let wrong_pr = policy::synchronized_head(42, 41, &head, &base, "f", "x", "r", "b", old, next, next);
-    let wrong_tip = policy::synchronized_head(42, 42, &head, &base, "f", "x", "r", "b", old, next, old);
-    let wrong_base = policy::synchronized_head(42, 42, &head, &base, "f", "x", "r", "x", old, next, next);
-    assert(sync && !wrong_pr && !wrong_tip && !wrong_base);
-}
-
-fn malformed_after_never_wakes_a_pr(
-    head: &policy::WatchedBranch, base: &policy::WatchedBranch, bad: &str,
-)
-    requires !policy::sha_format(bad.spec_bytes()),
-{
-    let push = policy::pushed_branch(head, base, head.repository, head.branch, head.oid, bad);
-    let sync = policy::synchronized_head(1, 1, head, base, head.repository, head.branch,
-        base.repository, base.branch, head.oid, bad, bad);
-    assert(push.is_none() && !sync);
-}
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn run_snapshot_outcome_priorities() {

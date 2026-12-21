@@ -89,7 +89,7 @@ impl GitHub {
             .collect();
         Ok(Self { root, environment })
     }
-    // verus-boundary 49ffa6374652fc238ac4838a5ec82b7e98c676a2396280862ea3a443b134d3df Invoke gh and decode its JSON response or process error.
+    // verus-boundary d53cd92ba76cc394d87ed80fa4b5a53d026467b6968ad4ea0ab1dd7f1ea09ddf Invoke gh and decode its JSON response or process error.
     pub fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
         let mut query = params
             .iter()
@@ -135,12 +135,20 @@ impl GitHub {
             return Err(unavailable());
         }
         if call.exit_code != Some(0) {
-            return Err(Error::new(
-                "api_error",
-                format!(
-                    "GitHub GET failed: {path}; check repository, Members/read:org, Actions, Checks and Administration read rights"
-                ),
-            ));
+            let mut error = format!("GitHub GET failed: {path}.");
+            if let Some(code) = call.exit_code {
+                let body = crate::snapshot::response(&call.stdout).ok();
+                if let Some(hint) = crate::github_guidance(code, &call.stderr, body.as_ref()) {
+                    error.push_str(&format!(" gh exited {code}. {hint}"));
+                } else {
+                    error = format!(
+                        "GitHub GET failed: {path}; check repository, Members/read:org, Actions, Checks and Administration read rights"
+                    );
+                }
+            } else if let Some(signal) = call.signal {
+                error.push_str(&format!(" gh terminated by signal {signal}."));
+            }
+            return Err(Error::new("api_error", error));
         }
         serde_json::from_slice(&call.stdout).map_err(|_| {
             Error::new(

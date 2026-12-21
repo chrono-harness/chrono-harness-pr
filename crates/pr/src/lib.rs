@@ -12,8 +12,6 @@ pub mod development_command;
 #[cfg(not(verus_keep_ghost))]
 mod gh_process;
 #[cfg(not(verus_keep_ghost))]
-mod notification;
-#[cfg(not(verus_keep_ghost))]
 mod reminders;
 #[path = "run_watch.rs"]
 pub(crate) mod run_watch;
@@ -21,6 +19,9 @@ pub(crate) mod run_watch;
 pub(crate) mod snapshot;
 #[cfg(not(verus_keep_ghost))]
 pub mod verified_snapshot;
+#[cfg(not(verus_keep_ghost))]
+#[path = "notification.rs"]
+mod watch_timer;
 
 #[cfg(not(verus_keep_ghost))]
 pub struct CliOutput {
@@ -49,13 +50,13 @@ fn chinese() -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a66636b5552945a73b5349b33cbdcbb84515385794a7bd2d35e45193bd7087da Render localized usage strings.
+// verus-boundary f4dc6246e8041cbc8611e768f22af29b435a483380b8fd7b231ebbc03ecdceaf Render localized usage strings.
 fn help() -> String {
     const COMMANDS: &str = "chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY [--pr NUMBER]\nchrono-pr pr-open --head [OWNER:]BRANCH (--head-sha SHA | --resolve-head) (--title TITLE --body-file FILE | --message-file FILE) [--allow-conflict] [--draft] [--auto-merge] [--watch-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-status --pr NUMBER --head-sha SHA [--allow-conflict] [--base BRANCH]\nchrono-pr pr-watch --pr NUMBER --head-sha SHA [--run ID] [--allow-conflict] [--until-terminal] [--protected-receipt | --legacy-receipt] [--base BRANCH] [--repository OWNER/REPO] [--timeout-seconds N] [--api-timeout-seconds N] [--interval-seconds N]\nchrono-pr pr-merge-watch --pr NUMBER [--head-sha SHA] [--repository OWNER/REPO] [--timeout-seconds N | --no-deadline]\nchrono-pr pr-reminders [--host-root ROOT]\nchrono-pr run-watch --run ID [--head-sha SHA]\n";
     let usage = if chinese() {
-        "pr-watch 等待时需从标准输入读取 GitHub JSONL 通知，或使用 --run ID 等待一次 Actions 运行。\n所有远端命令可加 [--host-root ROOT] [--config .chrono-harness/pr.json]\nJSON 结果的退出码为 0 完成、1 失败或关闭或冲突、2 未知或错误、3 待定或变化、4 提交已更新。\n"
+        "PR 等待只通过 gh 出站核实原 PR，不接收 Webhook 或标准输入事件。核实间隔为 60 到 3600 秒，默认 60 秒。\npr-watch --run ID 等待一次指定的 Actions 运行并核实原 PR。\n所有远端命令可加 [--host-root ROOT] [--config .chrono-harness/pr.json]\nJSON 结果的退出码为 0 完成、1 失败或关闭或冲突、2 未知或错误、3 待定或变化、4 提交已更新。\n"
     } else {
-        "Pending pr-watch needs a GitHub JSONL event stream on stdin or --run ID for one Actions run.\nAll remote commands: [--host-root ROOT] [--config .chrono-harness/pr.json]\nResults: JSON; exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n"
+        "PR waits recheck the original PR through outbound gh calls only. Webhooks and stdin events are never accepted. The interval is 60 to 3600 seconds and defaults to 60.\npr-watch --run ID waits for one Actions run and rechecks the original PR.\nAll remote commands accept [--host-root ROOT] [--config .chrono-harness/pr.json]\nJSON exits 0 complete, 1 failed/closed/conflict, 2 unknown/error, 3 pending/changed, 4 stale.\n"
     };
     format!("{COMMANDS}{usage}CHRONO_CLI_LOCALE=en|zh-CN\n")
 }
@@ -123,6 +124,7 @@ impl Config {
 struct Args {
     command: String,
     values: BTreeMap<String, String>,
+    interval_seconds: Option<u64>,
     draft: bool,
     auto_merge: bool,
     allow_conflict: bool,
@@ -135,7 +137,7 @@ struct Args {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
-    // verus-boundary 1f56ff4321e05d747e8bf31c90a274d588ae20babea77bb0934a15ba60439657 Decode OS arguments for watch_run_options, head_options and message_options.
+    // verus-boundary 56e02eabeae3e3301e77db8b5e01f0e3273416e22037faa533489bdad6e2e738 Decode OS arguments for valid_watch_interval, watch_run_options, head_options and message_options.
     fn parse(raw: &[OsString]) -> Result<Self, String> {
         let raw = raw
             .iter()
@@ -156,6 +158,7 @@ impl Args {
         let mut result = Self {
             command: command.into(),
             values: BTreeMap::new(),
+            interval_seconds: None,
             draft: false,
             auto_merge: false,
             allow_conflict: false,
@@ -272,18 +275,20 @@ impl Args {
             index += 2;
         }
         if let Some(interval) = result.values.get("--interval-seconds") {
+            let seconds = interval.parse::<u64>().ok();
             if !matches!(interval.as_bytes().first(), Some(b'1'..=b'9'))
-                || !interval.bytes().all(|b| b.is_ascii_digit())
+                || !seconds.is_some_and(verified_snapshot::valid_watch_interval)
             {
-                return Err("--interval-seconds requires a positive integer".into());
+                return Err("--interval-seconds requires an integer from 60 to 3600".into());
             }
+            result.interval_seconds = seconds;
         }
         if command == "pr-watch" && result.values.contains_key("--run") {
             result.run_id()?;
             if !verified_snapshot::watch_run_options(
                 result.protected_receipt,
                 result.until_terminal,
-                result.values.contains_key("--interval-seconds"),
+                result.interval_seconds.is_some(),
             ) {
                 return Err("--run selects one run using the configured interval; incompatible with receipt modes, --until-terminal and --interval-seconds".into());
             }
@@ -644,7 +649,131 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-struct Client {
+// verus-boundary f40e59483d86f7041fc7d94e085eb762e04832084e875f6127b862ac70f34ad2 Decode gh error metadata and render fixed text for github_failure.
+fn github_guidance(code: u32, stderr: &[u8], body: Option<&Value>) -> Option<String> {
+    let mut message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if let Some(body) = body {
+        // Inspect only error metadata. A successful response can contain arbitrary PR text.
+        for item in std::iter::once(body).chain(body["errors"].as_array().into_iter().flatten()) {
+            for key in ["message", "type"] {
+                if let Some(text) = item[key].as_str() {
+                    message.push('\n');
+                    message.push_str(&text.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    // Accept gh's "HTTP 403: ..." and "... (HTTP 403)" without mistaking a PR number for a status.
+    let status = ["429", "401", "403"].into_iter().find(|status| {
+        body.and_then(|v| v["status"].as_str()) == Some(*status)
+            || message
+                .match_indices(&format!("http {status}"))
+                .any(|(index, matched)| {
+                    message[..index]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+                        && message[index + matched.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric())
+                })
+    });
+    let limited = status == Some("429")
+        || message.contains("rate limit")
+        || message.contains("rate_limit")
+        || message.contains("rate-limit")
+        || message.contains("too many requests")
+        || message.contains("abuse detection");
+    let unauthenticated = status == Some("401")
+        || (status.is_none() && code == 4)
+        || message.contains("bad credentials")
+        || message.contains("requires authentication")
+        || message.lines().any(|line| line == "unauthorized");
+    let integration = message.contains("resource not accessible by integration");
+    let denied = status == Some("403")
+        || message.contains("resource not accessible by personal access token")
+        || message
+            .lines()
+            .any(|line| matches!(line, "forbidden" | "graphql: forbidden" | "gh: forbidden"));
+    let hint = match github_failure(limited, unauthenticated, integration, denied) {
+        GithubFailure::RateLimit => "GitHub rate limit reached. Check the reset time.",
+        GithubFailure::Authentication => {
+            "GitHub authentication failed. Check the active gh credentials and their expiry."
+        }
+        GithubFailure::Integration => {
+            "GitHub denied access to the integration. Ask the GitHub App administrator to verify installation access and permissions for this operation."
+        }
+        GithubFailure::Permission => {
+            "GitHub denied access. Ask the repository administrator to verify the active credential's permissions for this operation."
+        }
+        GithubFailure::Other => return None,
+    };
+    Some(match status {
+        Some(status) => format!("HTTP {status}. {hint}"),
+        None => hint.to_owned(),
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary bc6594c56325675a45385ddfa2ae588e8b79f38c8b392ea5b4aa1df009ec2679 Render the operation and repository from generated gh arguments.
+fn github_request(argv: &[String], repository: &str) -> String {
+    let operation = match (argv[0].as_str(), argv[1].as_str()) {
+        ("pr", "create") => "gh pr create",
+        ("pr", "list") => "gh pr list",
+        ("pr", "merge") => "gh pr merge --auto",
+        ("run", "view") => "gh run view (read Actions jobs)",
+        ("run", "watch") => "gh run watch (read Actions progress)",
+        ("api", "graphql") => {
+            if argv
+                .get(3)
+                .is_some_and(|query| query.starts_with("query=mutation"))
+            {
+                "gh api graphql (enable auto-merge)"
+            } else if argv.iter().any(|arg| arg.starts_with("ref=")) {
+                // A fork's head can be in a different repository from the PR.
+                let owner = argv.iter().find_map(|arg| arg.strip_prefix("owner="));
+                let name = argv.iter().find_map(|arg| arg.strip_prefix("name="));
+                if let (Some(owner), Some(name)) = (owner, name) {
+                    return format!("gh api graphql (read head branch) for {owner}/{name}");
+                }
+                "gh api graphql (read head branch)"
+            } else {
+                "gh api graphql (read PR and checks)"
+            }
+        }
+        ("api", path) if path.contains("/branches/") => "gh api (read branch protection)",
+        _ => "gh api (read PR merge state)",
+    };
+    format!("{operation} for {repository}")
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 8b9ba3b1b2fe8d1334df69fe6e5077fae63aa0439d7c515c7e6a94ba49027e55 Mask literal credential bytes echoed by gh in the bounded child streams.
+fn redact_credentials(stream: &mut Vec<u8>, env: &BTreeMap<String, String>) {
+    for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        let Some(token) = env.get(key).filter(|token| !token.is_empty()) else {
+            continue;
+        };
+        let mut rest = stream.as_slice();
+        let mut clean = Vec::new();
+        while let Some(index) = rest
+            .windows(token.len())
+            .position(|s| s == token.as_bytes())
+        {
+            clean.extend_from_slice(&rest[..index]);
+            clean.extend_from_slice(b"[REDACTED]");
+            rest = &rest[index + token.len()..];
+        }
+        if !clean.is_empty() {
+            clean.extend_from_slice(rest);
+            *stream = clean;
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Client<'a> {
     root: PathBuf,
     host_repository: bool,
     config: Config,
@@ -652,15 +781,16 @@ struct Client {
     env: BTreeMap<String, String>,
     started: Instant,
     budget: Duration,
+    wait: &'a mut dyn FnMut(Duration),
     no_deadline: bool,
     result: Value,
     watch_head_branch: Option<(String, String)>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl Client {
-    // verus-boundary 86cf5c38ec3721096ea3c43f9380f3d88cc24f8b952a412dc12dfac7a0b2e9da Read and validate host config, process environment and clock budget.
-    fn new(args: &Args, result: Value) -> Result<Self, String> {
+impl<'a> Client<'a> {
+    // verus-boundary 7afda9992357cce979aefe8d31d9a278c115be4da8acc14b7cc13101350ca2ab Read and validate host config, process environment and clock budget.
+    fn new(args: &Args, result: Value, wait: &'a mut dyn FnMut(Duration)) -> Result<Self, String> {
         let root = fs::canonicalize(
             args.values
                 .get("--host-root")
@@ -710,6 +840,9 @@ impl Client {
             }
         }
         config.validate()?;
+        if let Some(interval) = args.interval_seconds {
+            config.watch_interval_seconds = Some(interval);
+        }
         if matches!(args.command.as_str(), "pr-open" | "pr-status" | "pr-watch") {
             let target = verified_snapshot::status_base(
                 &config.base,
@@ -765,6 +898,7 @@ impl Client {
             env,
             started: Instant::now(),
             budget,
+            wait,
             no_deadline: args.no_deadline,
             result,
             watch_head_branch: None,
@@ -825,7 +959,7 @@ impl Client {
             .map(|(value, _)| value)
     }
 
-    // verus-boundary edb8b12036e2bdb04b432937dcf896c7f156b9309212fd31da558ce82edfa06d Run gh with a monotonic budget and decode command_reply into JSON.
+    // verus-boundary 14ccabe4ffb040146787cabca94d0a0f11e4cded4cc9b638fb9721804faeaaa0 Run gh with a monotonic budget and decode command_reply into JSON.
     fn call_bounded(
         &mut self,
         argv: Vec<String>,
@@ -854,7 +988,7 @@ impl Client {
         if remaining.is_zero() {
             return Err("GitHub command deadline reached".into());
         }
-        let process = gh_process::run(
+        let mut process = gh_process::run(
             &self.root,
             Path::new(&self.executable),
             &argv,
@@ -864,6 +998,9 @@ impl Client {
             limit,
         )
         .map_err(|err| format!("gh process: {err}"))?;
+        let bytes = process.stdout.len().saturating_add(process.stderr.len());
+        redact_credentials(&mut process.stderr, &env);
+        redact_credentials(&mut process.stdout, &env);
         let merge = argv.first().map(String::as_str) == Some("pr")
             && argv.get(1).map(String::as_str) == Some("merge");
         let mut receipt = process_receipt(Path::new(&self.executable), &argv, &process);
@@ -874,7 +1011,6 @@ impl Client {
             .as_array_mut()
             .unwrap()
             .push(receipt);
-        let bytes = process.stdout.len().saturating_add(process.stderr.len());
         use verified_snapshot::CommandReply;
         let value = match verified_snapshot::command_reply(
             process.failure,
@@ -889,9 +1025,15 @@ impl Client {
             CommandReply::MissingStatus => Err(
                 "GitHub command ended without an exit code or signal; see original receipt".into(),
             ),
-            CommandReply::Nonzero(code) => Err(format!(
-                "GitHub command exited {code}; see original receipt"
-            )),
+            CommandReply::Nonzero(code) => {
+                let body = snapshot::response(&process.stdout).ok();
+                let mut error = format!("GitHub command exited {code}; see original receipt");
+                if let Some(hint) = github_guidance(code, &process.stderr, body.as_ref()) {
+                    let request = github_request(&argv, &self.config.repository);
+                    error = format!("GitHub command exited {code}. {request}. {hint}");
+                }
+                Err(error)
+            }
             CommandReply::CreationUrl => {
                 let number = verified_snapshot::decode_creation_receipt(
                     &process.stdout,
@@ -900,7 +1042,20 @@ impl Client {
                 Ok(json!(number))
             }
             CommandReply::Json if merge || watching_run => Ok(Value::Null),
-            CommandReply::Json => snapshot::response(&process.stdout),
+            CommandReply::Json => {
+                let body = snapshot::response(&process.stdout)?;
+                if argv.get(1).is_some_and(|arg| arg == "graphql")
+                    && body["errors"]
+                        .as_array()
+                        .is_some_and(|errors| !errors.is_empty())
+                {
+                    if let Some(hint) = github_guidance(0, &[], Some(&body)) {
+                        let request = github_request(&argv, &self.config.repository);
+                        return Err(format!("GitHub returned GraphQL errors. {request}. {hint}"));
+                    }
+                }
+                Ok(body)
+            }
         }?;
         Ok((value, bytes))
     }
@@ -1402,14 +1557,14 @@ impl Client {
         Ok(names.into_iter().collect())
     }
 
-    // verus-boundary 737ef8a938678d4b4f8fed0f8d8b1ece4b56ea0b78f3436a6887e82d10c62f32 Read live protection, render receipt_detail and send the selected mutation.
+    // verus-boundary 37affbd8509c10bbf9ec42f77d94b1e006a4bc73b0dbef370376b86e22519f22 Read live protection, render receipt_detail and send the selected mutation.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
         let mut step = "required-set";
         let verdict: Result<(&str, String), String> = (|| {
             self.config.required_checks = self.protected_checks()?;
             step = "snapshot";
             let run = self.execute(args);
-            let deadline = self.result["notification_deadline_reached"] == true;
+            let deadline = self.result["watch_deadline_reached"] == true;
             if !deadline {
                 run?;
             }
@@ -1521,16 +1676,17 @@ impl Client {
         match verdict {
             Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),
             Err(error) => {
-                if chinese() {
-                    eprintln!("无法等待检查：{error}");
-                } else {
-                    eprintln!("watch unavailable: {error}");
-                }
-                protected_receipt(
+                let mut output = protected_receipt(
                     args,
                     "query-unavailable",
                     &format!(" step={step} attempts=1"),
-                )
+                );
+                output.stderr = if chinese() {
+                    format!("无法等待检查：{error}\n")
+                } else {
+                    format!("watch unavailable: {error}\n")
+                };
+                output
             }
         }
     }
@@ -1693,56 +1849,50 @@ impl Client {
         Ok(outcome == "pending")
     }
 
-    // verus-boundary 5e2b61590dfb36b86204d04031c0161344f6c17e777765877b8a3ffa79e258f1 Consume notification frames and re-read merge state on merge_wakeup.
+    // verus-boundary f6f4083e3182b74b3d6612b144498311eabd0275f60ff85c3f9550732224174c Apply watch_delay to a monotonic clock and retain the original receipt across bounded readbacks.
+    fn wait_for_readback(&mut self) -> Result<(), String> {
+        let remaining = (!self.no_deadline).then(|| {
+            self.budget
+                .saturating_sub(self.started.elapsed())
+                .as_nanos()
+        });
+        let (nanos, read) = verified_snapshot::watch_delay(
+            self.config.watch_interval_seconds.unwrap_or(60),
+            remaining,
+        );
+        if nanos != 0 {
+            let delay = Duration::from_nanos(nanos);
+            let before = Instant::now();
+            (self.wait)(delay);
+            // Charge at least the requested interval without double-counting elapsed time.
+            self.budget = self
+                .budget
+                .saturating_sub(delay.saturating_sub(before.elapsed()));
+        }
+        if !read || (!self.no_deadline && self.started.elapsed() >= self.budget) {
+            self.result["watch_deadline_reached"] = json!(true);
+            return Err("watch deadline reached".into());
+        }
+        let readbacks = self.result["watch_readbacks"].as_u64().unwrap_or(0);
+        self.result["watch_readbacks"] = json!(readbacks.saturating_add(1));
+        self.result["receipts"]
+            .as_array_mut()
+            .expect("initialized receipt list")
+            .truncate(1);
+        Ok(())
+    }
+
+    // verus-boundary b642a11ad553d9a53a2dd016c62a88b035c337c0c71479863e080ef4a315eacc Recheck the same PR while merge_observation is pending.
     fn watch_merge(&mut self, args: &Args) -> Result<(), String> {
         let number = args.number()?;
         let expected = args.values.get("--head-sha").map(String::as_str);
-        if !self.read_merge(number, expected)? {
-            return Ok(());
+        while self.read_merge(number, expected)? {
+            self.wait_for_readback()?;
         }
-        let mut frames = notification::Frames::stdin(
-            (!args.no_deadline).then(|| self.started + self.budget),
-            self.config.output_limit_bytes,
-        )?;
-        let mut readbacks = 0u64;
-        let mut seen = Vec::new();
-        loop {
-            let event = frames.next(&mut self.result)?;
-            let action = event["action"].as_str();
-            if !verified_snapshot::merge_wakeup(
-                event
-                    .pointer("/repository/full_name")
-                    .and_then(Value::as_str)
-                    == Some(&self.config.repository),
-                event
-                    .pointer("/pull_request/number")
-                    .and_then(Value::as_u64)
-                    == Some(number),
-                action == Some("closed"),
-                expected.is_some(),
-                action == Some("synchronize"),
-            ) {
-                continue;
-            }
-            let key = json!([
-                action,
-                event.pointer("/pull_request/head/sha"),
-                event.pointer("/pull_request/updated_at"),
-                event.get("after")
-            ]);
-            if !verified_snapshot::remember_pr_event(&mut seen, key.to_string()) {
-                continue;
-            }
-            readbacks += 1;
-            self.result["notification_readbacks"] = json!(readbacks);
-            self.result["receipts"].as_array_mut().unwrap().truncate(1);
-            if !self.read_merge(number, expected)? {
-                return Ok(());
-            }
-        }
+        Ok(())
     }
 
-    // verus-boundary ce53b4a530f4fc0b931ae14275e77c1be9ae1fc6455c86df28e78830de7072ba Dispatch the client requests selected by queue_pending and finish_watch_mode.
+    // verus-boundary d47784fb362ec337597d73e422d52b668cafc85c5edd25d53396d76ae38dc4d2 Dispatch the client requests selected by queue_pending and finish_watch_mode.
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         if args.command == "pr-merge-watch" {
             return self.watch_merge(args);
@@ -1798,26 +1948,8 @@ impl Client {
             read_snapshot(self)?;
             return Ok(());
         }
-        let mut frames = notification::Frames::stdin(
-            Some(self.started + self.budget),
-            self.config.output_limit_bytes,
-        )?;
-        let mut seen_events = Vec::new();
-        let mut readbacks = 0u64;
         loop {
-            let body = frames.next(&mut self.result)?;
-            let Some(event) =
-                notification::pr_event(&body, &self.config.repository, &self.config.base, &current)
-            else {
-                continue;
-            };
-            if !verified_snapshot::remember_pr_event(&mut seen_events, event.to_string()) {
-                continue;
-            }
-            self.result["notification"] = event;
-            self.result["receipts"].as_array_mut().unwrap().truncate(1);
-            readbacks += 1;
-            self.result["notification_readbacks"] = json!(readbacks);
+            self.wait_for_readback()?;
             let next = read_snapshot(self)?;
             let base_changed = verified_snapshot::report_base_change(
                 &next.state,
@@ -1862,10 +1994,31 @@ pub fn run(raw: &[OsString]) -> CliOutput {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 100cbd94e932c9d156899b215c63e21e127c306939491840a1afecd636581f66 Decode the command and publish results through the caller's sink.
+// verus-boundary 6f2256df0e2d7c80d2403482914abd31f305b42f4774a6e6d628a769da3ca779 Supply the blocking thread sleep for CLI waits.
 pub fn run_with_open_number(
     raw: &[OsString],
     publish: impl FnMut(u64) -> std::io::Result<()>,
+) -> CliOutput {
+    run_with_callbacks(raw, publish, std::thread::sleep)
+}
+
+/// Exercise the same CLI with the mock gh and account for each delay without sleeping.
+#[cfg(all(not(verus_keep_ghost), feature = "test-gh"))]
+// verus-boundary 8a1f18dc3015c70c0005a1b0553d27fc22f604495a5b27d89dd0ac4a2e3125b0 Pass the mock wait callback to the CLI driver.
+pub fn run_with_wait(
+    raw: &[OsString],
+    publish: impl FnMut(u64) -> std::io::Result<()>,
+    wait: impl FnMut(Duration),
+) -> CliOutput {
+    run_with_callbacks(raw, publish, wait)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2b24714b1fcb64e2ffd4ebd490be04dfe95030874ae595a847e3619b083a4dce Decode the command and publish results through the caller's sink.
+fn run_with_callbacks(
+    raw: &[OsString],
+    publish: impl FnMut(u64) -> std::io::Result<()>,
+    mut wait: impl FnMut(Duration),
 ) -> CliOutput {
     if raw.len() == 1 && (raw[0] == "--help" || raw[0] == "-h") {
         return CliOutput {
@@ -1893,7 +2046,7 @@ pub fn run_with_open_number(
             if let Ok(number) = args.number() {
                 result["pr"] = json!(number);
             }
-            match Client::new(&args, result.clone()) {
+            match Client::new(&args, result.clone(), &mut wait) {
                 Err(_) if args.protected_receipt => {
                     return protected_receipt(&args, "query-unavailable", " step=setup attempts=0");
                 }
@@ -2021,6 +2174,26 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub(crate) enum GithubFailure { RateLimit, Authentication, Integration, Permission, Other }
+
+/// GitHub may return 403 for primary and secondary rate limits.
+pub(crate) fn github_failure(limited: bool, unauthenticated: bool, integration: bool, denied: bool)
+    -> (failure: GithubFailure)
+    ensures
+        (failure == GithubFailure::RateLimit) == limited,
+        (failure == GithubFailure::Authentication) == (!limited && unauthenticated),
+        (failure == GithubFailure::Integration) == (!limited && !unauthenticated && integration),
+        (failure == GithubFailure::Permission) ==
+            (!limited && !unauthenticated && !integration && denied),
+        (failure == GithubFailure::Other) == !(limited || unauthenticated || integration || denied),
+{
+    if limited { GithubFailure::RateLimit }
+    else if unauthenticated { GithubFailure::Authentication }
+    else if integration { GithubFailure::Integration }
+    else if denied { GithubFailure::Permission }
+    else { GithubFailure::Other }
+}
+
 /// An already validated terminal PR can settle its object even when the
 /// separate check rollup is ambiguous. An OPEN snapshot needs valid checks.
 pub fn record_pr_observation(active: bool, checks_valid: bool) -> (record: bool)

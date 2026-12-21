@@ -2,7 +2,7 @@
 
 mod contract_replay;
 #[cfg(not(verus_keep_ghost))]
-use std::{fs, io::Read};
+use std::fs;
 
 // Keep the quiet worker in the mock gh group while its parent, outside the
 // group, deliberately postpones reaping. The parent acknowledges registration
@@ -40,9 +40,38 @@ fn delayed_reaper(args: &[String]) {
     assert!(child.wait().unwrap().success());
 }
 
+// Keep the caller's stdin and PATH private to this process. Only the time
+// between observations is virtual. Each command still replays a tape entry.
+#[cfg(not(verus_keep_ghost))]
+fn watch_with_virtual_time() -> ! {
+    use std::io::Write;
+    let completed_calls = || {
+        fs::read_to_string("index")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let mut waits = Vec::new();
+    let result = chrono_pr::run_with_wait(
+        &std::env::args_os().skip(2).collect::<Vec<_>>(),
+        |number| {
+            fs::write("published-after", completed_calls().to_string())?;
+            writeln!(std::io::stdout(), "{number}")
+        },
+        |delay| waits.push((completed_calls(), delay)),
+    );
+    fs::write("waits.json", serde_json::to_vec(&waits).unwrap()).unwrap();
+    print!("{}", result.stdout);
+    eprint!("{}", result.stderr);
+    std::process::exit(result.exit_code.into());
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "test-watch") {
+        watch_with_virtual_time();
+    }
     // Simulate an independently installed product returning the wrong status.
     if args.first().is_some_and(|arg| arg == "contribution-queue") {
         std::process::exit(17);
@@ -58,9 +87,17 @@ pub(crate) fn main() {
         return;
     }
     let step = contract_replay::replay(&args);
+    if step["echo_token"] == true {
+        assert_eq!(step["credential"], "app");
+        // replay has already checked that this is the synthetic fixture value.
+        let token = std::env::var("GH_TOKEN").unwrap();
+        println!("{token}");
+        eprintln!("{token}");
+    }
     #[cfg(target_os = "linux")]
     if let Some(reap_delay) = step["reap_delay_ms"].as_u64() {
         use std::{
+            io::Read,
             os::unix::process::CommandExt,
             process::{Command, Stdio},
         };

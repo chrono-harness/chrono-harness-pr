@@ -38,7 +38,7 @@ fn expect_timeout_boundary(actual: bool)
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
-use std::{fs, io::Write, process::Command};
+use std::{fs, io::Write, process::Command, time::Duration};
 #[cfg(not(verus_keep_ghost))]
 use tempfile::TempDir;
 
@@ -46,6 +46,10 @@ use tempfile::TempDir;
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 #[cfg(not(verus_keep_ghost))]
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+#[cfg(not(verus_keep_ghost))]
+const INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(not(verus_keep_ghost))]
+const WATCH: [&str; 5] = ["pr-watch", "--pr", "42", "--head-sha", HEAD];
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
@@ -177,9 +181,9 @@ fn locale_selects_cli_guidance_and_preserves_json_failures() {
             .unwrap()
     };
     for (locale, heading, queue) in [
-        ("en", "Pending", "Read a fresh"),
-        ("zh-CN", "等待", "读取"),
-        ("other", "Pending", "Read a fresh"),
+        ("en", "outbound gh calls", "Read a fresh"),
+        ("zh-CN", "通过 gh 出站", "读取"),
+        ("other", "outbound gh calls", "Read a fresh"),
     ] {
         for (args, needle) in [
             (vec!["--help"], heading),
@@ -306,13 +310,20 @@ impl Drop for Host {
 #[cfg(not(verus_keep_ghost))]
 impl Host {
     fn new(steps: Vec<Value>) -> Self {
+        Self::with_timeout(steps, 5)
+    }
+    fn for_wait(steps: Vec<Value>) -> Self {
+        // Two complete virtual intervals and ten seconds for the last partial interval.
+        Self::with_timeout(steps, 130)
+    }
+    fn with_timeout(steps: Vec<Value>, seconds: u64) -> Self {
         let host = Self {
             root: tempfile::tempdir().unwrap(),
         };
         fs::create_dir(host.root.path().join(".chrono-harness")).unwrap();
         host.write_config(json!({"schema":"chrono-pr-config/v3","repository":"example/host","base":"dev",
             "gh":env!("CARGO_BIN_EXE_chrono-pr-test-gh"),"required_checks":["chrono / collection"],
-            "api_timeout_seconds":5,"watch_timeout_seconds":5,"watch_interval_seconds":60,"output_limit_bytes":1048576}));
+            "api_timeout_seconds":5,"watch_timeout_seconds":seconds,"watch_interval_seconds":60,"output_limit_bytes":1048576}));
         fs::write(
             host.root.path().join("steps.json"),
             json!(steps).to_string(),
@@ -371,6 +382,9 @@ impl Host {
         input.write_all(bytes).unwrap();
         let _held_until_result = keep_open.then_some(input);
         let output = child.wait_with_output().unwrap();
+        Self::json_output(args, output)
+    }
+    fn json_output(args: &[&str], output: std::process::Output) -> (i32, Value) {
         assert!(
             output.stderr.is_empty(),
             "{}",
@@ -385,37 +399,52 @@ impl Host {
         assert_eq!(result["schema"], schema);
         (output.status.code().unwrap(), result)
     }
-    fn watch(&self, event: &Value) -> (i32, Value) {
-        self.run_with_input(
-            &["pr-watch", "--pr", "42", "--head-sha", HEAD],
-            format!("{event}\n").as_bytes(),
-            false,
-        )
-    }
     fn status(&self) -> (i32, Value) {
         self.run(&["pr-status", "--pr", "42", "--head-sha", HEAD])
     }
-    fn receipt(&self, args: &[&str], hold: bool, events: &[Value]) -> (i32, String) {
-        use std::process::Stdio;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+    fn wait_output(&self, args: &[&str], input: &[u8]) -> std::process::Output {
+        use std::io::Seek;
+        let root = self.root.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_chrono-pr-test-gh"));
+        command
+            .arg("test-watch")
             .args(args)
             .arg("--host-root")
-            .arg(self.root.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        for event in events {
-            writeln!(input, "{event}").unwrap();
+            .arg(root)
+            .current_dir(root)
+            .env("PATH", root)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env("GH_TOKEN", "fixture-secret-never-retain");
+        if input.is_empty() {
+            return command.stdin(std::process::Stdio::null()).output().unwrap();
         }
-        let _keep = hold.then_some(input);
-        let output = child.wait_with_output().unwrap();
-        (
-            output.status.code().unwrap(),
-            String::from_utf8(output.stdout).unwrap(),
-        )
+        // A cloned descriptor shares its offset. Even silently discarded input
+        // would move it, including bytes read by a descendant.
+        let mut source = tempfile::tempfile_in(root).unwrap();
+        source.write_all(input).unwrap();
+        source.rewind().unwrap();
+        let output = command.stdin(source.try_clone().unwrap()).output().unwrap();
+        assert_eq!(source.stream_position().unwrap(), 0, "stdin was consumed");
+        output
+    }
+    fn waits(&self) -> Vec<(usize, Duration)> {
+        serde_json::from_slice(&fs::read(self.root.path().join("waits.json")).unwrap()).unwrap()
+    }
+    fn watch(&self, args: &[&str], input: &[u8]) -> (i32, Value) {
+        Self::json_output(args, self.wait_output(args, input))
+    }
+    fn receipt(&self, args: &[&str], input: &[u8]) -> (i32, String) {
+        let output = self.wait_output(args, input);
+        let code = output.status.code().unwrap();
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        if code == 69 {
+            assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
+            assert!(!diagnostic.trim().is_empty());
+        } else {
+            assert!(diagnostic.is_empty(), "{diagnostic}");
+        }
+        (code, String::from_utf8(output.stdout).unwrap())
     }
     fn calls(&self) -> Vec<Value> {
         fs::read_to_string(self.root.path().join("calls.jsonl"))
@@ -424,6 +453,22 @@ impl Host {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn assert_deadline(host: &Host, full_intervals: &[usize], last_call: usize) {
+    // Leave ten seconds after the full intervals, minus real command time.
+    let mut waits = host.waits();
+    let (calls, remaining) = waits.pop().unwrap();
+    assert_eq!(calls, last_call);
+    assert!(!remaining.is_zero() && remaining <= Duration::from_secs(10));
+    assert_eq!(
+        waits,
+        full_intervals
+            .iter()
+            .map(|&n| (n, INTERVAL))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -436,9 +481,9 @@ fn branch_protection(names: &[&str]) -> Value {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn receipt_interval_validates_without_scheduling_queries() {
+fn watch_interval_is_bounded_and_controls_the_next_read() {
     for command in ["pr-open", "pr-watch"] {
-        for interval in ["0", "-1", "01", "1.5", "x", ""] {
+        for interval in ["0", "-1", "01", "060", "1.5", "x", "", "59", "3601"] {
             let host = Host::new(vec![]);
             let (code, result) = host.run(&[command, "--interval-seconds", interval]);
             assert_eq!(code, 2);
@@ -446,38 +491,39 @@ fn receipt_interval_validates_without_scheduling_queries() {
                 result["error"]
                     .as_str()
                     .unwrap()
-                    .contains("--interval-seconds")
+                    .contains("--interval-seconds"),
+                "{result}"
             );
+            assert!(host.calls().is_empty());
         }
     }
-    let host = Host::new(vec![api(snapshot())]);
-    let (code, _) = host.run(&[
-        "pr-watch",
-        "--pr",
-        "42",
-        "--head-sha",
-        HEAD,
-        "--interval-seconds",
-        "120",
-    ]);
-    assert_eq!(code, 0);
-    assert_eq!(host.calls().len(), 1);
+    for seconds in [60, 120, 3600] {
+        let host = Host::new(vec![api(pending()), api(snapshot())]);
+        let (code, result) = host.watch(
+            &[
+                "pr-watch",
+                "--pr",
+                "42",
+                "--head-sha",
+                HEAD,
+                "--interval-seconds",
+                &seconds.to_string(),
+                "--timeout-seconds",
+                "3700",
+            ],
+            b"",
+        );
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(host.calls().len(), 2);
+        assert_eq!(host.waits(), [(1, Duration::from_secs(seconds))]);
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn protected_case(steps: Vec<Value>, expected: &str, hold: bool) -> (i32, String) {
-    receipt_case("--protected-receipt", steps, expected, hold, &[])
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn receipt_case(
-    mode: &str,
-    steps: Vec<Value>,
-    expected: &str,
-    hold: bool,
-    events: &[Value],
-) -> (i32, String) {
-    Host::new(steps).receipt(
+fn receipt_case(mode: &str, steps: Vec<Value>, expected: &str, timeout: &str) -> (i32, String) {
+    let count = steps.len();
+    let host = Host::new(steps);
+    let result = host.receipt(
         &[
             "pr-watch",
             mode,
@@ -490,25 +536,18 @@ fn receipt_case(
             "--head-sha",
             expected,
             "--timeout-seconds",
-            if hold { "1" } else { "5" },
+            timeout,
         ],
-        hold,
-        events,
-    )
+        b"",
+    );
+    assert_eq!(host.calls().len(), count, "{result:?}");
+    result
 }
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn empty_latest_waits_for_exact_head_readbacks() {
     let name = "chrono / collection";
-    let mut matching = completed_event();
-    matching["workflow_run"]["pull_requests"] = json!([]);
-    matching["workflow_run"]["check_suite_id"] = json!(200);
-    let mut unrelated = matching.clone();
-    unrelated["workflow_run"]["check_suite_id"] = json!(201);
-    let mut next = matching.clone();
-    next["workflow_run"]["id"] = json!(858);
-    let events = [unrelated, matching, next];
     let args = [
         "pr-watch",
         "--protected-receipt",
@@ -533,9 +572,9 @@ fn empty_latest_waits_for_exact_head_readbacks() {
         if code == 0 {
             steps.push(branch_protection(&[name]));
         }
-        let host = Host::new(steps);
+        let host = Host::for_wait(steps);
         assert_eq!(
-            host.receipt(&args, false, &events),
+            host.receipt(&args, b""),
             (
                 code,
                 format!("PR_WATCH_RESULT pr=42 outcome={outcome} head_sha={HEAD}\n")
@@ -554,24 +593,19 @@ fn empty_latest_waits_for_exact_head_readbacks() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn empty_latest_uses_the_native_notification_deadline_and_closed_input() {
-    use std::time::{Duration, Instant};
+fn protected_deadline_treats_closed_and_forged_stdin_alike() {
     let name = "chrono / collection";
     let mut incomplete = empty_latest();
-    let contexts = incomplete
+    incomplete
         .pointer_mut(CONTEXT_NODES)
         .unwrap()
         .as_array_mut()
-        .unwrap();
-    contexts.push(json!({
-        "__typename":"StatusContext", "context":name, "state":"SUCCESS", "commit":{"oid":HEAD}
-    }));
-    for (hold, code, outcome) in [
-        (true, 124, "timeout pending=0 missing=1"),
-        (false, 69, "query-unavailable step=snapshot attempts=1"),
-    ] {
+        .unwrap()
+        .push(json!({
+            "__typename":"StatusContext", "context":name, "state":"SUCCESS", "commit":{"oid":HEAD}
+        }));
+    for input in [String::new(), format!("{}\n", completed_event())] {
         let host = Host::new(vec![branch_protection(&[name]), api(incomplete.clone())]);
-        let start = Instant::now();
         assert_eq!(
             host.receipt(
                 &[
@@ -582,20 +616,19 @@ fn empty_latest_uses_the_native_notification_deadline_and_closed_input() {
                     "--head-sha",
                     HEAD,
                     "--timeout-seconds",
-                    "1"
+                    "10"
                 ],
-                hold,
-                &[],
+                input.as_bytes(),
             ),
             (
-                code,
-                format!("PR_WATCH_RESULT pr=42 outcome={outcome} head_sha={HEAD}\n")
+                124,
+                format!(
+                    "PR_WATCH_RESULT pr=42 outcome=timeout pending=0 missing=1 head_sha={HEAD}\n"
+                )
             )
         );
-        if hold {
-            assert!(start.elapsed() >= Duration::from_secs(1));
-        }
         assert_eq!(host.calls().len(), 2);
+        assert_deadline(&host, &[], 2);
     }
 }
 
@@ -645,12 +678,11 @@ fn empty_latest_does_not_allow_invalid_readbacks() {
         json!({"prefix":["api","graphql"],"stdout":"{broken"}),
     ];
     for failure in malformed.into_iter().map(api).chain(failures) {
-        let host = Host::new(vec![
+        let host = Host::for_wait(vec![
             branch_protection(&[name]),
             api(empty_latest()),
             failure,
         ]);
-        // Holding stdin open distinguishes an invalid readback from a pending one.
         assert_eq!(
             host.receipt(
                 &[
@@ -659,12 +691,9 @@ fn empty_latest_does_not_allow_invalid_readbacks() {
                     "--pr",
                     "42",
                     "--head-sha",
-                    HEAD,
-                    "--timeout-seconds",
-                    "2"
+                    HEAD
                 ],
-                true,
-                &[completed_event()],
+                b"",
             ),
             (
                 69,
@@ -684,8 +713,7 @@ fn empty_latest_does_not_allow_invalid_readbacks() {
             "--protected-receipt",
             vec![branch_protection(&[name]), api(empty_latest()), api(stale)],
             HEAD,
-            false,
-            &[completed_event()]
+            "130",
         ),
         (
             4,
@@ -710,14 +738,9 @@ fn protected_watch_rejects_identity_changes_on_snapshot_and_continuation() {
         assert_eq!(
             receipt_case(
                 mode,
-                vec![
-                    branch_protection(&[name]),
-                    api(mismatched.clone()),
-                    branch_protection(&[name])
-                ],
+                vec![branch_protection(&[name]), api(mismatched.clone())],
                 HEAD,
-                false,
-                &[],
+                "130",
             ),
             unavailable
         );
@@ -737,12 +760,10 @@ fn protected_watch_rejects_identity_changes_on_snapshot_and_continuation() {
                 vec![
                     branch_protection(&[name]),
                     api(empty_latest()),
-                    api(changed),
-                    branch_protection(&[name])
+                    api(changed)
                 ],
                 HEAD,
-                false,
-                &[completed_event()],
+                "130",
             ),
             unavailable,
             "changed {field}"
@@ -762,15 +783,11 @@ fn protected_watch_rejects_identity_changes_on_snapshot_and_continuation() {
         }]
     });
     assert_eq!(
-        protected_case(
-            vec![
-                branch_protection(&[name]),
-                api(first),
-                api(next),
-                branch_protection(&[name])
-            ],
+        receipt_case(
+            "--protected-receipt",
+            vec![branch_protection(&[name]), api(first), api(next)],
             HEAD,
-            false,
+            "130",
         ),
         unavailable
     );
@@ -800,15 +817,13 @@ fn empty_latest_requires_complete_pagination_metadata() {
         } else {
             page.remove(field);
         }
-        for after_notification in [false, true] {
+        for after_pending in [false, true] {
             let mut steps = vec![branch_protection(&[name])];
-            let mut events = Vec::new();
-            if after_notification {
+            if after_pending {
                 steps.push(api(empty_latest()));
-                events.push(completed_event());
             }
             steps.push(api(malformed.clone()));
-            let host = Host::new(steps);
+            let host = Host::for_wait(steps);
             assert_eq!(
                 host.receipt(
                     &[
@@ -818,11 +833,8 @@ fn empty_latest_requires_complete_pagination_metadata() {
                         "42",
                         "--head-sha",
                         HEAD,
-                        "--timeout-seconds",
-                        "1"
                     ],
-                    true,
-                    &events,
+                    b"",
                 ),
                 (
                     69,
@@ -830,9 +842,9 @@ fn empty_latest_requires_complete_pagination_metadata() {
                         "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=snapshot attempts=1 head_sha={HEAD}\n"
                     )
                 ),
-                "{field}, after notification: {after_notification}"
+                "{field}, after pending: {after_pending}"
             );
-            assert_eq!(host.calls().len(), if after_notification { 3 } else { 2 });
+            assert_eq!(host.calls().len(), if after_pending { 3 } else { 2 });
         }
     }
 }
@@ -854,7 +866,12 @@ fn empty_optional_suite_preserves_required_red_and_can_trigger_readback() {
     let mut passing = mixed.clone();
     passing.pointer_mut(CONTEXT_NODES).unwrap()[1]["state"] = json!("SUCCESS");
     assert_eq!(
-        protected_case(vec![branch_protection(&[name]), api(mixed)], HEAD, true),
+        receipt_case(
+            "--protected-receipt",
+            vec![branch_protection(&[name]), api(mixed)],
+            HEAD,
+            "10"
+        ),
         (
             1,
             format!(
@@ -862,9 +879,6 @@ fn empty_optional_suite_preserves_required_red_and_can_trigger_readback() {
             )
         )
     );
-    let mut event = completed_event();
-    event["workflow_run"]["pull_requests"] = json!([]);
-    event["workflow_run"]["check_suite_id"] = json!(200);
     assert_eq!(
         receipt_case(
             "--protected-receipt",
@@ -875,8 +889,7 @@ fn empty_optional_suite_preserves_required_red_and_can_trigger_readback() {
                 branch_protection(&[name])
             ],
             HEAD,
-            false,
-            &[event],
+            "130",
         ),
         (
             0,
@@ -890,8 +903,8 @@ fn empty_optional_suite_preserves_required_red_and_can_trigger_readback() {
 fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
     let name = "chrono / collection";
     let protection = || branch_protection(&[name]);
-    let terminal = |steps: Vec<Value>, expected: &str, hold: bool, code: i32, detail: &str| {
-        let (got, line) = protected_case(steps, expected, hold);
+    let terminal = |steps: Vec<Value>, expected: &str, code: i32, detail: &str| {
+        let (got, line) = receipt_case("--protected-receipt", steps, expected, "10");
         assert_eq!(
             (got, line),
             (
@@ -903,28 +916,24 @@ fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
     terminal(
         vec![protection(), api(snapshot()), protection()],
         HEAD,
-        false,
         0,
         "green",
     );
     terminal(
         vec![protection(), api(snapshot()), branch_protection(&["other"])],
         HEAD,
-        false,
         69,
         "query-unavailable step=required-set attempts=1",
     );
     terminal(
         vec![branch_protection(&[])],
         HEAD,
-        false,
         69,
         "query-unavailable step=required-set attempts=1",
     );
     terminal(
         vec![protection(), api(snapshot())],
         OTHER,
-        false,
         4,
         &format!("stale observed_head={HEAD}"),
     );
@@ -935,34 +944,30 @@ fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
         terminal(
             vec![protection(), api(failed)],
             HEAD,
-            false,
             1,
             &format!("red check={name} state={state}"),
         );
     }
     let mut closed = snapshot();
     closed["data"]["repository"]["pullRequest"]["state"] = json!("CLOSED");
-    terminal(vec![protection(), api(closed)], HEAD, false, 4, "closed");
+    terminal(vec![protection(), api(closed)], HEAD, 4, "closed");
     let mut conflict = snapshot();
     conflict["data"]["repository"]["pullRequest"]["mergeable"] = json!("CONFLICTING");
     terminal(
         vec![protection(), api(conflict)],
         HEAD,
-        false,
         1,
         "red check=mergeability state=CONFLICTING",
     );
     terminal(
         vec![protection(), api(pending())],
         HEAD,
-        false,
-        69,
-        "query-unavailable step=snapshot attempts=1",
+        124,
+        "timeout pending=1 missing=0",
     );
     terminal(
         vec![branch_protection(&["missing"]), api(snapshot())],
         HEAD,
-        true,
         124,
         "timeout pending=0 missing=1",
     );
@@ -982,13 +987,13 @@ fn legacy_receipt_accepts_neutral_and_skipped_and_confirms_the_required_set() {
                 api(response.clone()),
                 branch_protection(&[last]),
             ];
-            let (exit, receipt) = receipt_case("--legacy-receipt", steps, HEAD, false, &[]);
+            let (exit, receipt) = receipt_case("--legacy-receipt", steps, HEAD, "10");
             assert_eq!(exit, code);
             assert!(receipt.contains(&format!("outcome={outcome}")));
         }
         let other = "independent";
         let missing = vec![branch_protection(&[other, name]), api(response.clone())];
-        let (exit, receipt) = receipt_case("--legacy-receipt", missing, HEAD, true, &[]);
+        let (exit, receipt) = receipt_case("--legacy-receipt", missing, HEAD, "10");
         assert_eq!(exit, 124);
         assert!(receipt.contains("outcome=timeout pending=0 missing=1"));
     }
@@ -996,55 +1001,54 @@ fn legacy_receipt_accepts_neutral_and_skipped_and_confirms_the_required_set() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn legacy_wait_only_rechecks_a_stale_snapshot_after_a_matching_event() {
+fn legacy_wait_rechecks_a_mismatched_head_under_the_original_deadline() {
     let name = "chrono / collection";
     let mut old = snapshot();
     let pr = &mut old["data"]["repository"]["pullRequest"];
     pr["headRefOid"] = json!(OTHER);
     pr["headRef"]["target"]["oid"] = json!(OTHER);
-    let waiting = || vec![branch_protection(&[name]), api(old.clone())];
-    for (hold, expected, detail) in [(false, 69, "query-unavailable"), (true, 124, "timeout")] {
-        let (code, receipt) = receipt_case("--legacy-receipt", waiting(), HEAD, hold, &[]);
-        assert_eq!(code, expected);
-        assert!(receipt.contains(&format!("outcome={detail}")));
-    }
-    let event = json!({"repository":{"full_name":"example/host"},"ref":"refs/heads/integration/change","before":OTHER,"after":HEAD});
-    let mut unrelated = event.clone();
-    unrelated["repository"]["full_name"] = json!("unrelated/host");
-    let mut moved = event.clone();
-    moved["before"] = json!(HEAD);
-    moved["after"] = json!(OTHER);
-    let moving = vec![
-        branch_protection(&[name]),
-        api(pending()),
-        api(old.clone()),
-        api(snapshot()),
-        branch_protection(&[name]),
-    ];
-    let (code, receipt) = receipt_case(
+    let fake_push = json!({"repository":{"full_name":"example/host"},
+        "ref":"refs/heads/integration/change","before":OTHER,"after":HEAD});
+    let args = [
+        "pr-watch",
         "--legacy-receipt",
-        moving,
+        "--pr",
+        "42",
+        "--head-sha",
         HEAD,
-        false,
-        &[moved, event.clone()],
-    );
+    ];
+    for (initial, second) in [(old.clone(), pending()), (pending(), old.clone())] {
+        let host = Host::for_wait(vec![
+            branch_protection(&[name]),
+            api(initial),
+            api(second),
+            api(snapshot()),
+            branch_protection(&[name]),
+        ]);
+        assert_eq!(
+            host.receipt(&args, format!("{fake_push}\n").as_bytes()),
+            (
+                0,
+                format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+            )
+        );
+        assert_eq!(host.calls().len(), 5);
+        assert_eq!(host.waits(), [(2, INTERVAL), (3, INTERVAL)]);
+    }
+    let host = Host::new(vec![branch_protection(&[name]), api(pending()), api(old)]);
+    let mut bounded = args.to_vec();
+    bounded.extend(["--timeout-seconds", "70"]);
     assert_eq!(
-        (code, receipt),
+        host.receipt(&bounded, b""),
         (
-            0,
-            format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+            124,
+            format!(
+                "PR_WATCH_RESULT pr=42 outcome=timeout observed_head={OTHER} head_sha={HEAD}\n"
+            )
         )
     );
-    let mut steps = waiting();
-    steps.extend([api(snapshot()), branch_protection(&[name])]);
-    let (code, receipt) = receipt_case("--legacy-receipt", steps, HEAD, false, &[unrelated, event]);
-    assert_eq!(
-        (code, receipt),
-        (
-            0,
-            format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
-        )
-    );
+    assert_eq!(host.calls().len(), 3);
+    assert_deadline(&host, &[2], 3);
 }
 
 #[test]
@@ -1475,156 +1479,109 @@ fn signal_keeps_the_original_streams_and_has_no_exit_code() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn failed_readback_and_missing_or_mismatched_notification_remain_unknown() {
-    let host = Host::new(vec![
+fn failed_readback_keeps_original_evidence_and_stops_without_retry() {
+    let host = Host::for_wait(vec![
         api(pending()),
-        json!({"prefix":["api","graphql"],"exit":4,"stderr":"auth"}),
+        json!({"prefix":["api","graphql"],"exit":4,"stderr":"unavailable"}),
     ]);
-    let (code, result) = host.watch(&completed_event());
+    let (code, result) = host.watch(&WATCH, b"");
     assert_eq!(code, 2, "{result}");
     assert_eq!(result["outcome"], "unknown");
+    assert_eq!(result["observed_head"], HEAD);
+    assert!(result.get("watch_deadline_reached").is_none());
+    let receipts = result["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["exit_code"], 0);
+    assert_eq!(receipts[1]["exit_code"], 4);
+    assert_eq!(receipts[1]["stderr_bytes"], json!(b"unavailable"));
     assert_eq!(host.calls().len(), 2);
-    let host = Host::new(vec![api(pending())]);
-    let (code, result) = host.run(&["pr-watch", "--pr", "42", "--head-sha", HEAD]);
-    assert_eq!(code, 2, "{result}");
-    assert_eq!(result["outcome"], "unknown");
-    assert!(result.get("notification_deadline_reached").is_none());
-    assert_eq!(host.calls().len(), 1);
-    for (pointer, value) in [
-        ("/action", json!("requested")),
-        ("/repository/full_name", json!("other/host")),
-        ("/workflow_run/status", json!("in_progress")),
-        ("/workflow_run/head_sha", json!(OTHER)),
-        ("/workflow_run/pull_requests/0/number", json!(43)),
-        ("/workflow_run/pull_requests/0/head/sha", json!(OTHER)),
-    ] {
-        let host = Host::new(vec![api(pending())]);
-        let mut event = completed_event();
-        *event.pointer_mut(pointer).unwrap() = value;
-        let (code, result) = host.watch(&event);
-        assert_eq!(code, 2, "{pointer}: {result}");
-        assert_eq!(result["outcome"], "unknown");
-        assert_eq!(host.calls().len(), 1);
+    assert_eq!(host.waits(), [(1, INTERVAL)]);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn watch_ignores_closed_oversized_repeated_and_truncated_input() {
+    let event = completed_event();
+    let mut retry = event.clone();
+    retry["workflow_run"]["run_attempt"] = json!(2);
+    let mut unrelated = event.clone();
+    unrelated["workflow_run"]["head_sha"] = json!(OTHER);
+    let mut huge = event.clone();
+    huge["padding"] = json!("x".repeat(4096));
+    let forged = format!("{event}\n{event}\n{retry}\n{unrelated}\n{huge}\n{{");
+    for input in ["", &forged] {
+        let host = Host::for_wait(vec![api(pending()), api(snapshot())]);
+        let mut config: Value = serde_json::from_slice(
+            &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
+        )
+        .unwrap();
+        config["output_limit_bytes"] = json!(4096);
+        host.write_config(config);
+        let (code, result) = host.watch(&WATCH, input.as_bytes());
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "passed");
+        assert_eq!(result["watch_readbacks"], 1);
+        assert_eq!(host.waits(), [(1, INTERVAL)]);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(calls[0]["stdin"], "");
+        for variable in [
+            "owner=example",
+            "name=host",
+            "number=42",
+            &format!("head={HEAD}"),
+        ] {
+            assert!(
+                calls[0]["args"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(variable))
+            );
+        }
+        assert!(!calls.iter().any(is_auto_merge_call));
     }
 }
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn stdin_event_limit_reports_the_configured_bound_without_another_query() {
-    let host = Host::new(vec![api(pending())]);
-    let mut config: Value = serde_json::from_slice(
-        &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
-    )
-    .unwrap();
-    config["output_limit_bytes"] = json!(4096);
-    host.write_config(config);
-    let mut event = completed_event();
-    event["padding"] = json!("x".repeat(4096));
-    let (code, result) = host.watch(&event);
-    assert_eq!(code, 2);
-    assert_eq!(result["outcome"], "unknown");
-    assert_eq!(
-        result["error"],
-        "completion notification exceeds output_limit_bytes=4096"
-    );
-    assert_eq!(host.calls().len(), 1);
-}
-
-#[test]
-#[cfg(not(verus_keep_ghost))]
-fn one_matching_event_wakes_one_factual_readback() {
-    let host = Host::new(vec![api(pending()), api(snapshot())]);
-    let (code, result) = host.watch(&completed_event());
-    assert_eq!(code, 0, "{result}");
-    assert_eq!(result["outcome"], "passed");
-    assert_eq!(result["notification"]["run_id"], 857);
-    assert_eq!(host.calls().len(), 2);
-    assert!(host.calls().iter().all(|r| r["args"][0] == "api"));
-    let mut no_pr = completed_event();
-    no_pr["workflow_run"]["pull_requests"] = json!([]);
-    no_pr["workflow_run"]["check_suite_id"] = json!(200);
-    let host = Host::new(vec![api(pending()), api(snapshot())]);
-    assert_eq!(host.watch(&no_pr).0, 0);
-    no_pr["workflow_run"]["check_suite_id"] = json!(201);
-    let host = Host::new(vec![api(pending())]);
-    assert_eq!(host.watch(&no_pr).0, 2);
-    assert_eq!(host.calls().len(), 1);
-    let mut changed = snapshot();
-    changed["data"]["repository"]["pullRequest"]["headRefOid"] = json!(OTHER);
-    changed["data"]["repository"]["pullRequest"]["headRef"]["target"]["oid"] = json!(OTHER);
-    let host = Host::new(vec![api(pending()), api(changed)]);
-    assert_eq!(host.watch(&completed_event()).0, 4);
-    let host = Host::new(vec![api(pending()), api(pending())]);
-    assert_eq!(host.watch(&completed_event()).0, 2);
-    let host = Host::new(vec![api(snapshot())]);
-    assert_eq!(
-        host.run(&["pr-watch", "--pr", "42", "--head-sha", HEAD]).0,
-        0
-    );
-    assert_eq!(host.calls().len(), 1);
-    let host = Host::new(vec![api(pending()), api(snapshot())]);
-    let closed = json!({"action":"closed","repository":{"full_name":"example/host"},"pull_request":{"state":"closed","number":42,"head":{"sha":HEAD}}});
-    assert_eq!(host.watch(&closed).0, 0);
-}
-
-#[test]
-#[cfg(not(verus_keep_ghost))]
-fn terminal_watch_consumes_buffered_events_until_the_bound_checks_settle() {
+fn terminal_watch_keeps_waiting_through_progress_and_bounds_receipts() {
     let mut queued = pending();
-    queued["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"][0]["status"] =
-        json!("QUEUED");
-    let event = completed_event();
-    let mut next = event.clone();
-    next["workflow_run"]["id"] = json!(858);
-    let input = format!("{event}\n{next}\n");
+    queued.pointer_mut(CONTEXT_NODES).unwrap()[0]["status"] = json!("QUEUED");
     for terminal in [false, true] {
-        let host = Host::new(vec![api(queued.clone()), api(pending()), api(snapshot())]);
-        let mut args = vec!["pr-watch", "--pr", "42", "--head-sha", HEAD];
+        let mut steps = vec![api(queued.clone()), api(pending())];
+        let mut args = WATCH.to_vec();
         if terminal {
+            steps.push(api(snapshot()));
             args.push("--until-terminal");
         }
-        let (code, result) = host.run_with_input(&args, input.as_bytes(), false);
+        let host = Host::for_wait(steps);
+        let (code, result) = host.watch(&args, b"");
+        let receipts = result["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(
+            receipts[0]["stdout_bytes"],
+            json!(queued.to_string().as_bytes())
+        );
         if terminal {
             assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
-            assert_eq!(result["notification_readbacks"], 2);
+            assert_eq!(result["watch_readbacks"], 2);
+            assert_eq!(
+                receipts[1]["stdout_bytes"],
+                json!(snapshot().to_string().as_bytes())
+            );
+            assert_eq!(host.waits(), [(1, INTERVAL), (2, INTERVAL)]);
             assert_eq!(host.calls().len(), 3);
         } else {
             assert_eq!((code, result["outcome"].as_str()), (3, Some("pending")));
+            assert_eq!(
+                receipts[1]["stdout_bytes"],
+                json!(pending().to_string().as_bytes())
+            );
+            assert_eq!(host.waits(), [(1, INTERVAL)]);
             assert_eq!(host.calls().len(), 2);
         }
     }
-}
-
-#[test]
-#[cfg(not(verus_keep_ghost))]
-fn repeated_completion_is_ignored_but_a_new_attempt_wakes_the_pr() {
-    let mut completed = completed_event();
-    completed["workflow_run"]["run_attempt"] = json!(1);
-    let mut events = vec![completed.clone()];
-    for id in 1000..1065 {
-        let mut event = completed.clone();
-        event["workflow_run"]["id"] = json!(id);
-        events.push(event);
-    }
-    let mut responses = vec![api(pending()); events.len() + 1];
-    events.push(completed.clone());
-    completed["workflow_run"]["run_attempt"] = json!(2);
-    events.push(completed);
-    responses.push(api(snapshot()));
-    let host = Host::new(responses);
-    let input = events
-        .iter()
-        .map(|event| format!("{event}\n"))
-        .collect::<String>();
-    let (code, result) = host.run_with_input(
-        &["pr-watch", "--pr", "42", "--head-sha", HEAD],
-        input.as_bytes(),
-        false,
-    );
-    assert_eq!(code, 0, "{result}");
-    assert_eq!(result["notification"]["run_id"], 857);
-    assert_eq!(result["notification"]["run_attempt"], 2);
-    assert_eq!(host.calls().len(), events.len());
 }
 
 #[test]
@@ -1718,8 +1675,8 @@ fn allow_conflict_evaluates_required_checks_on_initial_and_later_observations() 
                 steps.push(api(first));
             }
             steps.push(api(reply.clone()));
-            let host = Host::new(steps);
-            let (code, result) = host.run_with_input(
+            let host = Host::for_wait(steps);
+            let (code, result) = host.watch(
                 &[
                     command,
                     "--pr",
@@ -1728,8 +1685,11 @@ fn allow_conflict_evaluates_required_checks_on_initial_and_later_observations() 
                     HEAD,
                     "--allow-conflict",
                 ],
-                format!("{}\n", completed_event()).as_bytes(),
-                false,
+                b"",
+            );
+            assert_eq!(
+                host.calls().len(),
+                if command == "pr-watch" { 2 } else { 1 }
             );
             assert_eq!(
                 (code, result["outcome"].as_str().unwrap()),
@@ -1785,15 +1745,8 @@ fn open_pr_uses_the_live_head_before_reporting_conflict() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn base_push_rechecks_both_tips_and_only_reports_an_observed_change() {
-    let base = "cccccccccccccccccccccccccccccccccccccccc";
+fn watch_reports_a_changed_base_unless_the_new_snapshot_conflicts() {
     let next = "dddddddddddddddddddddddddddddddddddddddd";
-    let changed = json!({"repository":{"full_name":"example/host"},"ref":"refs/heads/dev","before":base,"after":next});
-    let mut unrelated = changed.clone();
-    unrelated["ref"] = json!("refs/heads/other");
-    let mut old = changed.clone();
-    old["before"] = json!(OTHER);
-    let input = format!("{old}\n{unrelated}\n{changed}\n");
     for (mergeable, outcome, exit) in [
         ("CONFLICTING", "conflict", 1),
         ("UNKNOWN", "changed", 3),
@@ -1802,12 +1755,8 @@ fn base_push_rechecks_both_tips_and_only_reports_an_observed_change() {
         let mut fresh = pending();
         fresh["data"]["repository"]["pullRequest"]["mergeable"] = json!(mergeable);
         fresh["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] = json!(next);
-        let host = Host::new(vec![api(pending()), api(fresh)]);
-        let (code, result) = host.run_with_input(
-            &["pr-watch", "--pr", "42", "--head-sha", HEAD],
-            input.as_bytes(),
-            false,
-        );
+        let host = Host::for_wait(vec![api(pending()), api(fresh)]);
+        let (code, result) = host.watch(&WATCH, b"");
         assert_eq!((code, result["outcome"].as_str()), (exit, Some(outcome)));
         assert_eq!(host.calls().len(), 2);
         assert_eq!(result["observed_base"], next);
@@ -1816,60 +1765,40 @@ fn base_push_rechecks_both_tips_and_only_reports_an_observed_change() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn fork_head_push_or_synchronize_wakes_the_original_pr() {
-    let branch = "integration/change";
-    for event in [
-        json!({"repository":{"full_name":"fork/host"},"ref":"refs/heads/integration/change","before":HEAD,"after":OTHER}),
-        json!({"action":"synchronize","repository":{"full_name":"example/host"},"before":HEAD,"after":OTHER,
-            "pull_request":{"number":42,"base":{"ref":"dev","repo":{"full_name":"example/host"}},
-            "head":{"ref":branch,"sha":OTHER,"repo":{"full_name":"fork/host"}}}}),
-    ] {
-        let mut initial = pending();
-        initial["data"]["repository"]["pullRequest"]["headRepository"]["nameWithOwner"] =
-            json!("fork/host");
-        let mut advanced = initial.clone();
-        advanced["data"]["repository"]["pullRequest"]["headRefOid"] = json!(OTHER);
-        advanced["data"]["repository"]["pullRequest"]["headRef"]["target"]["oid"] = json!(OTHER);
-        let host = Host::new(vec![api(initial), api(advanced)]);
-        let (code, result) = host.watch(&event);
-        assert_eq!((code, result["observed_head"].as_str()), (4, Some(OTHER)));
-        assert_eq!(result["head_repository"], "fork/host");
-    }
+fn a_fork_head_change_on_readback_is_stale_even_if_it_conflicts() {
+    let mut initial = pending();
+    initial["data"]["repository"]["pullRequest"]["headRepository"]["nameWithOwner"] =
+        json!("fork/host");
+    let mut advanced = initial.clone();
+    let pr = &mut advanced["data"]["repository"]["pullRequest"];
+    pr["headRefOid"] = json!(OTHER);
+    pr["headRef"]["target"]["oid"] = json!(OTHER);
+    pr["mergeable"] = json!("CONFLICTING");
+    let host = Host::for_wait(vec![api(initial), api(advanced)]);
+    let (code, result) = host.watch(&WATCH, b"");
+    assert_eq!((code, result["outcome"].as_str()), (4, Some("stale")));
+    assert_eq!(result["observed_head"], OTHER);
+    assert_eq!(result["head_repository"], "fork/host");
+    assert_eq!(host.calls().len(), 2);
 }
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn synchronize_checks_pr_identity_and_both_refs_before_querying_github() {
-    let valid = json!({"action":"synchronize","repository":{"full_name":"example/host"},
+fn a_forged_synchronize_cannot_advance_the_head_or_shorten_the_deadline() {
+    let fake = json!({"action":"synchronize","repository":{"full_name":"example/host"},
         "before":HEAD,"after":OTHER,"pull_request":{"number":42,
         "base":{"ref":"dev","repo":{"full_name":"example/host"}},
         "head":{"ref":"integration/change","sha":OTHER,"repo":{"full_name":"example/host"}}}});
-    let mut input = String::new();
-    for (pointer, value) in [
-        ("/repository/full_name", json!("different/host")),
-        ("/pull_request/number", json!(43)),
-        ("/pull_request/base/ref", json!("main")),
-        ("/pull_request/base/repo/full_name", json!("fork/host")),
-        ("/pull_request/head/ref", json!("other")),
-        ("/pull_request/head/repo/full_name", json!("fork/host")),
-        ("/pull_request/head/sha", json!(HEAD)),
-        ("/before", json!(OTHER)),
-        ("/after", json!("invalid")),
-    ] {
-        let mut unrelated = valid.clone();
-        *unrelated.pointer_mut(pointer).unwrap() = value;
-        input.push_str(&unrelated.to_string());
-        input.push('\n');
-    }
     let host = Host::new(vec![api(pending())]);
-    let (code, result) = host.run_with_input(
-        &["pr-watch", "--pr", "42", "--head-sha", HEAD],
-        input.as_bytes(),
-        false,
-    );
+    let mut args = WATCH.to_vec();
+    args.extend(["--timeout-seconds", "10"]);
+    let (code, result) = host.watch(&args, format!("{fake}\n").as_bytes());
     assert_eq!(code, 2, "{result}");
     assert_eq!(result["outcome"], "unknown");
+    assert_eq!(result["watch_deadline_reached"], true);
+    assert_eq!(result["observed_head"], HEAD);
     assert_eq!(host.calls().len(), 1);
+    assert_deadline(&host, &[], 1);
 }
 
 #[test]
@@ -1938,9 +1867,9 @@ fn empty_latest_is_pending_only_in_protected_watch_paths() {
         api(snapshot()),
         branch_protection(&[name]),
     ]);
-    let host = Host::new(steps);
+    let host = Host::for_wait(steps);
     assert_eq!(
-        host.receipt(&args, false, &[completed_event()]),
+        host.receipt(&args, b""),
         (
             0,
             format!("42\nPR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
@@ -2019,9 +1948,9 @@ fn deferred_open_auto_merge_requires_matching_branch_and_final_protection() {
             steps.push(json!({"prefix":["pr","merge"],"stdout":"auto-merge enabled"}));
         }
         let expected_calls = steps.len();
-        let host = Host::new(steps);
+        let host = Host::for_wait(steps);
         assert_eq!(
-            host.receipt(&args, false, &[completed_event()]),
+            host.receipt(&args, b""),
             (
                 code,
                 format!("42\nPR_WATCH_RESULT pr=42 outcome={detail} head_sha={HEAD}\n")
@@ -2074,7 +2003,7 @@ fn auto_merge_queue_reply() -> Value {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn assert_auto_merge_queues_after_incomplete_open(after_notification: bool) {
+fn assert_auto_merge_queues_after_incomplete_open(after_readback: bool) {
     let mut incomplete = empty_latest();
     incomplete["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
     let mut ready = pending();
@@ -2085,25 +2014,33 @@ fn assert_auto_merge_queues_after_incomplete_open(after_notification: bool) {
         api(incomplete.clone()),
         branch_protection(&["chrono / collection"]),
     ];
-    let mut events = vec![];
-    if after_notification {
+    if after_readback {
         steps.push(api(incomplete));
-        events.push(completed_event());
     }
     steps.push(api(ready));
     let queue_index = steps.len();
     steps.push(auto_merge_queue_reply());
     let host = Host::new(steps);
     let mut args = open_args();
-    args.extend(["--watch-receipt", "--auto-merge", "--timeout-seconds", "1"]);
+    args.extend([
+        "--watch-receipt",
+        "--auto-merge",
+        "--timeout-seconds",
+        if after_readback { "70" } else { "10" },
+    ]);
     assert_eq!(
-        host.receipt(&args, true, &events),
+        host.receipt(&args, b""),
         (
             124,
             format!(
                 "42\nPR_WATCH_RESULT pr=42 outcome=timeout pending=1 missing=0 head_sha={HEAD}\n"
             )
         )
+    );
+    assert_deadline(
+        &host,
+        if after_readback { &[5] } else { &[] },
+        queue_index + 1,
     );
     let calls = host.calls();
     let requests: Vec<_> = calls
@@ -2131,7 +2068,7 @@ fn incomplete_open_auto_merge_queues_on_first_protected_read() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn incomplete_open_auto_merge_queues_on_notification_readback() {
+fn incomplete_open_auto_merge_queues_on_timed_readback() {
     assert_auto_merge_queues_after_incomplete_open(true);
 }
 
@@ -2168,7 +2105,7 @@ fn auto_merge_snapshot_requires_explicit_disabled_or_valid_enabled_request() {
             api(observed),
             auto_merge_queue_reply(),
         ]);
-        let receipt = host.receipt(&args, false, &[]);
+        let receipt = host.receipt(&args, b"");
         let calls = host.calls();
         assert_eq!(
             calls.iter().filter(|call| is_auto_merge_call(call)).count(),
@@ -2226,7 +2163,7 @@ fn auto_merge_snapshot_rejects_eligibility_changes_across_pages() {
             api(next.clone()),
             auto_merge_queue_reply(),
         ]);
-        let receipt = host.receipt(&args, false, &[]);
+        let receipt = host.receipt(&args, b"");
         let calls = host.calls();
         assert_eq!(
             calls.iter().filter(|call| is_auto_merge_call(call)).count(),
@@ -2302,23 +2239,13 @@ fn watched_pending_auto_merge_queues_once_before_timeout_or_green() {
         ];
         let mut args = open_args();
         args.extend(["--watch-receipt", "--auto-merge"]);
-        let mut events = vec![];
         let (code, detail) = if let Some(state) = state {
-            let mut pending_event = completed_event();
-            pending_event["workflow_run"]["id"] = json!(856);
-            events.push(pending_event);
             steps.push(api(pending.clone()));
             let mut settled = pending.clone();
             let pr = &mut settled["data"]["repository"]["pullRequest"];
             pr["state"] = json!(state);
             if state == "MERGED" {
                 pr["mergeCommit"] = json!({"oid":OTHER});
-                events.push(json!({
-                    "action":"closed", "repository":{"full_name":"example/host"},
-                    "pull_request":{"state":"closed","number":42,"head":{"sha":HEAD}}
-                }));
-            } else {
-                events.push(completed_event());
             }
             let check = &mut settled.pointer_mut(CONTEXT_NODES).unwrap()[0];
             check["status"] = json!("COMPLETED");
@@ -2330,14 +2257,17 @@ fn watched_pending_auto_merge_queues_once_before_timeout_or_green() {
             (124, "timeout pending=1 missing=0")
         };
         let expected_calls = steps.len();
-        let host = Host::new(steps);
+        let host = Host::for_wait(steps);
         assert_eq!(
-            host.receipt(&args, state.is_none(), &events),
+            host.receipt(&args, format!("{}\n", completed_event()).as_bytes()),
             (
                 code,
                 format!("42\nPR_WATCH_RESULT pr=42 outcome={detail} head_sha={HEAD}\n")
             )
         );
+        if state.is_some() {
+            assert_eq!(host.waits(), [(6, INTERVAL), (7, INTERVAL)]);
+        }
         let calls = host.calls();
         let requests: Vec<_> = calls
             .iter()
@@ -2378,7 +2308,7 @@ fn watched_pending_auto_merge_queues_once_before_timeout_or_green() {
 #[cfg(not(verus_keep_ghost))]
 fn deferred_open_auto_merge_skips_already_enabled_or_conflicting_pending_readback() {
     let mut args = open_args();
-    args.extend(["--watch-receipt", "--auto-merge", "--timeout-seconds", "1"]);
+    args.extend(["--watch-receipt", "--auto-merge", "--timeout-seconds", "70"]);
     for (field, value) in [
         (
             "autoMergeRequest",
@@ -2403,7 +2333,7 @@ fn deferred_open_auto_merge_skips_already_enabled_or_conflicting_pending_readbac
             api(observed),
         ]);
         assert_eq!(
-            host.receipt(&args, true, &[completed_event()]),
+            host.receipt(&args, b""),
             (
                 124,
                 format!(
@@ -2454,19 +2384,16 @@ fn deferred_open_auto_merge_skips_red_and_timeout() {
             branch_protection(&[name]),
             with_node_id(watched),
         ];
-        let hold = continued.is_none();
         let mut args = args.clone();
-        let mut events = vec![];
         if let Some(snapshot) = continued {
             steps.push(api(snapshot));
-            events.push(completed_event());
         } else {
             args.extend(["--timeout-seconds", "1"]);
         }
         let expected_calls = steps.len();
-        let host = Host::new(steps);
+        let host = Host::for_wait(steps);
         assert_eq!(
-            host.receipt(&args, hold, &events),
+            host.receipt(&args, b""),
             (
                 code,
                 format!("42\nPR_WATCH_RESULT pr=42 outcome={detail} head_sha={HEAD}\n")
@@ -2497,7 +2424,7 @@ fn open_auto_merge_receipt_ignores_failed_configured_extra_after_latest_settles(
     incomplete.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["checkRuns"] =
         empty_latest().pointer(CONTEXT_NODES).unwrap()[0]["checkSuite"]["checkRuns"].clone();
 
-    let host = Host::new(vec![
+    let host = Host::for_wait(vec![
         resolve(),
         list(json!([{"number":42}])),
         api(incomplete.clone()),
@@ -2510,7 +2437,7 @@ fn open_auto_merge_receipt_ignores_failed_configured_extra_after_latest_settles(
     let mut args = open_args();
     args.extend(["--watch-receipt", "--auto-merge"]);
     assert_eq!(
-        host.receipt(&args, false, &[completed_event()]),
+        host.receipt(&args, b""),
         (
             0,
             format!("42\nPR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
@@ -2561,7 +2488,7 @@ fn open_auto_merge_receipt_reports_live_required_red_with_incomplete_latest() {
     let mut args = open_args();
     args.extend(["--watch-receipt", "--auto-merge"]);
     assert_eq!(
-        host.receipt(&args, false, &[]),
+        host.receipt(&args, b""),
         (
             1,
             format!(
@@ -2590,7 +2517,7 @@ fn open_auto_merge_with_complete_checks_requests_merge_once_after_protection() {
     let mut args = open_args();
     args.extend(["--watch-receipt", "--auto-merge"]);
     assert_eq!(
-        host.receipt(&args, false, &[]),
+        host.receipt(&args, b""),
         (
             0,
             format!("42\nPR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
@@ -3211,8 +3138,6 @@ fn app_credentials_are_command_scoped_and_helper_output_is_private() {
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn opening_publishes_the_number_before_waiting_for_bound_checks() {
-    use std::io::{BufRead, BufReader, Read};
-    use std::process::Stdio;
     let name = "chrono / collection";
     for draft in [false, true] {
         let mut opened = snapshot();
@@ -3226,7 +3151,7 @@ fn opening_publishes_the_number_before_waiting_for_bound_checks() {
                 branch_protection(&[name]),
             ]);
         }
-        let host = Host::new(steps);
+        let host = Host::for_wait(steps);
         let mut args = open_args();
         args.extend([
             "--watch-receipt",
@@ -3234,36 +3159,25 @@ fn opening_publishes_the_number_before_waiting_for_bound_checks() {
             "dev",
             "--repository",
             "example/host",
-            "--timeout-seconds",
-            "20",
+            "--interval-seconds",
+            "90",
         ]);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
-            .args(args)
-            .arg("--host-root")
-            .arg(host.root.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert_eq!(line, "42\n");
-        if !draft {
-            writeln!(child.stdin.as_mut().unwrap(), "{}", completed_event()).unwrap();
-        }
-        drop(child.stdin.take());
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).unwrap();
-        assert!(child.wait().unwrap().success(), "{rest}");
+        let (code, output) = host.receipt(&args, b"");
+        assert_eq!(code, 0, "{output}");
         assert_eq!(
-            rest,
-            if draft {
-                String::new()
-            } else {
-                format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
-            }
+            fs::read_to_string(host.root.path().join("published-after")).unwrap(),
+            "3"
         );
+        if draft {
+            assert_eq!(output, "42\n");
+            assert!(host.waits().is_empty());
+        } else {
+            assert_eq!(
+                output,
+                format!("42\nPR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+            );
+            assert_eq!(host.waits(), [(5, Duration::from_secs(90))]);
+        }
         assert_eq!(host.calls().len(), if draft { 3 } else { 7 });
     }
 }
@@ -3537,12 +3451,12 @@ fn timeout_and_output_limits_preserve_the_original_local_receipt() {
         {
             assert_eq!(r["observed_head"], Value::Null, "{r}");
             assert_eq!(first["failure"], "process timed out");
-            assert!(r.get("notification_deadline_reached").is_none());
+            assert!(r.get("watch_deadline_reached").is_none());
         } else {
             assert_eq!(r["observed_head"], HEAD);
             assert_eq!(first["exit_code"], 0);
-            assert_eq!(r["error"], "completion notification deadline reached");
-            assert_eq!(r["notification_deadline_reached"], true);
+            assert_eq!(r["error"], "watch deadline reached");
+            assert_eq!(r["watch_deadline_reached"], true);
         }
     }
     let h = Host::new(vec![
@@ -3907,27 +3821,23 @@ fn run_view(value: &Value) -> Value {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn pr_wait_identifies_why_stdin_ended() {
-    let args = [
-        "pr-watch",
-        "--pr",
-        "42",
-        "--head-sha",
-        HEAD,
-        "--until-terminal",
-    ];
-    for (input, reason) in [
-        ("", "no_events"),
-        ("{}\n", "stream_ended"),
-        ("{\"action\":", "incomplete_event"),
-    ] {
-        let host = Host::new(vec![api(pending())]);
-        let (exit, result) = host.run_with_input(&args, input.as_bytes(), false);
-        assert_eq!(exit, 2);
+fn pending_readbacks_share_one_deadline_and_do_not_drop_the_last_check() {
+    for terminal in [false, true] {
+        let mut args = WATCH.to_vec();
+        if terminal {
+            args.push("--until-terminal");
+        }
+        let host = Host::for_wait(vec![api(pending()); 3]);
+        let (exit, result) = host.watch(&args, b"{\"action\":");
+        assert_eq!(exit, 2, "{result}");
         assert_eq!(result["outcome"], "unknown");
-        assert_eq!(result["notification_input"], reason);
+        assert_eq!(result["watch_deadline_reached"], true);
+        assert_eq!(result["watch_readbacks"], 2);
         assert_eq!(result["observed_head"], HEAD);
-        assert_eq!(host.calls().len(), 1);
+        assert_eq!(result["checks"][0]["state"], "IN_PROGRESS");
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(host.calls().len(), 3);
+        assert_deadline(&host, &[1, 2], 3);
     }
 }
 
@@ -3961,7 +3871,8 @@ fn pr_wait_uses_one_run_then_rechecks_the_original_pr() {
             run_view(&done),
             api(last),
         ]);
-        let (code, result) = host.run(&args);
+        let (code, result) = host.watch(&args, format!("{}\n", completed_event()).as_bytes());
+        assert!(host.waits().is_empty());
         assert_eq!(code, exit, "{result}");
         assert_eq!(result["outcome"], outcome);
         assert_eq!(result["run"], done);
@@ -4379,12 +4290,12 @@ fn merge_host(reply: Value, exit: i32) -> Host {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn merge_notification_runs_the_configured_program_once_after_readback() {
+fn merge_wait_runs_the_configured_program_once_after_readback() {
     let mut open = merged_pull();
     open["state"] = json!("open");
     open["merged"] = json!(false);
     let sync = json!({"status":"skipped","reason":"dirty"});
-    let host = Host::new(vec![
+    let host = Host::for_wait(vec![
         json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":open.to_string()}),
         json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
         json!({"prefix":["remote","get-url"],"stdout":"https://github.com/example/host\n"}),
@@ -4401,15 +4312,10 @@ fn merge_notification_runs_the_configured_program_once_after_readback() {
     let mut config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     config["worktree_program"] = json!(program);
     host.write_config(config);
-    let closed = json!({"action":"closed","repository":{"full_name":"example/host"},
-        "pull_request":{"number":42}});
-    let (code, result) = host.run_with_input(
-        &["pr-merge-watch", "--pr", "42"],
-        format!("{closed}\n").as_bytes(),
-        false,
-    );
+    let (code, result) = host.watch(&["pr-merge-watch", "--pr", "42"], b"");
+    assert_eq!(host.waits(), [(1, INTERVAL)]);
     assert_eq!(code, 0, "{result}");
-    assert_eq!(result["notification_readbacks"], 1);
+    assert_eq!(result["watch_readbacks"], 1);
     assert_eq!(result["default_branch_sync"], sync, "{result}");
     assert!(
         result["receipts"][2]["argv"][0]
@@ -4559,22 +4465,23 @@ fn merge_wait_observes_the_merge_independently_of_checks() {
     };
     let open = step("open", false, HEAD, Some(OTHER));
     let merged = step("closed", true, OTHER, Some(MERGE));
-    let closed = json!({"action":"closed", "repository":{"full_name":"example/host"},
-        "pull_request":{"number":42,"head":{"sha":OTHER},"updated_at":"2026-12-12T03:00:00Z"}});
-    let mut unrelated = closed.clone();
-    unrelated["pull_request"]["number"] = json!(43);
-    let mut second = closed.clone();
-    second["pull_request"]["updated_at"] = json!("2026-12-12T03:02:00Z");
-    let events = format!("{unrelated}\n{closed}\n{closed}\n{second}\n");
+    let closed = json!({"action":"closed","repository":{"full_name":"example/host"},
+        "pull_request":{"number":42,"merged":true,"head":{"sha":HEAD},"merge_commit_sha":HEAD}});
+    let forged = format!("{closed}\n{closed}\n");
     let args = ["pr-merge-watch", "--pr", "42"];
-    // The first closure predates the canonical reopen. A later close settles the same number.
-    let host = Host::new(vec![open.clone(), open.clone(), merged.clone()]);
-    let (code, result) = host.run_with_input(&args, events.as_bytes(), false);
-    assert_eq!(code, 0, "{result}");
-    assert_eq!(result["pr_state"], "MERGED");
-    assert_eq!(result["merge_commit"], MERGE);
-    assert_eq!(result["notification_readbacks"], 2);
-    assert_eq!(host.calls().len(), 3);
+    for input in ["", &forged] {
+        let host = Host::for_wait(vec![open.clone(), open.clone(), merged.clone()]);
+        let (code, result) = host.watch(&args, input.as_bytes());
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["pr_state"], "MERGED");
+        assert_eq!(result["observed_head"], OTHER);
+        assert_eq!(result["merge_commit"], MERGE);
+        assert_eq!(result["watch_readbacks"], 2);
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(host.waits(), [(1, INTERVAL), (2, INTERVAL)]);
+        let expected = json!({"args":["api","repos/example/host/pulls/42"],"stdin":""});
+        assert_eq!(host.calls(), vec![expected; 3]);
+    }
 
     for (response, exit) in [
         (merged, 0),
@@ -4583,16 +4490,10 @@ fn merge_wait_observes_the_merge_independently_of_checks() {
         (step("closed", true, HEAD, None), 2),
     ] {
         let host = Host::new(vec![response]);
-        let (code, result) = host.run_with_input(&args, b"", false);
+        let (code, result) = host.run(&args);
         assert_eq!(code, exit, "{result}");
         assert_eq!(host.calls().len(), 1);
     }
-    let host = Host::new(vec![open.clone()]);
-    let (code, result) = host.run_with_input(&args, b"", false);
-    assert_eq!(code, 2, "{result}");
-    assert_eq!(result["pr_state"], "OPEN");
-    assert!(result["merge_commit"].is_null());
-    assert!(result["error"].is_string());
 
     for (field, value) in [
         ("/number", json!(43)),
@@ -4612,47 +4513,52 @@ fn merge_wait_observes_the_merge_independently_of_checks() {
         assert_eq!(host.calls().len(), 1);
     }
 
-    let host = Host::new(vec![open.clone()]);
-    let (code, result) = host.run_with_input(
-        &["pr-merge-watch", "--pr", "42", "--timeout-seconds", "1"],
-        b"",
-        true,
+    let host = Host::new(vec![open.clone(), open.clone()]);
+    let (code, result) = host.watch(
+        &["pr-merge-watch", "--pr", "42", "--timeout-seconds", "70"],
+        forged.as_bytes(),
     );
     assert_eq!(code, 2, "{result}");
-    assert_eq!(result["notification_deadline_reached"], true, "{result}");
-    assert_eq!(host.calls().len(), 1);
+    assert_eq!(result["pr_state"], "OPEN");
+    assert_eq!(result["observed_head"], HEAD);
+    assert_eq!(result["outcome"], "unknown");
+    assert!(result["merge_commit"].is_null());
+    assert_eq!(result["watch_deadline_reached"], true);
+    assert_eq!(result["error"], "watch deadline reached");
+    assert_eq!(host.calls().len(), 2);
+    assert_deadline(&host, &[1], 2);
 
     let indefinite = ["pr-merge-watch", "--pr", "42", "--no-deadline"];
-    for (terminal, rejected) in [
-        (step("closed", true, OTHER, Some(MERGE)), 0),
-        (step("closed", false, OTHER, None), 1),
+    for (terminal, exit, outcome) in [
+        (step("closed", true, OTHER, Some(MERGE)), 0, "passed"),
+        (step("closed", false, OTHER, None), 1, "closed"),
+        (
+            json!({"prefix":["api","repos/example/host/pulls/42"],"exit":1,"stderr":"offline"}),
+            2,
+            "unknown",
+        ),
     ] {
         let host = Host::new(vec![open.clone(), terminal]);
-        let (code, observed) =
-            host.run_with_input(&indefinite, format!("{closed}\n").as_bytes(), false);
-        assert_eq!(code, rejected, "{observed}");
-        assert_eq!(observed["notification_readbacks"], 1);
+        let path = host.root.path().join(".chrono-harness/pr.json");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        cfg["watch_timeout_seconds"] = json!(1);
+        cfg["watch_interval_seconds"] = json!(120);
+        host.write_config(cfg);
+        let (code, observed) = host.watch(&indefinite, b"");
+        assert_eq!(code, exit, "{observed}");
+        assert_eq!(observed["outcome"], outcome);
+        assert_eq!(observed["watch_readbacks"], 1);
+        assert_eq!(host.waits(), [(1, Duration::from_secs(120))]);
+        assert_eq!(host.calls().len(), 2);
+        if exit == 0 {
+            assert_eq!(observed["merge_commit"], MERGE);
+        } else {
+            assert!(observed["merge_commit"].is_null());
+        }
+        if exit == 2 {
+            assert_eq!(observed["receipts"][1]["stderr_bytes"], json!(b"offline"));
+        }
     }
-    let host = Host::new(vec![open.clone()]);
-    let (code, lost) = host.run_with_input(&indefinite, b"", false);
-    assert_eq!(code, 2, "{lost}");
-    assert_eq!(lost["notification_input"], "no_events");
-    assert!(lost["error"].as_str().unwrap().contains("stdin"));
-    assert_eq!(host.calls().len(), 1);
-
-    // A slow API call is still bounded by its API timeout. Elapsed idle time
-    // before a later readback must not exhaust the host's ordinary watch budget.
-    let mut first = open.clone();
-    first["sleep_ms"] = json!(1250);
-    let host = Host::new(vec![first, step("closed", true, OTHER, Some(MERGE))]);
-    let path = host.root.path().join(".chrono-harness/pr.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    cfg["watch_timeout_seconds"] = json!(1);
-    host.write_config(cfg);
-    let (code, completed) =
-        host.run_with_input(&indefinite, format!("{closed}\n").as_bytes(), false);
-    assert_eq!(code, 0, "{completed}");
-    assert_eq!(completed["merge_commit"], MERGE);
 
     let host = Host::new(Vec::new());
     let (code, invalid) = host.run(&[
@@ -4666,10 +4572,8 @@ fn merge_wait_observes_the_merge_independently_of_checks() {
     assert_eq!(code, 2, "{invalid}");
     assert!(host.calls().is_empty());
 
-    let mut updated = closed;
-    updated["action"] = json!("synchronize");
     let host = Host::new(vec![open, step("open", false, OTHER, None)]);
-    let (code, result) = host.run_with_input(
+    let (code, result) = host.watch(
         &[
             "pr-merge-watch",
             "--pr",
@@ -4678,10 +4582,233 @@ fn merge_wait_observes_the_merge_independently_of_checks() {
             HEAD,
             "--no-deadline",
         ],
-        format!("{updated}\n").as_bytes(),
-        false,
+        b"",
     );
     assert_eq!(code, 4, "{result}");
     assert_eq!(result["observed_head"], OTHER);
-    assert_eq!(result["notification_readbacks"], 1);
+    assert_eq!(result["watch_readbacks"], 1);
+    assert_eq!(host.calls().len(), 2);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn github_access_errors_preserve_the_failed_query_and_distinguish_rate_limits() {
+    for (stderr, stdout, diagnosis) in [
+        (
+            "gh: Bad credentials (HTTP 401)",
+            "partial",
+            "authentication",
+        ),
+        ("HTTP 403: Forbidden", "", "permission"),
+        (
+            "gh: Resource not accessible by integration (HTTP 403)",
+            "",
+            "GitHub App",
+        ),
+        (
+            "GraphQL: Resource not accessible by personal access token",
+            "",
+            "permission",
+        ),
+        ("gh: API rate limit exceeded (HTTP 403)", "", "rate limit"),
+        (
+            "HTTP 403",
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+            "rate limit",
+        ),
+        ("HTTP 429: Too Many Requests", "", "rate limit"),
+        ("connection reset while reading PR 403", "", ""),
+        ("HTTP 4030", "", ""),
+        ("HTTP 502: Bad Gateway", "", ""),
+    ] {
+        let host = Host::new(vec![json!({
+            "prefix":["api","graphql"],"stdin":"","stderr":stderr,"stdout":stdout,"exit":1
+        })]);
+        let (code, result) = host.status();
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(host.calls().len(), 1);
+        let receipt = &result["receipts"][0];
+        assert_eq!(receipt["exit_code"], 1);
+        assert_eq!(receipt["stdout_bytes"], json!(stdout.as_bytes()));
+        assert_eq!(receipt["stderr_bytes"], json!(stderr.as_bytes()));
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("GitHub command exited 1"), "{error}");
+        if diagnosis.is_empty() {
+            assert_eq!(error, "GitHub command exited 1; see original receipt");
+        } else {
+            assert!(error.contains(diagnosis), "{error}");
+            assert!(
+                error.contains("example/host") && error.contains("gh api graphql"),
+                "{error}"
+            );
+        }
+        if diagnosis == "rate limit" {
+            assert!(
+                !error.contains("permission") && !error.contains("authentication"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_denial_reaches_the_caller_without_changing_the_machine_receipt() {
+    let host = Host::new(vec![json!({
+        "prefix":["api","repos/example/host/branches/dev"],"stdin":"",
+        "stderr":"gh: Resource not accessible by integration (HTTP 403)\nprivate detail",
+        "exit":1
+    })]);
+    let output = chrono_pr::run(&[
+        "pr-watch".into(),
+        "--pr".into(),
+        "42".into(),
+        "--head-sha".into(),
+        HEAD.into(),
+        "--protected-receipt".into(),
+        "--host-root".into(),
+        host.root.path().as_os_str().into(),
+    ]);
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!(output.exit_code, 69);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=required-set attempts=1 head_sha={HEAD}\n"
+        )
+    );
+    for detail in [
+        "HTTP 403",
+        "GitHub App",
+        "example/host",
+        "branch",
+        "exited 1",
+    ] {
+        assert!(output.stderr.contains(detail), "{}", output.stderr);
+    }
+    assert!(!output.stderr.contains("private detail"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn rejected_app_creation_exposes_neither_credentials_nor_a_second_write() {
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([])),
+        json!({"prefix":["token","--auto"],"stdout":"synthetic-helper-token\n"}),
+        json!({"prefix":["pr","create"],"credential":"app","exit":1,
+            "stderr":"GraphQL: Resource not accessible by integration (createPullRequest)\n",
+            "echo_token":true}),
+    ]);
+    let path = host.root.path().join(".chrono-harness/pr.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    config["gh_app"] = config["gh"].clone();
+    host.write_config(config);
+    let output = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args(open_args())
+        .arg("--host-root")
+        .arg(host.root.path())
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let calls = host.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls[3]["stdin"],
+        fs::read_to_string(host.root.path().join("body.md")).unwrap()
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"], "unknown");
+    let error = result["error"].as_str().unwrap();
+    for detail in ["GitHub App", "example/host", "gh pr create"] {
+        assert!(error.contains(detail), "{error}");
+    }
+    assert!(!result.to_string().contains("synthetic-helper-token"));
+    let receipts = result["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[2]["exit_code"], 1);
+    for stream in ["stdout_bytes", "stderr_bytes"] {
+        let bytes = serde_json::from_value::<Vec<u8>>(receipts[2][stream].clone()).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("synthetic-helper-token"));
+        assert!(text.contains("[REDACTED]"));
+        if stream == "stderr_bytes" {
+            assert!(text.contains("Resource not accessible by integration"));
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn graphql_denial_names_the_queried_fork_without_printing_remote_text() {
+    let host = Host::new(vec![api(json!({
+        "errors":[{"type":"FORBIDDEN","message":"private response detail"}],
+        "data":{"repository":null}
+    }))]);
+    let mut args = open_args();
+    args[2] = "contributor:integration/change";
+    let (code, result) = host.run(&args);
+    assert_eq!(code, 2);
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!(result["receipts"][0]["exit_code"], 0);
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("contributor/host") && error.contains("permission"),
+        "{error}"
+    );
+    assert!(!error.contains("private response detail"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn contribution_queue_distinguishes_a_denied_read_from_a_throttled_read() {
+    for (message, expected) in [
+        ("Resource not accessible by integration", "GitHub App"),
+        ("secondary rate limit", "rate limit"),
+    ] {
+        let host = Host::new(vec![json!({
+            "prefix":["api","--hostname"],"stdin":"","exit":1,
+            "stdout":json!({"message":message}).to_string(),
+            "stderr":"HTTP 403\nprivate response detail",
+        })]);
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_chrono-pr-test-gh"),
+            host.root.path().join("gh"),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .current_dir(host.root.path())
+            .env("PATH", host.root.path())
+            .args(["contribution-queue", "--repo", "example/host"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stderr.is_empty());
+        let calls = host.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]["args"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .starts_with("/user?")
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error"]["code"], "api_error");
+        let error = result["error"]["message"].as_str().unwrap();
+        assert!(
+            error.contains("GET failed: /user") && error.contains(expected),
+            "{error}"
+        );
+        assert!(!error.contains("private response detail"));
+        if expected == "rate limit" {
+            assert!(!error.contains("permission") && !error.contains("rights"));
+        }
+    }
 }

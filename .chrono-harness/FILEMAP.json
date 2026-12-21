@@ -2,6 +2,9 @@
   "require_new_file_classification": true,
   "schema_version": 2,
   "status": "active",
+  "contract_freeze": [
+    {"path": "spec/catalog.json", "requirement": "pr/completion-channel"}
+  ],
   "files": [
     {
       "path": ".github/roadmap.cjs",

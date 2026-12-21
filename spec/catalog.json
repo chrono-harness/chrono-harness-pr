@@ -4,11 +4,11 @@
   "requirements": [
     {
       "id": "pr/completion-channel",
-      "title": "Choose a result channel before dispatch",
-      "behavior": "Before dispatching GitHub work, callers check whether the host offers notifications or a genuinely blocking native wait and identify who will retrieve the original terminal result.",
+      "title": "Verify results with outbound GitHub CLI requests only, permanently excluding Webhooks",
+      "behavior": "Permanent freeze. For personal credentials and GitHub Apps alike, Chrono PR must never create, subscribe to, manage, receive, request or depend on any Webhook, including third-party relays and event streams on stdin. Development hosts need no public address, inbound port or relay. Remote operations use only outbound gh requests to GitHub with existing credentials.",
       "acceptance": [
-        "Prefer notifications when both work. Use the native entry point when only blocking is available.",
-        "If neither works, report the missing capability and leave the task unstarted."
+        "While waiting for checks or a merge, closed stdin and forged events cannot change requests, deadlines or verdicts. Only GitHub readback supplies the result. No Webhook is allowed.",
+        "When GitHub explicitly denies access, retain the failure and direct the caller to verify credentials or ask the repository or App administrator to check the required access. Never switch to Webhooks, escalate privileges or replay writes."
       ],
       "requires": [
         "pr/remote-result-and-child-exit"
@@ -17,7 +17,9 @@
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11",
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7162124685",
         "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129093585",
-        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921"
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/11#issuecomment-7129961921",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/329",
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/330"
       ]
     },
     {
@@ -79,7 +81,7 @@
       "behavior": "A successful pr-open readback confirms only an open PR for the specified repository, head and base. Checks, merge, landing and release each require their own observations.",
       "acceptance": [
         "Opening a still-active PR reports its identity and opening result. Callers can still query its unfinished state.",
-        "pr-merge-watch reads merge state by repository and PR number. While open, it waits on the connected caller notification stream. A matching close event triggers readback of the actual merge commit. Closing unmerged exits 1 and a changed pinned head exits 4. Explicit --no-deadline allows waiting past the host default while each GitHub read remains subject to the API timeout.",
+        "pr-merge-watch reads the repository and PR number directly. While open, reconcile that PR at long intervals. Return the actual merge commit on merge, exit 1 for closure without merge and 4 for changed pinned head. --no-deadline removes only the overall deadline and retains the API timeout per read.",
         "In v0.2.3 a successful local pr-merge-watch readback for the registered repository and its GitHub default branch may run sync-default once from the caller checkout. Require worktree registration, enabled sync and a matching Git remote. Skip CI and unrelated targets. Report sync status or failure separately and preserve the confirmed merge and exit code."
       ],
       "requires": [
@@ -106,10 +108,10 @@
         "For a non-draft pr-open --auto-merge, preserve failed required checks and exit 1. While pending, request queuing on GitHub for the pinned head only after target branch protection covers the registered checks. Permit immediate merge only after checks pass.",
         "An explicit base differing from GitHub yields unknown. With a matching branch, still evaluate the registered required checks and caller-specified head.",
         "Versioned JSON on stdout includes repository, expected and actual commits, individual checks and process receipts. Creation, passing checks and merge remain distinguishable.",
-        "Protected pr-watch and ready pr-open block on caller stdin after a first pending read. On a matching notification, reread that PR, candidate commit and required checks before reporting a terminal result. Channel closure, oversized events and read failures return 69. A notification deadline after observing pending returns 124.",
+        "After a pending first read, protected pr-watch and ready pr-open reconcile the same PR, candidate commit and required checks at long intervals. Recheck protection before success. Read failures return 69 and expiry after pending returns 124.",
         "When worktree_origin is configured, creation runs the registered chrono-ci-compatible program to obtain one origin line from the designated local context. Its branch must match the requested head branch. Both message inputs prepend this line and preserve the final agent record. Abort creation and retain receipts on input or program failure. Reuse skips the program. Hosts without the setting submit the unchanged body."
       ],
-      "details": "pr-watch reads the same PR and commit first. Without a run ID it reads GitHub events from stdin while pending and rereads only on a match. Distinguish EOF without events, EOF after complete events and a truncated last event. In ordinary JSON mode explicit --run ID reuses run-watch under the original deadline. Verify a pull_request run in the same repository, source branch and specified commit. Reread the PR once after completion. Other unfinished required checks yield pending. A mismatched or interrupted run yields unknown. In event mode --until-terminal keeps the same reader and deadline across pending rereads. The default reports check or branch progress. Explicit --legacy-receipt uses the protected contexts, accepts SUCCESS, NEUTRAL and SKIPPED on the expected commit and continues waiting for matching notifications on temporary commit mismatch. Expiry includes notification_deadline_reached=true. Channel interruption, query failure or timeout returns unknown with diagnostics. Keep receipts on creation or readback failure and query existing PRs first on the next call. Use existing gh credentials. Callers own push, merge and landing verification.",
+      "details": "pr-watch reads the PR and expected commit first. Without a run ID it rechecks at the configured interval. Progress can end the default wait. --until-terminal keeps one deadline across pending reads. --legacy-receipt accepts SUCCESS, NEUTRAL and SKIPPED on the expected commit and keeps waiting on temporary mismatch. Ordinary JSON --run ID uses run-watch for a pull_request run in the same repository, source branch and commit under the original deadline. Read the PR once after the original attempt completes. Other unfinished checks yield pending. Run mismatch or interruption yields unknown. Wait expiry sets watch_deadline_reached. Keep failure receipts and check existing PRs before a new attempt. Callers own push, merge and landing verification.",
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/131",
@@ -227,12 +229,12 @@
     {
       "id": "pr/task-completion",
       "title": "Collect completion results by task identity",
-      "behavior": "Before launch, choose one available host notification or blocking native wait. Save the actual task identity and retrieval method. Producers wait for owned descendants before publishing terminal status. Callers join work they started separately.",
+      "behavior": "Keep the original task identity and use a single blocking wait. Producers wait for owned descendants before publishing terminal status. Callers join work they started separately.",
       "acceptance": [
-        "On a matching notification read the original stdout, stderr and exit code or signal once.",
+        "When the original task ends, collect its stdout, stderr and exit code or signal once.",
         "On timeout, mismatched records or channel loss, keep the original handle and available results and mark unconfirmed results unknown."
       ],
-      "details": "Use the same channel throughout. Independent work may continue. Do not poll on timers, read sessions repeatedly with empty input, claim tasks by process name or restart work with unknown state.",
+      "details": "Use the native wait for an identified run. Reconcile only the original PR at long intervals under one deadline. Never add a second channel, make short-cycle queries, send empty session input or redispatch the task.",
       "requires": []
     },
     {

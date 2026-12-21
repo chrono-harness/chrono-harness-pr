@@ -45,23 +45,21 @@ pub use client::{record_pr_observation, snapshot::pull_request_merged};
 mod gh_process;
 #[cfg(verus_keep_ghost)]
 #[path = "notification.rs"]
-mod notification;
+mod watch_timer;
 #[cfg(verus_keep_ghost)]
-pub use self::{
-    gh_process::{
-        append_output,
-        group::{confirmed_absent, observed_pidfd_event},
-    },
-    notification::{FramePart, frame_part, notification_timeout},
+pub use self::gh_process::{
+    append_output,
+    group::{confirmed_absent, observed_pidfd_event},
+};
+#[cfg(verus_keep_ghost)]
+pub use self::watch_timer::{valid_watch_interval, watch_delay};
+#[cfg(not(verus_keep_ghost))]
+pub use crate::gh_process::{
+    append_output,
+    group::{confirmed_absent, observed_pidfd_event},
 };
 #[cfg(not(verus_keep_ghost))]
-pub use crate::{
-    gh_process::{
-        append_output,
-        group::{confirmed_absent, observed_pidfd_event},
-    },
-    notification::{FramePart, frame_part, notification_timeout},
-};
+pub use crate::watch_timer::{valid_watch_interval, watch_delay};
 
 #[cfg(not(verus_keep_ghost))]
 pub use crate::contribution_queue::{
@@ -116,7 +114,7 @@ pub fn config_limits(api: u64, watch: u64, interval: Option<u64>, bytes: usize) 
         && (interval.is_none() || 60 <= interval.unwrap() <= 3600)
         && 4096 <= bytes <= 16777216),
 {
-    let frequency_ok = match interval { None => true, Some(n) => n >= 60 && n <= 3600 };
+    let frequency_ok = match interval { None => true, Some(n) => valid_watch_interval(n) };
     api > 0 && api <= 3600 && watch > 0 && watch <= 86400
         && frequency_ok && bytes >= 4096 && bytes <= 16777216
 }
@@ -207,11 +205,6 @@ pub fn valid_branch(nonempty: bool, reserved: bool, bad_edge: bool, bad_pair: bo
     forbidden: bool, invalid_part: bool) -> (ok: bool)
     ensures ok == (nonempty && !reserved && !bad_edge && !bad_pair && !forbidden && !invalid_part),
 { nonempty && !(reserved || bad_edge || bad_pair || forbidden || invalid_part) }
-
-pub fn merge_wakeup(same_repository: bool, same_number: bool, closed: bool,
-    pinned: bool, synchronized: bool) -> (read: bool)
-    ensures read == (same_repository && same_number && (closed || (pinned && synchronized))),
-{ same_repository && same_number && (closed || (pinned && synchronized)) }
 
 pub fn queue_pending(protected: bool, requested: bool, enabled: bool, empty: bool, open: bool,
     conflict: bool, decision: AutoMerge) -> (queue: bool)
@@ -914,113 +907,6 @@ pub fn open_conflict(state: &str, mergeable: &str, allow_conflict: bool) -> (con
     !allow_conflict && same_text(state, "OPEN") && same_text(mergeable, "CONFLICTING")
 }
 
-/// The two registered endpoints of one pending pull request.
-pub struct WatchedBranch<'a> {
-    pub repository: &'a str,
-    pub branch: &'a str,
-    pub oid: &'a str,
-}
-
-impl<'a> WatchedBranch<'a> {
-    pub open spec fn named(self, repository: &str, branch: &str) -> bool {
-        self.repository@ == repository@ && self.branch@ == branch@
-    }
-
-    fn matches(&self, repository: &str, branch: &str) -> (yes: bool)
-        ensures yes == self.named(repository, branch),
-    {
-        same_text(self.repository, repository) && same_text(self.branch, branch)
-    }
-}
-
-pub open spec fn advances_tip(tip: &str, before: &str, after: &str) -> bool {
-    tip@ == before@ && before@ != after@ && sha_format(after.spec_bytes())
-}
-
-fn tip_changed(tip: &str, before: &str, after: &str) -> (changed: bool)
-    ensures changed == advances_tip(tip, before, after),
-{
-    same_text(tip, before) && !same_text(before, after) && valid_sha_text(after)
-}
-
-pub enum PushedBranch { Head, Base }
-
-pub fn pushed_branch(
-    head: &WatchedBranch, base: &WatchedBranch, repository: &str, branch: &str,
-    before: &str, after: &str,
-) -> (role: Option<PushedBranch>)
-    ensures
-        (role matches Some(PushedBranch::Head)) ==
-            (head.named(repository, branch) && advances_tip(head.oid, before, after)),
-        (role matches Some(PushedBranch::Base)) ==
-            (!head.named(repository, branch) && base.named(repository, branch)
-             && advances_tip(base.oid, before, after)),
-{
-    if head.matches(repository, branch) {
-        if tip_changed(head.oid, before, after) { Some(PushedBranch::Head) } else { None }
-    } else if base.matches(repository, branch) && tip_changed(base.oid, before, after) {
-        Some(PushedBranch::Base)
-    } else {
-        None
-    }
-}
-
-pub fn synchronized_head(
-    number: u64, actual_number: u64, head: &WatchedBranch, base: &WatchedBranch,
-    head_repository: &str, head_branch: &str, base_repository: &str, base_branch: &str,
-    before: &str, after: &str, actual_head: &str,
-) -> (accepted: bool)
-    ensures accepted == (number == actual_number && head.named(head_repository, head_branch)
-        && base.named(base_repository, base_branch) && advances_tip(head.oid, before, after)
-        && actual_head@ == after@),
-{
-    number == actual_number && head.matches(head_repository, head_branch)
-        && base.matches(base_repository, base_branch) && tip_changed(head.oid, before, after)
-        && same_text(actual_head, after)
-}
-
-pub fn notification_belongs(no_associations: bool, matching_pr: bool, matching_suite: bool) -> (accepted: bool)
-    ensures accepted == (if no_associations { matching_suite } else { matching_pr }),
-{
-    if no_associations { matching_suite } else { matching_pr }
-}
-
-pub enum PrNotice { Push, WorkflowCompleted, Synchronized, Closed, Ignored }
-
-pub fn pr_notice(has_branch_ref: bool, repo: &str, expected_repo: &str, action: &str)
-    -> (kind: PrNotice)
-    ensures kind == (
-        if has_branch_ref { PrNotice::Push }
-        else if repo@ != expected_repo@ { PrNotice::Ignored }
-        else if action@ == "completed"@ { PrNotice::WorkflowCompleted }
-        else if action@ == "synchronize"@ { PrNotice::Synchronized }
-        else if action@ == "closed"@ { PrNotice::Closed }
-        else { PrNotice::Ignored }
-    ),
-{
-    if has_branch_ref { PrNotice::Push }
-    else if !same_text(repo, expected_repo) { PrNotice::Ignored }
-    else if same_text(action, "completed") { PrNotice::WorkflowCompleted }
-    else if same_text(action, "synchronize") { PrNotice::Synchronized }
-    else if same_text(action, "closed") { PrNotice::Closed }
-    else { PrNotice::Ignored }
-}
-
-pub fn pr_workflow_completed(event: &str, state: &str, head: &str, expected_head: &str)
-    -> (accepted: bool)
-    ensures accepted == (event@ == "pull_request"@ && state@ == "completed"@ && head@ == expected_head@),
-{
-    same_text(event, "pull_request") && same_text(state, "completed") && same_text(head, expected_head)
-}
-
-pub fn pr_closed_notice(state: &str, number: Option<u64>, expected_number: u64,
-    head: &str, expected_head: &str) -> (accepted: bool)
-    ensures accepted == (state@ == "closed"@ && number == Some(expected_number) && head@ == expected_head@),
-{
-    same_text(state, "closed") && matches_pr_number(number, expected_number)
-        && same_text(head, expected_head)
-}
-
 pub fn snapshot_outcome(stale: bool, closed: bool, failed: bool, pending: bool)
     -> (outcome: SnapshotOutcome)
     ensures outcome == snapshot_outcome_spec(stale, closed, failed, pending),
@@ -1309,7 +1195,7 @@ pub fn receipt_state(state: &str, legacy: bool) -> (effective: &str)
     if legacy && (same_text(state, "NEUTRAL") || same_text(state, "SKIPPED")) { "SUCCESS" } else { state }
 }
 
-/// A legacy wait can resume when a notification restores the requested PR revision.
+/// A legacy wait can resume when GitHub again reports the requested PR revision.
 pub fn receipt_wait_outcome(outcome: &str, legacy: bool) -> (effective: &str)
     ensures effective@ == (if legacy && outcome@ == "stale"@ { "pending"@ } else { outcome@ }),
 {
@@ -1398,32 +1284,11 @@ pub fn finish_pr_wait(outcome: &str, checks_changed: bool, before: &str, after: 
 }
 
 /// Progress subscribers may return on a new observation. Terminal subscribers
-/// retain the same reader and deadline for all pending observations.
+/// retain the same target and deadline for all pending observations.
 pub fn finish_watch_mode(until_terminal: bool, outcome: &str, base_changed: bool, progress: bool) -> (done: bool)
     ensures done == (if until_terminal { outcome@ != "pending"@ } else { base_changed || progress }),
 {
     if until_terminal { !wait_for_pr(outcome) } else { base_changed || progress }
-}
-
-pub fn remember_pr_event(seen: &mut Vec<String>, key: String) -> (fresh: bool)
-    ensures
-        fresh == !(exists|i: int| 0 <= i < old(seen)@.len() && (#[trigger] old(seen)@[i])@ == key@),
-        final(seen)@ == (if fresh { old(seen)@.push(key) } else { old(seen)@ }),
-{
-    let mut i = 0;
-    while i < seen.len()
-        invariant
-            seen@ == old(seen)@, i <= seen.len(),
-            forall|j: int| 0 <= j < i ==> (#[trigger] seen@[j])@ != key@,
-        decreases seen.len() - i,
-    {
-        if seen[i] == key {
-            return false;
-        }
-        i += 1;
-    }
-    seen.push(key);
-    true
 }
 
 }

@@ -33,10 +33,10 @@ In `.chrono-harness/pr.json`, specify the repository, base, check names and limi
 
 Hosts with `.chrono-harness/pr-policy.json` may ignore the local default config. If it is missing, the first `pr-open` reads the policy, binds the GitHub repository from Git's `origin` and derives the default branch from a matching Actions event or remote HEAD. Generated config retains common and repository-specific checks and worktree origin settings. Opening and readback then proceed normally. Explicit and existing config files still undergo normal validation.
 
-Start with `pr-status`. Replace 42 with the PR number and set `head_sha` to its full expected commit. Use the following examples individually. Connect a notification stream or identify a run before waiting.
+Start with `pr-status`. Replace 42 with the PR number and set `head_sha` to its full expected commit. Use the following examples individually. From v0.3.0 remove any event pipe or input redirection. Watches ignore stdin. Chrono PR permanently prohibits Webhooks, including third-party relays and GitHub App subscriptions. A host needs outbound access to GitHub via `gh` and no public address or inbound port.
 
 ```sh
-chrono-pr pr-merge-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
+chrono-pr pr-merge-watch --pr 42 --head-sha "$head_sha"
 chrono-pr pr-open --head my-branch --head-sha "$head_sha" --title "$title" --body-file body.md
 chrono-pr pr-open --head my-branch --resolve-head --message-file message.md
 chrono-pr pr-status --pr 42 --head-sha "$head_sha"
@@ -44,9 +44,9 @@ chrono-pr pr-status --pr 42 --head-sha "$head_sha" --base integration/topic
 chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --run "$run_id"
 chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY
 chrono-pr contribution-queue --repo ORGANIZATION/REPOSITORY --pr 42
-chrono-pr pr-watch --pr 42 --head-sha "$head_sha" < completion.jsonl
-chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal < completion.jsonl
-chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev < completion.jsonl
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha"
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --until-terminal
+chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 ```
 
 `pr-status --base BRANCH` binds a different target for one query. First confirm that the configured check list applies. A different base yields unknown (2), a changed head stale (4). Omit the option to use the configured base.
@@ -59,7 +59,7 @@ Use `--draft` for a draft. A matching open PR is reused. For a same-name fork, `
 
 Optional `gh_app` names a credential program. Before creation, `token --auto` requests app credentials. Other GitHub calls refresh credentials if `GITHUB_TOKEN` is present. The new credential takes priority, falling back to GitHub CLI's repository token or local authentication if unavailable. Credential and GitHub calls share the command deadline.
 
-`pr-open --watch-receipt` immediately prints the new or reused number. Drafts stop there. Ready PRs receive completion notifications on stdin and report `PR_WATCH_RESULT` using live required checks from the protected branch. Opening and waiting share the selected repository, base and head.
+`pr-open --watch-receipt` immediately prints the new or reused number. Drafts stop there. Ready PRs wait for GitHub checks directly and report `PR_WATCH_RESULT` using live required checks from the protected branch. Opening and waiting share the selected repository, base and head.
 
 For CI provenance, register a `chrono-ci` supporting `worktree-origin` and the local check context in `.chrono-harness/pr.json`.
 
@@ -94,23 +94,23 @@ At exit `pr-open`, `pr-status`, `pr-watch` and `pr-merge-watch` print up to thre
 
 Ignore `.chrono-harness/pr-reminders.sqlite3` in Git. Only PRs created by this tool are recorded. A valid creation number is saved before readback, so a failed read can be retried by number. Closed and merged observations remove reminders. PR operations expire records after 30 days. For offline diagnosis `pr-reminders` expires old entries and lists all remaining records. SQLite releases free pages when deletion commits and converts existing databases once on first use. Reclaiming the worktree removes the database. See [report retention](.chrono-harness/USAGE.md).
 
-### Handle conflicts and notifications
+### Handle conflicts and wait for checks
 
 A confirmed conflict on the pinned head makes `pr-open`, `pr-status` and `pr-watch` return conflict (1) immediately. Opening preserves the number and stops before auto-merge. To evaluate checks anyway, pass `--allow-conflict` on this invocation. For example, `chrono-pr pr-status --pr 42 --head-sha "$head_sha" --allow-conflict` reports checks with `mergeable` still CONFLICTING. Failed checks still exit 1. Watch applies the option to every reread.
 
-`pr-watch` reads the PR, head, base and merge state first. While checks run, it takes one GitHub event per JSON line on connected stdin. Accepted events include workflow_run.completed, pull_request.closed, pull_request.synchronize and pushes to head or base. Each line is bounded by `output_limit_bytes`. The error includes the field and limit. Fork pushes need a fork channel. A target synchronize event can also wake the wait. Other repositories, branches and old commits are ignored.
+`pr-watch` first reads the PR, head, base and merge state. A pending PR is checked again at `watch_interval_seconds` (60 by default, 60 to 3600 seconds). One wait keeps its original deadline. `watch_readbacks` counts additional reads. With a 130-second budget and 60-second interval, at most two more reads fit. Query time also counts.
 
-After a match, readback reports `observed_base`, `observed_head`, `head_repository` and `mergeable`. Head changes return stale (4). A changed base with conflict yields conflict. A changed base still computing mergeability yields changed (3). By default progress can end the wait. With `--until-terminal`, pending keeps the same reader and deadline until a terminal result, head change, unknown observation or notification failure.
+Read `observed_base`, `observed_head`, `head_repository` and `mergeable` together. A changed head returns stale (4). A changed base with conflict yields conflict. A changed base still computing mergeability yields changed (3) in ordinary mode. Progress can end the default wait. Use `--until-terminal` to wait through pending updates.
 
-Closed channels, timeout and query errors yield unknown. Only expiration of the monotonic notification deadline sets `notification_deadline_reached: true`. Initial query timeout, channel closure and readback failure omit it. `notification_input` distinguishes no_events, stream_ended after complete events, and incomplete_event without a final newline. These preserve original check observations. They do not establish that GitHub disconnected.
+Wait expiry sets `watch_deadline_reached`. Query errors and timeouts leave unconfirmed results unknown. If GitHub denies access, verify the current credential and ask the repository owner or App administrator to check installation scope and the permission for the failed operation. For rate limits follow GitHub's reset time. Keep the PR number and original receipts before resuming.
 
 ### Protected receipts and merge verification
 
-`--protected-receipt` reads required checks from the protected branch, consumes notifications continuously and rechecks the set before success. Override `--repository`, `--base`, `--timeout-seconds` or `--api-timeout-seconds` for this query. The single line `PR_WATCH_RESULT` accompanies exit 0 for success, 1 for failure or conflict, 4 for closure or changed head, 69 for missing evidence, no required checks or closed input, and 124 for a notification deadline after pending.
+`--protected-receipt` reads required checks from the protected branch and rechecks the set before success. Override `--repository`, `--base`, `--timeout-seconds` or `--api-timeout-seconds` for this query. The single line `PR_WATCH_RESULT` accompanies exit 0 for success, 1 for failure or conflict, 4 for closure or changed head, 69 for missing evidence, no required checks, and 124 for a wait deadline after pending.
 
-`pr-watch --legacy-receipt` also accepts NEUTRAL and SKIPPED alongside SUCCESS on the expected head. It rechecks the entire protected set. Another head keeps the original deadline and waits for a matching event before reading GitHub again. Closed input or an interactive terminal when waiting is required returns 69. Open input at expiry returns 124.
+`pr-watch --legacy-receipt` also accepts NEUTRAL and SKIPPED alongside SUCCESS on the expected head. It rechecks the entire protected set. Another head keeps the original deadline and the same read interval. Expiry after pending returns 124.
 
-Connect the original notification stream before `pr-merge-watch`. An already merged PR returns 0 with `merge_commit`. Closed unmerged returns 1. An open PR keeps waiting even after green checks. A matching close triggers readback. With `--head-sha`, push updates also trigger readback and mismatches exit 4. Channel closure, timeout or readback failure returns 2 with the cause in JSON. `--no-deadline` waits for relevant notifications or closure while keeping the API limit per GitHub read.
+`pr-merge-watch` reads the same PR at the configured interval while it remains open, even after green checks. A confirmed merge returns 0 with `merge_commit`. Closed unmerged returns 1. A changed pinned `--head-sha` returns 4. Timeout or read failure returns 2 with the cause in JSON. `--no-deadline` removes the overall deadline and keeps the API limit for every read.
 
 On a local merge into GitHub's current default branch, `pr-merge-watch` checks the host repository and the fetch URL of the remote in `.chrono-harness/worktree.json`. A matching registration runs `chrono-worktree sync-default --host-root ROOT` once from the caller checkout. Set `worktree_program` in the PR config to choose another executable. Arguments are passed directly. Set `sync_default_branch` to `false` in the worktree config to opt out. CI (`CI` or `GITHUB_ACTIONS` set to a nonempty value), missing registration, a different repository or base, and unconfirmed merges never trigger sync.
 
@@ -122,7 +122,7 @@ For the old v0.1.0-alpha.1 preview with v2 configuration and an operation ledger
 
 ### Wait with only a run ID
 
-For ordinary JSON without a stream, use `pr-watch --run ID` from the PR's Actions URL. A terminal first read returns directly. When pending, the run watcher checks repository, run ID, pull_request event, source branch and expected commit. It calls `gh run watch` at most once under the same deadline and checks the original attempt.
+For ordinary JSON, use `pr-watch --run ID` from the PR's Actions URL. A terminal first read returns directly. When pending, the run watcher checks repository, run ID, pull_request event, source branch and expected commit. It calls `gh run watch` at most once under the same deadline and checks the original attempt.
 
 After completion it rereads PR requirements once. JSON `run` retains the observation and `outcome` reports the PR verdict. Remaining checks yield pending (3), a changed commit stale (4), mismatch or interruption unknown (2). This mode uses `watch_interval_seconds`, ignores stdin and cannot be combined with `--until-terminal`, either receipt mode or `--interval-seconds`.
 
