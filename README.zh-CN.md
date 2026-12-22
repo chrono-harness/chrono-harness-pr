@@ -6,7 +6,9 @@
 
 ## 安装与更新
 
-从本仓库选定一个固定的 [Release](https://github.com/chrono-harness/chrono-harness-pr/releases)，下载平台对应的 `chrono-pr-macos-aarch64` 或 `chrono-pr-linux-x86_64` 和该版本的 `SHA256SUMS`。核对文件 SHA-256，在工作树以外安装为可执行的 `chrono-pr`。升级和回退均选择所需标签，按同样方式校验、替换该命令。使用已有的 `gh` 登录身份。
+在本仓开发时按[开发指南](.chrono-harness/USAGE.zh-CN.md)安装。每次运行 `mise run harness-setup` 默认选择 `chrono-pr` 最新公开正式版。在下文示例的 `chrono-pr` 前加 `mise exec --` 即可使用本次选择，例如 `mise exec -- chrono-pr --help`。
+
+独立安装时选定一个固定的 [Release](https://github.com/chrono-harness/chrono-harness-pr/releases)，下载平台对应的 `chrono-pr-macos-aarch64` 或 `chrono-pr-linux-x86_64` 和该版本的 `SHA256SUMS`。核对文件 SHA-256，在工作树以外安装为可执行的 `chrono-pr`。升级和回退均选择所需标签，按同样方式校验、替换该命令。使用已有的 `gh` 登录身份。
 
 运行 `CHRONO_CLI_LOCALE=zh-CN chrono-pr --help` 查看中文帮助。此设置也适用于贡献队列帮助、本地提醒和等待提示。未设置或值无法识别时使用英文。JSON 和外部错误保留原文。
 

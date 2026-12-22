@@ -10,7 +10,9 @@
 
 开发分支为 `dev`。日常 PR 合入开发分支，正式版从 `main` 发布。
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓的专用 CI 通过 .chrono-harness/ci/install.sh 安装登记的检查工具。各分支、标签和 detached HEAD 使用相同规则。
+首次检出运行 `mise trust` 和 `mise run harness-setup`。每次普通安装都会为各个已选 Chrono 命令解析最新公开正式版，分支、标签和 detached HEAD 适用相同规则。[安装请求](installer/request.json)由[模板答案](template-answers.yml)生成，生成时可用 `tool_versions` 为单个工具指定例外。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 可改用最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。
+
+mise 从 `.chrono-harness/state/tool-selection/versions.toml` 读取版本和平台摘要，缺少选择时读取[固定配方](../.config/mise/conf.d/chrono-harness.toml)。本地检查调用[登记的安装脚本](ci/install.sh)链接工具，再运行 `.chrono-harness/bin/chrono-harness check`。CI 通过依赖更新 PR 升级[固定 Action](ci/fixed-components/action.yml)，其余检查工具使用固定配方。原生测试从候选源码构建程序。
 
 根 [CLAUDE.md](../CLAUDE.md) 包含本仓接纳的基础指令全文。规则选择在 `.chrono-harness/rules.json`。开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。仓库追加说明见根 `CLAUDE.md`。
 

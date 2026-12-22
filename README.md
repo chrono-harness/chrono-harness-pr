@@ -8,7 +8,9 @@ Use `chrono-pr` with GitHub CLI to open pull requests, check a specific commit a
 
 ## Install or update
 
-Choose a fixed [release](https://github.com/chrono-harness/chrono-harness-pr/releases). Download `chrono-pr-macos-aarch64` or `chrono-pr-linux-x86_64` and that release's `SHA256SUMS`. Compare the binary's SHA-256 to the listed digest. Install it outside the worktree as executable `chrono-pr`. To upgrade or roll back, verify and replace the executable from the chosen tag. Use your existing `gh` login.
+In this repository, follow the [development setup](.chrono-harness/USAGE.md). Each `mise run harness-setup` selects the latest public stable release of `chrono-pr` by default. Run the examples below with `mise exec --` before `chrono-pr` to use that selection, for example `mise exec -- chrono-pr --help`.
+
+For a standalone installation, choose a fixed [release](https://github.com/chrono-harness/chrono-harness-pr/releases). Download `chrono-pr-macos-aarch64` or `chrono-pr-linux-x86_64` and that release's `SHA256SUMS`. Compare the binary's SHA-256 to the listed digest. Install it outside the worktree as executable `chrono-pr`. To upgrade or roll back, verify and replace the executable from the chosen tag. Use your existing `gh` login.
 
 Run `chrono-pr --help`. Set `CHRONO_CLI_LOCALE=zh-CN` for Chinese help, contribution queue guidance, reminders and watch diagnostics. English is the default for absent or unrecognized settings. JSON and external errors retain their original text.
 
