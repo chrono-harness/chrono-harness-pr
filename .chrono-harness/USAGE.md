@@ -13,9 +13,11 @@ mise trust
 mise run harness-setup
 ```
 
-The [pinned recipe](../.config/mise/conf.d/chrono-harness.toml) applies to branches, tags and detached HEADs. In [template answers](template-answers.yml), `tool_versions` can select stable, preview or an exact tag per tool. For a temporary install run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. This resolves each selected organization tool to its latest preview. Substitute `stable` or an exact `v` tag as needed. Rerun ordinary setup to restore the host selection. Dedicated CI installs registered tools with `.chrono-harness/ci/install.sh`.
+On branches, tags and detached HEADs, ordinary setup resolves the latest public stable release of each selected Chrono command on every run. The [installation request](installer/request.json) follows the [template answers](template-answers.yml). Use `tool_versions` for per-tool exceptions when rendering the request. For a temporary override run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. Substitute `stable` or an exact `v` tag as needed. Rerun ordinary setup to restore the host selection.
 
-The pinned v0.1.35 supports offline `mise exec -- chrono-pr pr-reminders` for PRs opened by this tool in this worktree. From v0.2.1, PR operations include other local reminders on stderr. Routine tasks need no separate reminder query. Check GitHub with `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA`, replacing both values.
+mise reads versions and platform checksums from `.chrono-harness/state/tool-selection/versions.toml` and uses the [pinned recipe](../.config/mise/conf.d/chrono-harness.toml) for commands without a selection. Check GitHub with `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA`, replacing both values. PR operations show other local reminders on stderr. Use `mise exec -- chrono-pr pr-reminders` for offline lookup only.
+
+The local check calls [the registered installer](ci/install.sh) to link its tools before running `.chrono-harness/bin/chrono-harness check`. CI supplies [fixed Actions](ci/fixed-components/action.yml) updated through dependency PRs and uses the pinned recipe for the remaining check tools. Native tests build the candidate from source.
 
 <a id="本仓验证"></a>
 

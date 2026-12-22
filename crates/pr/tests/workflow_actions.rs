@@ -153,6 +153,33 @@ mod native {
     }
 
     #[test]
+    fn ordinary_setup_selects_stable_for_pr_and_all_host_commands() {
+        let answers: Value = serde_yaml::from_str(include_str!(
+            "../../../.chrono-harness/template-answers.yml"
+        ))
+        .unwrap();
+        assert_eq!(answers["tool_install_channels"], "stable");
+        assert!(answers["tool_versions"].as_mapping().unwrap().is_empty());
+
+        let (_, request) = deployed_installer().split_once('\0').unwrap();
+        let request: serde_json::Value = serde_json::from_str(request).unwrap();
+        assert_eq!(request["selection"], "receipt");
+        assert_eq!(request["bind_registered"], false);
+        let tools = request["tools"].as_array().unwrap();
+        let mut commands = std::collections::BTreeSet::new();
+        for tool in tools {
+            let command = tool["command"].as_str().unwrap();
+            assert!(commands.insert(command), "duplicate command {command}");
+            assert_eq!(tool["selector"], "stable", "{command}");
+            if command == env!("CARGO_PKG_NAME") {
+                assert_eq!(tool["repository"], answers["repository"].as_str().unwrap());
+            }
+        }
+        assert_eq!(commands.len(), 21);
+        assert!(commands.contains(env!("CARGO_PKG_NAME")));
+    }
+
+    #[test]
     fn installation_request_and_roadmap_script_match_the_host_selection() {
         use sha2::{Digest, Sha256};
 
@@ -164,7 +191,7 @@ mod native {
         };
         assert_eq!(
             digest(deployed_installer()),
-            "c850919cd7c8eb8178a4d69d2e8604d6195a45dba45b81224761eacb8e6bdabc"
+            "fb121ee7c8885afd87e4b2aa261a02756d5d41950cf2a6f8a9a408a9eb4d9dc0"
         );
         assert_eq!(
             digest(deployed_roadmap_script()),

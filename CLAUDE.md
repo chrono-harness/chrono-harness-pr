@@ -2,7 +2,7 @@
 
 [简体中文](CLAUDE.zh-CN.md) · [Usage](.chrono-harness/USAGE.md) · [Chrono Harness](https://github.com/chrono-harness/chrono-harness-main)
 
-[chrono-pr](crates/pr) opens pull requests, reads GitHub for an exact commit and waits for checks. PR operations show other local reminders on stderr. The pinned host tool also supports offline `pr-reminders`.
+[chrono-pr](crates/pr) opens pull requests, reads GitHub for an exact commit and waits for checks. PR operations show other local reminders on stderr. Use `pr-reminders` for offline lookup.
 
 <a id="本仓开发"></a>
 
@@ -17,7 +17,7 @@ mise run harness-setup
 
 Check changes with `mise exec -- ./check.sh`. Local checks and GitHub use the same Git changes, proof roots and native test registrations. macOS runs production and independent PR proofs, native behavior and release configuration checks. Linux verifies process group exit. The summary job reads original results.
 
-See [template answers](.chrono-harness/template-answers.yml) for selected tools and [mise configuration](.config/mise/conf.d/chrono-harness.toml) for versions and platform checksums. Follow [the retention guide](.chrono-harness/USAGE.md) to preserve reports before expiry.
+Ordinary setup resolves the latest public stable release of each Chrono command selected in the [template answers](.chrono-harness/template-answers.yml). Run `mise exec -- chrono-pr --help` to use the installed command. mise reads versions and platform checksums from `.chrono-harness/state/tool-selection/versions.toml` with [fixed recipe](.config/mise/conf.d/chrono-harness.toml) fallbacks. CI updates [fixed Actions](.chrono-harness/ci/fixed-components/action.yml) independently. Keep Rust and Verus paired. Follow [the retention guide](.chrono-harness/USAGE.md) to preserve reports before expiry.
 
 <a id="基础指令"></a>
 
