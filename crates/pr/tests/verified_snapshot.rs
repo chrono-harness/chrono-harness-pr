@@ -579,6 +579,27 @@ fn run_snapshot_outcome_priorities() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn branch_rejects_a_lock_component_even_before_another_segment() {
+    let name: &[u8] = &[b'x', b'.', b'l', b'o', b'c', b'k', b'/', b'y'];
+    proof {
+        assert(name@.subrange(1, 6) =~= policy::LOCK_SUFFIX@);
+        assert(!policy::branch_byte(name@, 5));
+    }
+    expect_snapshot_true(!policy::valid_branch(name, false));
+    let reserved: &[u8] = &[b'@'];
+    let short: &[u8] = &[b'x'];
+    proof {
+        assert(!policy::branch_byte(reserved@, 0));
+        assert forall|i: int| 0 <= i < short.len() implies policy::branch_byte(short@, i) by {
+            assert(i == 0);
+        }
+    }
+    expect_snapshot_true(!policy::valid_branch(reserved, false));
+    expect_snapshot_true(!policy::valid_branch(short, true));
+    expect_snapshot_true(policy::valid_branch(short, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn opening_requires_one_valid_candidate_or_an_empty_list() {
     expect_snapshot_true(matches!(policy::open_candidate(0, None), Ok(policy::OpenCandidate::Create)));
     expect_snapshot_true(matches!(policy::open_candidate(1, Some(1)), Ok(policy::OpenCandidate::Reuse(1))));

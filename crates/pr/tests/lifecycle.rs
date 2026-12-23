@@ -2730,7 +2730,10 @@ fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
     let unrelated = json!({"number":43,"headRepositoryOwner":{"login":"other"},"headRefName":"integration/change"});
     let matching = json!({"number":42,"headRepositoryOwner":{"login":"contributor"},"headRefName":"integration/change"});
     for reuse in [false, true] {
-        let mut candidates = vec![unrelated.clone()];
+        let mut candidates = vec![
+            unrelated.clone(),
+            json!({"number":44,"headRepositoryOwner":{"login":"contributor"},"headRefName":"other"}),
+        ];
         if reuse {
             candidates.push(matching.clone());
         }
@@ -2756,6 +2759,18 @@ fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
             assert!(create.contains(&json!("--no-maintainer-edit")));
         }
     }
+    // A later malformed row must still fail before reusing or reporting ambiguity.
+    let host = Host::new(vec![
+        resolved,
+        list(json!([matching,matching,{"number":45}])),
+    ]);
+    let (code, result) = host.run(&args);
+    assert_eq!(code, 2);
+    assert_eq!(
+        result["error"],
+        "invalid remote field /headRepositoryOwner/login"
+    );
+    assert_eq!(host.calls().len(), 2);
 }
 
 #[test]
@@ -2972,6 +2987,7 @@ fn opens_once_with_literal_text_and_verifies_the_created_pr() {
     let calls = h.calls();
     assert_eq!(calls.len(), 4);
     let args = calls[2]["args"].as_array().unwrap();
+    assert!(!args.contains(&json!("--no-maintainer-edit")));
     assert!(
         args.windows(2)
             .any(|w| w == [json!("--title"), json!("literal $(no) `no` 中文")])
@@ -3679,6 +3695,197 @@ fn open_readback_preserves_closed_and_rejects_missing_requested_draft() {
         assert_eq!(h.calls().len(), 3);
         assert!(reminders(&h).is_empty());
     }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn cli_rejects_the_first_bad_option_or_id_before_remote_work() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let host = Host::new(vec![]);
+    let reject = |command: &str, rest: &[&str], extra: Option<OsString>, error: &str| {
+        let mut args = vec![
+            command.into(),
+            "--host-root".into(),
+            host.root.path().into(),
+        ];
+        args.extend(rest.iter().map(OsString::from));
+        args.extend(extra);
+        let output = chrono_pr::run(&args);
+        assert_eq!(output.exit_code, 2, "{args:?}");
+        let result: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(result["error"], error, "{args:?}");
+    };
+    reject(
+        "unknown",
+        &["--bad"],
+        Some(OsString::from_vec(vec![0xff])),
+        "arguments must be UTF-8",
+    );
+    for (command, rest, error) in [
+        ("unknown", &["--bad"][..], "unknown command; use --help"),
+        (
+            "pr-status",
+            &["--repository"],
+            "unknown option --repository",
+        ),
+        (
+            "pr-status",
+            &["--pr", "1", "--pr"],
+            "missing value for --pr",
+        ),
+        (
+            "pr-status",
+            &["--pr", "1", "--pr", "2"],
+            "invalid or repeated option --pr",
+        ),
+        (
+            "pr-status",
+            &["--pr", "0", "--head-sha", "bad"],
+            "--head-sha must be 40 lowercase hex digits",
+        ),
+        ("pr-status", &["--head-sha", HEAD], "missing --pr"),
+        (
+            "pr-status",
+            &["--pr", "2147483648", "--head-sha", HEAD],
+            "invalid PR number",
+        ),
+        (
+            "pr-watch",
+            &["--legacy-receipt", "--protected-receipt", "--bad"],
+            "select exactly one receipt mode",
+        ),
+        (
+            "pr-watch",
+            &["--protected-receipt", "--legacy-receipt"],
+            "select exactly one receipt mode",
+        ),
+        (
+            "pr-watch",
+            &["--run", "0", "--until-terminal"],
+            "invalid run ID",
+        ),
+        (
+            "pr-merge-watch",
+            &["--no-deadline", "--timeout-seconds", "1", "--pr", "0"],
+            "choose either --no-deadline or --timeout-seconds",
+        ),
+        (
+            "pr-merge-watch",
+            &["--pr", "0", "--head-sha", "bad"],
+            "invalid PR number",
+        ),
+        (
+            "run-watch",
+            &["--allow-conflict"],
+            "unknown option --allow-conflict",
+        ),
+        (
+            "run-watch",
+            &["--run", "-1", "--head-sha", "bad"],
+            "invalid run ID",
+        ),
+        (
+            "pr-open",
+            &["--head", "a\0b"],
+            "invalid or repeated option --head",
+        ),
+        (
+            "pr-open",
+            &["--head", "--draft"],
+            "invalid or repeated option --head",
+        ),
+        (
+            "pr-open",
+            &["--draft", "--draft", "--bad"],
+            "duplicate --draft",
+        ),
+        (
+            "pr-open",
+            &["--resolve-head", "--head-sha", HEAD],
+            "choose either --resolve-head or --head-sha",
+        ),
+        (
+            "pr-open",
+            &["--resolve-head", "--head", ".bad:bad..ref"],
+            "invalid head owner",
+        ),
+        (
+            "pr-open",
+            &[
+                "--resolve-head",
+                "--head",
+                "good:topic",
+                "--title",
+                "x",
+                "--message-file",
+                "y",
+            ],
+            "--message-file conflicts with --title and --body-file",
+        ),
+    ] {
+        reject(command, rest, None, error);
+    }
+    for name in [
+        "@",
+        "-bad",
+        "/x",
+        "x/",
+        "a//b",
+        "a/.x",
+        "a./b",
+        "a..b",
+        "a@{b",
+        "x.lock",
+        "x.lock/y",
+        "a~b",
+        "a^b",
+        "owner:a:b",
+        "a?",
+        "a*",
+        "a[",
+        "a\\",
+        "a\tb",
+        "a\u{2003}b",
+        "a\u{7f}b",
+    ] {
+        reject(
+            "pr-open",
+            &["--resolve-head", "--head", name],
+            None,
+            "invalid head branch",
+        );
+    }
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn valid_unicode_source_reaches_the_exact_remote_ref_before_listing() {
+    let host = Host::new(vec![resolve(), list(json!([{"number":1},{"number":2}]))]);
+    let mut args = open_args();
+    args[2] = "变更/@/-x.locked";
+    let (code, result) = host.run(&args);
+    assert_eq!(code, 2);
+    assert_eq!(
+        result["error"],
+        "ambiguous existing PRs; no creation attempted"
+    );
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0]["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ref=refs/heads/变更/@/-x.locked"))
+    );
+    assert!(
+        calls[1]["args"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|w| w == [json!("--head"), json!(args[2])])
+    );
 }
 
 #[test]

@@ -201,10 +201,70 @@ pub fn github_name(bytes: &[u8], kind: NameKind) -> (ok: bool)
     true
 }
 
-pub fn valid_branch(nonempty: bool, reserved: bool, bad_edge: bool, bad_pair: bool,
-    forbidden: bool, invalid_part: bool) -> (ok: bool)
-    ensures ok == (nonempty && !reserved && !bad_edge && !bad_pair && !forbidden && !invalid_part),
-{ nonempty && !(reserved || bad_edge || bad_pair || forbidden || invalid_part) }
+pub(crate) fn repository_path(owner_valid: bool, name: &str, name_valid: bool) -> (ok: bool)
+    ensures ok == (owner_valid && (name@ == ".github"@ || name_valid)),
+{
+    owner_valid && (name_valid || same_text(name, ".github"))
+}
+
+pub(crate) fn head_syntax(owner: Option<bool>, valid_ref: bool) -> (result: Result<(), &'static str>)
+    ensures result == if owner == Some(false) { Err("invalid head owner") }
+        else if !valid_ref { Err("invalid head branch") } else { Ok(()) },
+{
+    if let Some(false) = owner { Err("invalid head owner") }
+    else if !valid_ref { Err("invalid head branch") }
+    else { Ok(()) }
+}
+
+pub const LOCK_SUFFIX: [u8; 5] = [b'.', b'l', b'o', b'c', b'k'];
+
+// UTF-8 leaves every ASCII separator and punctuation byte unambiguous.
+// Rust reports Unicode whitespace and control characters from the same input.
+pub open spec fn branch_byte(s: Seq<u8>, i: int) -> bool
+    recommends 0 <= i < s.len(),
+{
+    let b = s[i];
+    let first = i == 0 || s[i-1] == b'/';
+    let last = i+1 == s.len() || s[i+1] == b'/';
+    !(i == 0 && b == b'-')
+        && !(b == b'/' && (first || i+1 == s.len()))
+        && !(b == b'.' && (first || last || s[i+1] == b'.'))
+        && !(b == b'@' && (s.len() == 1 || (i+1 < s.len() && s[i+1] == b'{')))
+        && !(last && i >= 4 && prefix_at(s, i-4, LOCK_SUFFIX@))
+        && b != b'~' && b != b'^' && b != b':' && b != b'?' && b != b'*'
+        && b != b'[' && b != b'\\'
+}
+
+pub fn valid_branch(bytes: &[u8], whitespace_or_control: bool) -> (ok: bool)
+    ensures ok == (!whitespace_or_control && bytes.len() > 0
+        && forall|i: int| 0 <= i < bytes.len() ==> #[trigger] branch_byte(bytes@, i)),
+{
+    if whitespace_or_control || bytes.is_empty() { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] branch_byte(bytes@, j),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        let first = i == 0 || bytes[i-1] == b'/';
+        let end = i+1 == bytes.len();
+        let last = end || bytes[i+1] == b'/';
+        if (i == 0 && b == b'-')
+            || (b == b'/' && (first || end))
+            || (b == b'.' && (first || last || bytes[i+1] == b'.'))
+            || (b == b'@' && (bytes.len() == 1 || (!end && bytes[i+1] == b'{')))
+            || (last && i >= 4 && has_prefix_at(bytes, i-4, &LOCK_SUFFIX))
+            || b == b'~' || b == b'^' || b == b':' || b == b'?' || b == b'*'
+            || b == b'[' || b == b'\\'
+        {
+            assert(!branch_byte(bytes@, i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 pub fn queue_pending(protected: bool, requested: bool, enabled: bool, empty: bool, open: bool,
     conflict: bool, decision: AutoMerge) -> (queue: bool)
@@ -784,6 +844,56 @@ pub fn open_candidate(count: usize, first_number: Option<u64>)
             _ => Err("invalid existing PR number"),
         }
     }
+}
+
+/// Only the create arm may submit a write. Preserve its number or the
+/// original error. Fork writes must disable maintainer edits. Reuse returns
+/// the selected identity without a write.
+pub(crate) fn materialize_open<E, C: FnOnce(bool) -> Result<u64, E>>(
+    choice: OpenCandidate, same_repository: bool, create: C,
+)
+    -> (result: Result<(u64, &'static str), E>)
+    requires choice == OpenCandidate::Create ==> create.requires((!same_repository,)),
+    ensures match choice {
+        OpenCandidate::Reuse(n) => result == Ok::<(u64, &'static str), E>((n, "existing")),
+        OpenCandidate::Create => {
+            exists|restrict: bool, reply: Result<u64, E>| #[trigger] create.ensures((restrict,), reply)
+                && restrict == !same_repository && result == match reply {
+                    Ok(n) => Ok::<(u64, &'static str), E>((n, "opened")),
+                    Err(e) => Err::<(u64, &'static str), E>(e),
+                }
+        },
+    },
+{
+    match choice {
+        OpenCandidate::Reuse(n) => Ok((n, "existing")),
+        OpenCandidate::Create => {
+            let reply = create(!same_repository);
+            assert(create.ensures((!same_repository,), reply));
+            match reply {
+                Ok(n) => Ok((n, "opened")),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+pub(crate) enum OpenReadback { Preserve, Publish, EvaluateMerge }
+
+/// A non-draft receipt hands off to the protected watcher. It reads live
+/// requirements before deciding checks or requesting a merge.
+pub(crate) fn open_readback(accepted: bool, watch: bool, draft: bool, mergeable: &str, outcome: &str)
+    -> (next: OpenReadback)
+    ensures next == if !accepted { OpenReadback::Preserve }
+        else if watch && !draft { OpenReadback::Publish }
+        else if mergeable@ == "CONFLICTING"@ && outcome@ == "failed"@ { OpenReadback::Preserve }
+        else { OpenReadback::EvaluateMerge },
+{
+    if !accepted { OpenReadback::Preserve }
+    else if watch && !draft { OpenReadback::Publish }
+    else if same_text(mergeable, "CONFLICTING") && same_text(outcome, "failed") {
+        OpenReadback::Preserve
+    } else { OpenReadback::EvaluateMerge }
 }
 
 /// A qualified source selects only its owner's requested branch from the base repository list.
@@ -1544,6 +1654,146 @@ pub(crate) fn client_action(command: &str) -> (action: ClientAction)
     else if same_text(command, "run-watch") { ClientAction::RunWatch }
     else if same_text(command, "pr-open") { ClientAction::Open }
     else { ClientAction::Snapshot(same_text(command, "pr-status")) }
+}
+
+/// The client also uses this dispatch after a successful parse. Do not
+/// treat its fallback snapshot mode as permission for unknown commands.
+pub(crate) fn parse_action(command: &str) -> (result: Result<ClientAction, &'static str>)
+    ensures result == if command@ == "pr-open"@ { Ok(ClientAction::Open) }
+        else if command@ == "pr-watch"@ { Ok(ClientAction::Snapshot(false)) }
+        else if command@ == "pr-status"@ { Ok(ClientAction::Snapshot(true)) }
+        else if command@ == "pr-merge-watch"@ { Ok(ClientAction::MergeWatch) }
+        else if command@ == "run-watch"@ { Ok(ClientAction::RunWatch) }
+        else { Err("unknown command; use --help") },
+{
+    let action = client_action(command);
+    if matches!(action, ClientAction::Snapshot(false)) && !same_text(command, "pr-watch") {
+        Err("unknown command; use --help")
+    } else { Ok(action) }
+}
+
+// The OS adapter decodes spellings and supplies the current field or map entry.
+pub(crate) enum Switch { Open, Conflict, Receipt, Terminal, NoDeadline }
+pub(crate) enum ValueKey { Common, Open, Base, Pr, Run, Repository, Timeout, ApiTimeout, Interval, Unknown }
+pub(crate) enum OptionError { Unknown, Receipt, Duplicate, Missing, Invalid }
+
+pub(crate) fn check_switch(action: &ClientAction, key: Switch, set: bool)
+    -> (result: Result<(), OptionError>)
+    ensures ({
+        let allowed = match *action {
+            ClientAction::Open => key == Switch::Open || key == Switch::Conflict,
+            ClientAction::Snapshot(true) => key == Switch::Conflict,
+            ClientAction::Snapshot(false) => key == Switch::Conflict || key == Switch::Receipt
+                || key == Switch::Terminal,
+            ClientAction::MergeWatch => key == Switch::NoDeadline,
+            ClientAction::RunWatch => false,
+        };
+        result == if !allowed { Err(OptionError::Unknown) }
+            else if !set { Ok(()) }
+            else if key == Switch::Receipt { Err(OptionError::Receipt) }
+            else { Err(OptionError::Duplicate) }
+    }),
+{
+    let allowed = match key {
+        Switch::Open => matches!(action, ClientAction::Open),
+        Switch::Conflict => matches!(action, ClientAction::Open | ClientAction::Snapshot(_)),
+        Switch::Receipt | Switch::Terminal => matches!(action, ClientAction::Snapshot(false)),
+        Switch::NoDeadline => matches!(action, ClientAction::MergeWatch),
+    };
+    if !allowed { Err(OptionError::Unknown) }
+    else if !set { Ok(()) }
+    else if matches!(key, Switch::Receipt) { Err(OptionError::Receipt) }
+    else { Err(OptionError::Duplicate) }
+}
+
+pub(crate) fn check_value<'a>(action: &ClientAction, key: ValueKey, seen: bool, next: Option<&'a str>,
+    contains_nul: bool) -> (result: Result<&'a str, OptionError>)
+    ensures ({
+        let allowed = key == ValueKey::Common || match *action {
+            ClientAction::RunWatch => key == ValueKey::Run,
+            ClientAction::MergeWatch => key == ValueKey::Pr || key == ValueKey::Repository
+                || key == ValueKey::Timeout,
+            ClientAction::Snapshot(true) => key == ValueKey::Pr || key == ValueKey::Base,
+            ClientAction::Snapshot(false) => key == ValueKey::Pr || key == ValueKey::Run
+                || key == ValueKey::Base || key == ValueKey::Repository || key == ValueKey::Timeout
+                || key == ValueKey::ApiTimeout || key == ValueKey::Interval,
+            ClientAction::Open => key == ValueKey::Open || key == ValueKey::Base
+                || key == ValueKey::Repository || key == ValueKey::Timeout
+                || key == ValueKey::ApiTimeout || key == ValueKey::Interval,
+        };
+        result == if !allowed { Err(OptionError::Unknown) }
+            else if next.is_none() { Err(OptionError::Missing) }
+            else if seen || contains_nul || next.unwrap().spec_bytes().len() == 0 ||
+                (next.unwrap().spec_bytes().len() >= 2 && next.unwrap().spec_bytes()[0] == b'-' && next.unwrap().spec_bytes()[1] == b'-') {
+                Err(OptionError::Invalid)
+            } else { Ok(next.unwrap()) }
+    }),
+{
+    let allowed = match key {
+        ValueKey::Common => true,
+        ValueKey::Open => matches!(action, ClientAction::Open),
+        ValueKey::Base => matches!(action, ClientAction::Open | ClientAction::Snapshot(_)),
+        ValueKey::Pr => matches!(action, ClientAction::Snapshot(_) | ClientAction::MergeWatch),
+        ValueKey::Run => matches!(action, ClientAction::RunWatch | ClientAction::Snapshot(false)),
+        ValueKey::Repository | ValueKey::Timeout => matches!(action,
+            ClientAction::Open | ClientAction::MergeWatch | ClientAction::Snapshot(false)),
+        ValueKey::ApiTimeout | ValueKey::Interval =>
+            matches!(action, ClientAction::Open | ClientAction::Snapshot(false)),
+        ValueKey::Unknown => false,
+    };
+    if !allowed { return Err(OptionError::Unknown); }
+    let Some(value) = next else { return Err(OptionError::Missing); };
+    let bytes = value.as_bytes();
+    if seen || bytes.is_empty() || contains_nul
+        || (bytes.len() >= 2 && bytes[0] == b'-' && bytes[1] == b'-') {
+        Err(OptionError::Invalid)
+    } else { Ok(value) }
+}
+
+pub(crate) fn cli_interval(bytes: &[u8], parsed: Option<u64>) -> (value: Option<u64>)
+    ensures value == if bytes.len() > 0 && b'1' <= bytes@[0] <= b'9'
+        && (parsed matches Some(n) && 60 <= n <= 3600) { parsed } else { None },
+{
+    if bytes.is_empty() || bytes[0] < b'1' || bytes[0] > b'9' { return None; }
+    match parsed {
+        Some(n) if valid_watch_interval(n) => Some(n),
+        _ => None,
+    }
+}
+
+pub(crate) enum InitialId { Run, SelectedRun, Merge, None }
+
+pub(crate) fn initial_id(action: &ClientAction, has_run: bool, no_deadline: bool, timeout: bool)
+    -> (result: Result<InitialId, &'static str>)
+    ensures result == if *action == ClientAction::MergeWatch {
+            if no_deadline && timeout { Err("choose either --no-deadline or --timeout-seconds") }
+            else { Ok(InitialId::Merge) }
+        } else if *action == ClientAction::RunWatch { Ok(InitialId::Run) }
+        else if *action == ClientAction::Snapshot(false) && has_run { Ok(InitialId::SelectedRun) }
+        else { Ok(InitialId::None) },
+{
+    match action {
+        ClientAction::RunWatch => Ok(InitialId::Run),
+        ClientAction::MergeWatch if no_deadline && timeout =>
+            Err("choose either --no-deadline or --timeout-seconds"),
+        ClientAction::MergeWatch => Ok(InitialId::Merge),
+        ClientAction::Snapshot(false) if has_run => Ok(InitialId::SelectedRun),
+        _ => Ok(InitialId::None),
+    }
+}
+
+/// Merge and run lookups allow an unpinned head, after validating their IDs.
+pub(crate) fn cli_head(action: &ClientAction, resolve: bool, supplied: bool)
+    -> (read: Result<bool, &'static str>)
+    ensures read == if *action == ClientAction::MergeWatch || *action == ClientAction::RunWatch {
+            Ok(supplied)
+        } else if resolve && supplied { Err("choose either --resolve-head or --head-sha") }
+        else { Ok(!resolve) },
+{
+    match action {
+        ClientAction::MergeWatch | ClientAction::RunWatch => Ok(supplied),
+        _ => head_options(resolve, supplied),
+    }
 }
 
 /// True selects the timed loop. A selected run instead wakes exactly one PR
