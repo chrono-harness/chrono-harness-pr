@@ -841,6 +841,92 @@ fn empty_latest_requires_complete_pagination_metadata() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn empty_latest_on_a_merged_pr_is_not_a_pending_observation() {
+    let mut merged = empty_latest();
+    let pr = &mut merged["data"]["repository"]["pullRequest"];
+    pr["state"] = json!("MERGED");
+    pr["mergeCommit"] = json!({"oid":OTHER});
+    assert_eq!(
+        receipt_case(
+            "--protected-receipt",
+            vec![branch_protection(&["chrono / collection"]), api(merged)],
+            HEAD,
+            "10"
+        ),
+        (
+            69,
+            format!(
+                "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=snapshot attempts=1 head_sha={HEAD}\n"
+            )
+        )
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn empty_latest_preserves_only_independent_failures_under_the_selected_policy() {
+    let name = "chrono / collection";
+    let optional = "optional / job";
+    let timeout =
+        format!("PR_WATCH_RESULT pr=42 outcome=timeout pending=0 missing=1 head_sha={HEAD}\n");
+    let run = |mode, mut reply: Value, red: Option<&str>| {
+        for _ in 0..2 {
+            let (code, line) = receipt_case(
+                mode,
+                vec![branch_protection(&[name]), api(reply.clone())],
+                HEAD,
+                "10",
+            );
+            if let Some(state) = red {
+                assert_eq!(code, 1, "{line}");
+                assert_eq!(
+                    line,
+                    format!(
+                        "PR_WATCH_RESULT pr=42 outcome=red check={name} state={state} head_sha={HEAD}\n"
+                    )
+                );
+            } else {
+                assert_eq!(code, 124, "{line}");
+                assert_eq!(line, timeout);
+            }
+            reply
+                .pointer_mut(CONTEXT_NODES)
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+    };
+    let mut reply = empty_latest();
+    let contexts = &mut reply["data"]["repository"]["object"]["statusCheckRollup"]["contexts"];
+    contexts["totalCount"] = json!(2);
+    contexts["nodes"].as_array_mut().unwrap().push(json!({
+        "__typename":"StatusContext","context":name,"state":"FAILURE","commit":{"oid":HEAD}
+    }));
+    run("--protected-receipt", reply.clone(), None);
+    reply.pointer_mut(CONTEXT_NODES).unwrap()[0]["name"] = json!(optional);
+    run("--protected-receipt", reply.clone(), Some("FAILURE"));
+
+    for conclusion in ["SKIPPED", "NEUTRAL", "CANCELLED"] {
+        reply.pointer_mut(CONTEXT_NODES).unwrap()[1] = json!({
+            "__typename":"CheckRun","name":name,"databaseId":101,
+            "status":"COMPLETED","conclusion":conclusion,
+            "checkSuite":{"databaseId":201,"commit":{"oid":HEAD},"checkRuns":{
+                "nodes":[{"databaseId":101}],"totalCount":1,
+                "pageInfo":{"hasNextPage":false,"endCursor":"last"}
+            }}
+        });
+        run("--protected-receipt", reply.clone(), Some(conclusion));
+        run(
+            "--legacy-receipt",
+            reply.clone(),
+            (conclusion == "CANCELLED").then_some(conclusion),
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn empty_optional_suite_preserves_required_red_and_can_trigger_readback() {
     let name = "chrono / collection";
     let mut mixed = empty_latest();

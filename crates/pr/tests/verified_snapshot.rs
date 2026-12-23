@@ -241,6 +241,57 @@ fn protected_receipt_green_binds_head_and_all_required_states() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn latest_selection_requires_a_complete_empty_observation_on_a_protected_open_pr() {
+    proof {
+        reveal_strlit("OPEN"); reveal_strlit("MERGED");
+        assert("OPEN"@.len() == 4); assert("MERGED"@.len() == 6);
+    }
+    let current = policy::latest_check(&[7], 7, false, "MERGED", None, false);
+    assert(current == Ok(policy::LatestCheck::Current));
+    let old = policy::latest_check(&[7], 8, true, "OPEN", Some(1), true);
+    assert(old == Ok(policy::LatestCheck::Superseded));
+    let wait = policy::latest_check(&[], 7, true, "OPEN", Some(0), true);
+    assert(wait == Ok(policy::LatestCheck::Unresolved));
+    let merged = policy::latest_check(&[], 7, true, "MERGED", Some(0), true);
+    assert(merged == Err("empty latest check set"));
+    let unprotected = policy::latest_check(&[], 7, false, "OPEN", None, false);
+    assert(unprotected == Err("empty latest check set"));
+    let missing = policy::latest_check(&[], 7, true, "OPEN", None, true);
+    assert(missing == Err("incomplete empty latest check page"));
+    let cursor = policy::latest_check(&[], 7, true, "OPEN", Some(0), false);
+    assert(cursor == Err("incomplete empty latest check page"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn unresolved_names_hide_success_and_preserve_only_independent_policy_failures() {
+    proof {
+        reveal_strlit("SUCCESS"); reveal_strlit("FAILURE"); reveal_strlit("MISSING");
+        reveal_strlit("PENDING"); reveal_strlit("QUEUED"); reveal_strlit("IN_PROGRESS");
+        reveal_strlit("WAITING"); reveal_strlit("REQUESTED"); reveal_strlit("EXPECTED");
+        reveal_strlit("SKIPPED"); reveal_strlit("NEUTRAL");
+        assert("SUCCESS"@[1] == 'U'); assert("FAILURE"@[0] == 'F');
+        assert("SKIPPED"@[1] == 'K'); assert("NEUTRAL"@[0] == 'N');
+        assert("MISSING"@[0] == 'M'); assert("PENDING"@[0] == 'P');
+        assert("QUEUED"@[0] == 'Q'); assert("IN_PROGRESS"@[0] == 'I');
+        assert("WAITING"@[0] == 'W'); assert("REQUESTED"@[0] == 'R');
+        assert("EXPECTED"@[0] == 'E'); assert("SKIPPED"@[0] == 'S');
+        assert("SUCCESS"@[0] == 'S');
+    }
+    let raw = policy::required_check_state(Some("SKIPPED"), false, false, true);
+    assert(raw@ == "SKIPPED"@);
+    let green = policy::required_check_state(Some("SUCCESS"), true, false, false);
+    assert(green@ == "MISSING"@);
+    let same = policy::required_check_state(Some("FAILURE"), true, true, false);
+    assert(same@ == "MISSING"@);
+    let red = policy::required_check_state(Some("FAILURE"), true, false, true);
+    assert(red@ == "FAILURE"@);
+    let strict = policy::required_check_state(Some("SKIPPED"), true, false, false);
+    assert(strict@ == "SKIPPED"@);
+    let legacy = policy::required_check_state(Some("SKIPPED"), true, false, true);
+    assert(legacy@ == "MISSING"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn suite_identity_survives_changes_in_pagination() {
     proof { reveal_strlit("A"); reveal_strlit("B"); }
     let first = policy::suite_page_key(None, Some("A"), Some(true), None);
