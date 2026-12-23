@@ -3,6 +3,8 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use std::collections::HashSet;
+
 verus! {
 /// RFC 3986 unreserved bytes may pass through as path or query data.
 pub(crate) fn unreserved(byte: u8) -> (literal: bool)
@@ -13,6 +15,135 @@ pub(crate) fn unreserved(byte: u8) -> (literal: bool)
         || (b'a' <= byte && byte <= b'z') || byte == b'-' || byte == b'.'
         || byte == b'_' || byte == b'~'
 }
+
+/// Use the first present JSON field, including explicit null. None selects the row fingerprint.
+pub fn page_identity<T>(id: Option<T>, login: Option<T>, number: Option<T>) -> (key: Option<T>)
+    ensures key == if id.is_some() { id } else if login.is_some() { login } else { number },
+{
+    match id { Some(_) => id, None => match login { Some(_) => login, None => number } }
+}
+
+/// A counted endpoint must declare its total on every page, even when the list is empty.
+pub fn page_total(counted: bool, previous: Option<u64>, reported: Option<u64>)
+    -> (out: std::result::Result<Option<u64>, ()>)
+    ensures out == if !counted { Ok::<Option<u64>, ()>(None) }
+        else if reported.is_none() || (previous.is_some() && previous != reported) {
+            Err::<Option<u64>, ()>(())
+        } else { Ok::<Option<u64>, ()>(reported) },
+{
+    if !counted { return Ok(None); }
+    match reported {
+        Some(n) => match previous {
+            Some(old_total) if old_total != n => Err(()),
+            _ => Ok(Some(n)),
+        },
+        None => Err(()),
+    }
+}
+
+fn record_key(seen: &mut HashSet<String>, key: String) -> (fresh: bool)
+    requires vstd::std_specs::hash::hash_set_inv(old(seen)),
+    ensures
+        vstd::std_specs::hash::hash_set_inv(final(seen)),
+        final(seen).deep_view() == old(seen).deep_view().insert(key@),
+        fresh == !old(seen).deep_view().contains(key@),
+{
+    proof {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        assert(vstd::laws_eq::obeys_deep_eq::<String>());
+    }
+    seen.insert(key)
+}
+
+#[verifier::prophetic]
+spec fn page_prefix<F: Fn(usize) -> String>(before: Set<Seq<char>>, after: Set<Seq<char>>,
+    key: F, prefix: Seq<Seq<char>>) -> bool
+{
+    &&& prefix.no_duplicates()
+    &&& forall|i: int| 0 <= i < prefix.len() ==> {
+        &&& !before.contains(#[trigger] prefix[i])
+        &&& exists|k: String| #[trigger] key.ensures((i as usize,), k) && k@ == prefix[i]
+    }
+    &&& after == before.union(prefix.to_set())
+}
+
+/// Accept exactly a fresh prefix. On failure the very next key repeats a key
+/// in that prefix or in a previous page, and no later key is added.
+fn page_keys<F: Fn(usize) -> String>(seen: &mut HashSet<String>, len: usize, key: F)
+    -> (out: std::result::Result<(), ()>)
+    requires
+        vstd::std_specs::hash::hash_set_inv(old(seen)),
+        forall|i: usize| i < len ==> key.requires((i,)),
+    ensures
+        vstd::std_specs::hash::hash_set_inv(final(seen)),
+        exists|p: Seq<Seq<char>>| {
+            &&& #[trigger] page_prefix(old(seen).deep_view(), final(seen).deep_view(), key, p)
+            &&& if out.is_ok() { p.len() == len } else {
+                p.len() < len && exists|k: String|
+                    #[trigger] key.ensures((p.len() as usize,), k) && final(seen).deep_view().contains(k@)
+            }
+        },
+{
+    let mut i = 0;
+    let ghost mut prefix = Seq::<Seq<char>>::empty();
+    let ghost before = seen.deep_view();
+    proof {
+        prefix.to_set_ensures();
+        assert(before.union(prefix.to_set()) =~= before);
+    }
+    while i < len
+        invariant
+            i <= len, prefix.len() == i,
+            before == old(seen).deep_view(),
+            forall|j: usize| j < len ==> key.requires((j,)),
+            vstd::std_specs::hash::hash_set_inv(seen),
+            page_prefix(before, seen.deep_view(), key, prefix),
+        decreases len - i,
+    {
+        let k = key(i);
+        assert(key.ensures((i,), k));
+        let ghost s = k@;
+        let ghost prior = seen.deep_view();
+        if !record_key(seen, k) {
+            assert(seen.deep_view() =~= prior);
+            assert(prefix.len() < len);
+            assert(key.ensures((prefix.len() as usize,), k));
+            assert(seen.deep_view().contains(k@));
+            assert(exists|x: String| #[trigger] key.ensures((prefix.len() as usize,), x) && seen.deep_view().contains(x@));
+            assert(page_prefix(old(seen).deep_view(), seen.deep_view(), key, prefix));
+            return Err(());
+        }
+        proof {
+            prefix.to_set_ensures();
+            assert(!prefix.contains(s));
+            prefix.lemma_push_to_set_commute(s);
+            assert(prefix.push(s).to_set() =~= prefix.to_set().insert(s));
+            assert(prefix.push(s).no_duplicates());
+            let next = prefix.push(s);
+            assert forall|j: int| 0 <= j < next.len() implies {
+                &&& !before.contains(#[trigger] next[j])
+                &&& exists|x: String| #[trigger] key.ensures((j as usize,), x) && x@ == next[j]
+            } by {
+                if j == i {
+                    assert(key.ensures((j as usize,), k));
+                    assert(k@ == next[j]);
+                } else {
+                    assert(next[j] == prefix[j]);
+                }
+            }
+            assert(seen.deep_view() =~= before.union(next.to_set()));
+            assert(page_prefix(before, seen.deep_view(), key, next));
+            prefix = next;
+        }
+        i += 1;
+    }
+    assert(page_prefix(before, seen.deep_view(), key, prefix));
+    Ok(())
+}
+
+fn is_short_page(received: usize) -> (short: bool)
+    ensures short == (received < 100),
+{ received < 100 }
 
 /// Distinguish a complete page from overrun and short-page truncation.
 pub fn queue_page_state(length: u64, count: Option<u64>, short: bool) -> (state: (bool,bool,bool))
@@ -37,12 +168,7 @@ use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
 #[cfg(not(verus_keep_ghost))]
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    env,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{collections::BTreeMap, env, path::PathBuf, time::Duration};
 #[cfg(not(verus_keep_ghost))]
 use uuid::Uuid;
 
@@ -167,7 +293,7 @@ impl GitHub {
             )
         })
     }
-    // verus-boundary 4e679e32440967477c811f326bad41fc33c13d072519cd592f1865e7c40ddac3 Fetch numbered GitHub pages and apply queue_page_state to their sizes.
+    // verus-boundary b3dacc5ebe0a7ded96bbc2c9f00672a05d8b2ef4d234d41e76c441fb748b4d83 Decode GitHub lists and project JSON keys for page_total, page_keys and queue_page_state.
     pub fn pages(
         &self,
         path: &str,
@@ -175,7 +301,7 @@ impl GitHub {
         params: &[(&str, &str)],
     ) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::new();
         let mut expected = None;
         for page in 1u64.. {
             let mut query = params
@@ -194,33 +320,30 @@ impl GitHub {
                         format!("Expected a list from {path}"),
                     )
                 })?;
-            if key.is_some() {
-                let total = data["total_count"]
-                    .as_u64()
-                    .filter(|count| expected.is_none_or(|last| last == *count))
-                    .ok_or_else(|| {
-                        Error::new(
-                            "pagination_changed",
-                            format!("List count missing or changed: {path}; retry scan"),
-                        )
-                    })?;
-                expected = Some(total);
-            }
-            for row in batch {
-                let key = ["id", "login", "number"]
-                    .iter()
-                    .find_map(|k| row.get(k).cloned())
-                    .unwrap_or_else(|| Value::String(fingerprint(row)));
-                if !seen.insert(key.to_string()) {
-                    return Err(Error::new(
+            expected = page_total(key.is_some(), expected, data["total_count"].as_u64()).map_err(
+                |()| {
+                    Error::new(
                         "pagination_changed",
-                        format!("Duplicate item while paginating {path}; retry scan"),
-                    ));
-                }
-            }
+                        format!("List count missing or changed: {path}; retry scan"),
+                    )
+                },
+            )?;
+            page_keys(&mut seen, batch.len(), |i| {
+                let row = &batch[i];
+                page_identity(row.get("id"), row.get("login"), row.get("number")).map_or_else(
+                    || Value::String(fingerprint(row)).to_string(),
+                    Value::to_string,
+                )
+            })
+            .map_err(|()| {
+                Error::new(
+                    "pagination_changed",
+                    format!("Duplicate item while paginating {path}; retry scan"),
+                )
+            })?;
             rows.extend_from_slice(batch);
             let (grew, incomplete, complete) =
-                queue_page_state(rows.len() as u64, expected, batch.len() < 100);
+                queue_page_state(rows.len() as u64, expected, is_short_page(batch.len()));
             if grew {
                 return Err(Error::new(
                     "pagination_changed",

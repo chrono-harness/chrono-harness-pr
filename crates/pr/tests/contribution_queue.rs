@@ -32,6 +32,31 @@ fn contribution_queue_requires_refreshed_identity_and_bound_evidence() {
     let (_, _, exact) = policy::queue_page_state(100, Some(100), false);
     assert(exact);
 }
+
+/// The same non-short page cannot erase an earlier count, and a present
+/// ID takes priority over the other available identities.
+#[cfg(verus_keep_ghost)]
+fn page_totals_and_identity_priority() {
+    let first = policy::page_total(true, None, Some(0));
+    assert(first == Ok::<Option<u64>, ()>(Some(0)));
+    let same = policy::page_total(true, Some(201), Some(201));
+    assert(same == Ok::<Option<u64>, ()>(Some(201)));
+    let changed = policy::page_total(true, Some(202), Some(201));
+    assert(changed.is_err());
+    let absent = policy::page_total(true, Some(201), None);
+    assert(absent.is_err());
+    let plain = policy::page_total(false, None, None);
+    assert(plain == Ok::<Option<u64>, ()>(None));
+    let id = policy::page_identity(Some(1u64), Some(2), Some(3));
+    assert(id == Some(1));
+    let login = policy::page_identity(None, Some(2u64), Some(3));
+    assert(login == Some(2));
+    let number = policy::page_identity(None, None, Some(3u64));
+    assert(number == Some(3));
+    let fallback = policy::page_identity::<u64>(None, None, None);
+    assert(fallback.is_none());
+}
+
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
@@ -51,10 +76,7 @@ fn fixture() -> Value {
 }
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value, Vec<String>) {
-    let tmp = tempdir().unwrap();
     let data = fixture();
-    let source = Path::new(env!("CARGO_BIN_EXE_chrono-pr-test-gh"));
-    symlink(source, tmp.path().join("gh")).unwrap();
     let pulls = format!("{ROOT}/pulls");
     let pr = format!("{pulls}/7");
     let issues = format!("{ROOT}/issues");
@@ -88,6 +110,14 @@ fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value,
         changes(path, count, &mut value);
         steps.push(json!({"prefix":["api","--hostname"],"stdout":value.to_string()}));
     }
+    replay(&paths, steps, focused)
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+fn replay(paths: &[&str], steps: Vec<Value>, focused: bool) -> (i32, Value, Vec<String>) {
+    let tmp = tempdir().unwrap();
+    let source = Path::new(env!("CARGO_BIN_EXE_chrono-pr-test-gh"));
+    symlink(source, tmp.path().join("gh")).unwrap();
     fs::write(
         tmp.path().join("steps.json"),
         serde_json::to_vec(&steps).unwrap(),
@@ -102,19 +132,34 @@ fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value,
         command.args(["--pr", "7"]);
     }
     let result = command.output().unwrap();
+    assert!(result.stderr.is_empty(), "{result:?}");
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     let mut nonces = BTreeSet::new();
     let calls = fs::read_to_string(tmp.path().join("calls.jsonl"))
         .unwrap()
         .lines()
-        .map(|line| {
+        .enumerate()
+        .map(|(i, line)| {
             let call: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(call["stdin"], "");
             let argv = call["args"].as_array().unwrap();
             assert_eq!(
-                &argv[..5],
-                &json!(["api", "--hostname", "github.com", "--method", "GET"])
-                    .as_array()
-                    .unwrap()[..]
+                &argv[..argv.len() - 1],
+                &json!([
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "--method",
+                    "GET",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-H",
+                    "X-GitHub-Api-Version: 2022-11-28",
+                    "-H",
+                    "Cache-Control: no-cache"
+                ])
+                .as_array()
+                .unwrap()[..]
             );
             let (path, query) = argv
                 .last()
@@ -128,10 +173,17 @@ fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value,
                 .find_map(|p| p.strip_prefix("_cq_observation="))
                 .unwrap();
             assert!(nonce.len() == 32 && nonces.insert(nonce.to_owned()));
+            if path.ends_with("/check-runs") {
+                let page = 1 + paths[..i].iter().rev().take_while(|p| **p == path).count();
+                assert_eq!(
+                    query,
+                    format!("filter=all&per_page=100&page={page}&_cq_observation={nonce}")
+                );
+            }
             path.to_string()
         })
         .collect::<Vec<_>>();
-    assert_eq!(calls, paths);
+    assert_eq!(calls.as_slice(), paths);
     (result.status.code().unwrap(), report, calls)
 }
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
@@ -182,4 +234,67 @@ fn changed_owner_roster_discards_completed_classifications() {
     assert_eq!(v["error"]["code"], "owner_snapshot_changed");
     assert_eq!(v["prs"], json!({"ready":[],"waiting":[]}));
     assert_eq!(v["issues"]["triage"], json!([]));
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn counted_pages_stop_at_the_first_invalid_observation() {
+    let data = fixture();
+    let checks = format!("{ROOT}/commits/{}/check-runs", "a".repeat(40));
+    let pulls = format!("{ROOT}/pulls/7");
+    let protection = format!("{ROOT}/branches/dev/protection");
+    let rules = format!("{ROOT}/rules/branches/dev");
+    let paths = [
+        "/user",
+        "/user/memberships/orgs/the-omega-institute",
+        "/orgs/the-omega-institute/members",
+        ROOT,
+        &pulls,
+        &protection,
+        &rules,
+        &checks,
+        &checks,
+    ];
+    let first: Vec<_> = (0..100)
+        .map(|id| json!({"id":id, "login":"same"}))
+        .collect();
+    // Page two repeats ID 0 under another login and also overruns the first count.
+    let repeated = json!([{"id":0,"login":"other"},{"id":100}]);
+    for (last, reason) in [
+        (
+            json!({"check_runs":repeated}),
+            "List count missing or changed: ",
+        ),
+        (
+            json!({"check_runs":repeated,"total_count":102}),
+            "List count missing or changed: ",
+        ),
+        (
+            json!({"check_runs":repeated,"total_count":101}),
+            "Duplicate item while paginating ",
+        ),
+        (
+            json!({"total_count":101,"check_runs":[{"id":null,"login":"x"},{"id":null,"login":"y"}]}),
+            "Duplicate item while paginating ",
+        ),
+    ] {
+        let mut steps: Vec<_> = paths[..7]
+            .iter()
+            .map(|path| json!({"prefix":["api","--hostname"],"stdout":data[*path].to_string()}))
+            .collect();
+        for response in [json!({"total_count":101,"check_runs":first}), last] {
+            steps.push(json!({"prefix":["api","--hostname"],"stdout":response.to_string()}));
+        }
+        let (code, report, _) = replay(&paths, steps, true);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["schema_version"], "contribution-queue.v1");
+        assert_eq!(
+            report["error"],
+            json!({"code":"pagination_changed",
+            "message":format!("{reason}{checks}; retry scan")})
+        );
+        assert_eq!(report["prs"], json!({"ready":[],"waiting":[]}));
+        assert_eq!(report["issues"]["triage"], json!([]));
+    }
 }

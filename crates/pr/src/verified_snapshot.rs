@@ -77,7 +77,7 @@ pub use client::contribution_queue::{
         select_check,
     },
     queue_refresh, queue_rejections,
-    transport::queue_page_state,
+    transport::{page_identity, page_total, queue_page_state},
 };
 
 /// Bind the standard UTF-8 and whitespace observations to the creation policy.
