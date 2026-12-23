@@ -3137,6 +3137,84 @@ fn app_credentials_are_command_scoped_and_helper_output_is_private() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn publication_failure_stops_before_conflict_output_or_protected_wait() {
+    for conflict in [false, true] {
+        let mut opened = snapshot();
+        if conflict {
+            opened["data"]["repository"]["pullRequest"]["mergeable"] = json!("CONFLICTING");
+        }
+        let host = Host::for_wait(vec![resolve(), list(json!([{"number":42}])), api(opened)]);
+        // Make the existing Rust sink fail when recording the write.
+        fs::create_dir(host.root.path().join("published-after")).unwrap();
+        let mut args = open_args();
+        args.push("--watch-receipt");
+        let output = host.wait_output(&args, b"");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(
+            output
+                .stderr
+                .starts_with(b"cannot publish opened PR number: ")
+        );
+        assert!(host.waits().is_empty());
+        assert_eq!(host.calls().len(), 3);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn observed_draft_with_allowed_conflict_reports_failure_after_number() {
+    let mut opened = snapshot();
+    let pr = &mut opened["data"]["repository"]["pullRequest"];
+    pr["isDraft"] = json!(true);
+    pr["mergeable"] = json!("CONFLICTING");
+    opened.pointer_mut(CONTEXT_NODES).unwrap()[0]["conclusion"] = json!("FAILURE");
+    let host = Host::for_wait(vec![resolve(), list(json!([{"number":42}])), api(opened)]);
+    let mut args = open_args();
+    args.extend(["--watch-receipt", "--allow-conflict"]);
+    assert_eq!(
+        host.receipt(&args, b""),
+        (
+            1,
+            format!(
+                "42\nPR_WATCH_RESULT pr=42 outcome=red check=chrono / collection state=FAILURE head_sha={HEAD}\n"
+            )
+        )
+    );
+    assert_eq!(host.calls().len(), 3);
+    assert!(host.waits().is_empty());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_text_does_not_override_a_nonzero_exit() {
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(snapshot()),
+        json!({"prefix":["pr","merge"], "stdin":"", "stdout":"auto-merge enabled",
+               "stderr":"disconnected", "exit":1}),
+    ]);
+    let mut args = open_args();
+    args.push("--auto-merge");
+    let (exit, result) = host.run(&args);
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(result["outcome"], "unknown");
+    assert_ne!(result["auto_merge_requested"], true);
+    assert_eq!(result["receipts"][3]["exit_code"], 1);
+    assert_eq!(
+        result["receipts"][3]["stdout_bytes"],
+        json!(b"auto-merge enabled")
+    );
+    assert_eq!(
+        result["receipts"][3]["stderr_bytes"],
+        json!(b"disconnected")
+    );
+    assert_eq!(host.calls().len(), 4);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn opening_publishes_the_number_before_waiting_for_bound_checks() {
     let name = "chrono / collection";
     for draft in [false, true] {
@@ -3918,6 +3996,26 @@ fn pr_wait_uses_one_run_then_rechecks_the_original_pr() {
     assert_eq!(lost["outcome"], "unknown");
     assert_eq!(lost["run"], run);
     assert_eq!(host.calls().len(), 3);
+
+    let host = Host::for_wait(vec![
+        api(pending()),
+        run_view(&run),
+        json!({"prefix":["run","watch"]}),
+        run_view(&done),
+        json!({"prefix":["api","graphql"],"exit":1,"stderr":"readback unavailable"}),
+    ]);
+    let (code, result) = host.watch(&args, b"");
+    assert_eq!(code, 2);
+    assert_eq!(result["run"], done);
+    assert_eq!(result["outcome"], "unknown");
+    assert_eq!(
+        result["receipts"][4]["stderr_bytes"],
+        json!(b"readback unavailable")
+    );
+    let calls = host.calls();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[4], calls[0]);
+    assert!(host.waits().is_empty());
 
     done["url"] = run["url"].clone();
     done["conclusion"] = json!("failure");

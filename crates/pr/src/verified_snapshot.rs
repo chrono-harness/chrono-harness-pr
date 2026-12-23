@@ -42,7 +42,7 @@ pub use client::{record_pr_observation, snapshot::pull_request_merged};
 
 #[cfg(verus_keep_ghost)]
 #[path = "gh_process.rs"]
-mod gh_process;
+pub(crate) mod gh_process;
 #[cfg(verus_keep_ghost)]
 #[path = "notification.rs"]
 mod watch_timer;
@@ -1291,4 +1291,141 @@ pub fn finish_watch_mode(until_terminal: bool, outcome: &str, base_changed: bool
     if until_terminal { !wait_for_pr(outcome) } else { base_changed || progress }
 }
 
+pub enum ClientAction { MergeWatch, RunWatch, Open, Snapshot(bool) }
+
+pub(crate) fn client_action(command: &str) -> (action: ClientAction)
+    ensures action == if command@ == "pr-merge-watch"@ { ClientAction::MergeWatch }
+        else if command@ == "run-watch"@ { ClientAction::RunWatch }
+        else if command@ == "pr-open"@ { ClientAction::Open }
+        else { ClientAction::Snapshot(command@ == "pr-status"@) },
+{
+    if same_text(command, "pr-merge-watch") { ClientAction::MergeWatch }
+    else if same_text(command, "run-watch") { ClientAction::RunWatch }
+    else if same_text(command, "pr-open") { ClientAction::Open }
+    else { ClientAction::Snapshot(same_text(command, "pr-status")) }
+}
+
+/// True selects the timed loop. A selected run instead wakes exactly one PR
+/// readback. Propagate a failure from either command with its updated client.
+pub(crate) fn begin_wait<S, W, R>(
+    state: S, status_only: bool, outcome: &str, legacy: bool, has_run: bool, wait: W, read: R,
+) -> (out: (S, Result<bool, String>))
+    where W: FnOnce(S) -> (S, Result<(), String>),
+          R: FnOnce(S) -> (S, Result<(), String>),
+    requires wait.requires((state,)), forall|s: S| read.requires((s,)),
+    ensures if status_only || !(outcome@ == "pending"@ || (legacy && outcome@ == "stale"@)) {
+        out == (state, Ok::<bool, String>(false))
+    } else if !has_run {
+        out == (state, Ok::<bool, String>(true))
+    } else {
+        exists|wake: (S, Result<(), String>)| #[trigger] wait.ensures((state,), wake) &&
+            match wake.1 {
+                Err(e) => out == (wake.0, Err::<bool, String>(e)),
+                Ok(()) => exists|last: (S, Result<(), String>)|
+                    #[trigger] read.ensures((wake.0,), last) &&
+                    out.0 == last.0 && out.1 == match last.1 {
+                        Err(e) => Err::<bool, String>(e),
+                        Ok(()) => Ok::<bool, String>(false),
+                    },
+            }
+    },
+{
+    if status_only || !wait_for_pr(receipt_wait_outcome(outcome, legacy)) {
+        return (state, Ok(false));
+    }
+    if !has_run { return (state, Ok(true)); }
+    let ghost start = state;
+    let (state, wake) = wait(state);
+    assert(wait.ensures((start,), (state, wake)));
+    if let Err(e) = wake { return (state, Err(e)); }
+    let ghost next = state;
+    let (state, result) = read(state);
+    assert(read.ensures((next,), (state, result)));
+    match result {
+        Err(e) => (state, Err(e)),
+        Ok(()) => (state, Ok(false)),
+    }
+}
+
+pub enum Readback { Continue, Return, Changed }
+
+/// Only a progress subscriber may replace the observed outcome with "changed".
+pub(crate) fn after_readback(
+    terminal: bool, protected: bool, legacy: bool, outcome: &str, base_changed: bool,
+    checks_changed: bool, before: &str, after: &str,
+) -> (step: Readback)
+    ensures step == if terminal || protected {
+        if outcome@ == "pending"@ || (legacy && outcome@ == "stale"@) {
+            Readback::Continue
+        } else { Readback::Return }
+    } else if base_changed { Readback::Changed }
+    else if outcome@ != "pending"@ || checks_changed || before@ != after@ { Readback::Return }
+    else { Readback::Continue },
+{
+    let progress = finish_pr_wait(outcome, checks_changed, before, after);
+    let done = finish_watch_mode(terminal || protected, receipt_wait_outcome(outcome, legacy),
+        base_changed, progress);
+    if !done { Readback::Continue }
+    else if base_changed && !(terminal || protected) { Readback::Changed }
+    else { Readback::Return }
+}
+
+
+/// Publish only an accepted open result, including a red observation. The
+/// caller keeps the original JSON and error on any failed execution.
+pub(crate) fn should_publish(requested: bool, outcome: &str) -> (yes: bool)
+    ensures yes == (requested && (outcome@ == "opened"@ || outcome@ == "existing"@
+        || outcome@ == "conflict"@ || outcome@ == "failed"@ || outcome@ == "pending"@)),
+{
+    requested && (opened_or_existing(outcome) || same_text(outcome, "conflict")
+        || same_text(outcome, "failed") || same_text(outcome, "pending"))
+}
+
+pub enum Published { Conflict, Draft(bool), Watch }
+
+/// A failed write takes precedence over any draft, conflict or wait result.
+pub(crate) fn publish_opened<E, P: FnOnce(u64) -> Result<(), E>>(
+    number: u64, outcome: &str, requested_draft: bool, observed_draft: bool, publish: P,
+) -> (result: Result<Published, E>)
+    requires publish.requires((number,)),
+    ensures exists|written: Result<(), E>| #[trigger] publish.ensures((number,), written)
+        && match written {
+            Err(error) => result == Err::<Published, E>(error),
+            Ok(()) => result == Ok::<Published, E>(
+                if outcome@ == "conflict"@ { Published::Conflict }
+                else if requested_draft || observed_draft { Published::Draft(outcome@ == "failed"@) }
+                else { Published::Watch }),
+        },
+{
+    let written = publish(number);
+    assert(publish.ensures((number,), written));
+    match written {
+        Err(error) => Err(error),
+        Ok(()) => if same_text(outcome, "conflict") { Ok(Published::Conflict) }
+            else if requested_draft || observed_draft {
+                Ok(Published::Draft(same_text(outcome, "failed")))
+            } else { Ok(Published::Watch) },
+    }
+}
+
+/// Use the earliest failure in the caller's ordered, mode-adjusted check list.
+pub(crate) fn first_failed_check(states: &[&str]) -> (index: Option<usize>)
+    ensures match index {
+        Some(i) => i < states.len() && check_class_spec(states@[i as int]@) == CheckClass::Failed
+            && forall|j: int| 0 <= j < i ==> check_class_spec((#[trigger] states@[j])@) != CheckClass::Failed,
+        None => forall|j: int| 0 <= j < states.len() ==>
+            check_class_spec((#[trigger] states@[j])@) != CheckClass::Failed,
+    },
+{
+    let mut i = 0;
+    while i < states.len()
+        invariant i <= states.len(),
+            forall|j: int| 0 <= j < i ==> check_class_spec((#[trigger] states@[j])@) != CheckClass::Failed,
+        decreases states.len() - i,
+    {
+        if matches!(classify_check(states[i]), CheckClass::Failed) { return Some(i); }
+        i += 1;
+    }
+    None
+}
 }
