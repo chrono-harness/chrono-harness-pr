@@ -667,6 +667,78 @@ fn local_reminder_opens_only_the_authorized_store(head: &str) {
 
 
 #[cfg(verus_keep_ghost)]
+fn configuration_overrides_and_deadlines_follow_the_command() {
+    use policy::{ClientAction, ConfigSource, config_source, client_settings, client_budget, request_limits};
+    let missing = || -> (absent: bool) ensures absent, { true };
+    expect_snapshot_true(matches!(config_source(false, &ClientAction::Open, false, missing), ConfigSource::Reject));
+    expect_snapshot_true(matches!(config_source(true, &ClientAction::Open, true, missing), ConfigSource::Read));
+    expect_snapshot_true(matches!(config_source(true, &ClientAction::Open, false, missing), ConfigSource::Initialize));
+    expect_snapshot_true(matches!(config_source(true, &ClientAction::RunWatch, false, missing), ConfigSource::Read));
+    let status = client_settings(&ClientAction::Snapshot(true), None);
+    assert(status.host && status.bind_base && !status.overrides && !status.waiting);
+    let merge = client_settings(&ClientAction::MergeWatch, Some(false));
+    assert(!merge.host && !merge.bind_base && merge.overrides && merge.waiting);
+    let open = client_settings(&ClientAction::Open, Some(true));
+    assert(open.host && open.bind_base && open.overrides && !open.waiting);
+    let watch = client_settings(&ClientAction::Snapshot(false), None);
+    assert(watch.overrides && watch.waiting && watch.bind_base);
+    expect_snapshot_true(client_budget(status.waiting, 23, 3) == 12);
+    expect_snapshot_true(client_budget(merge.waiting, 23, 3) == 23);
+    let both = request_limits(5, 7, Err(1u8), Err(2u8));
+    assert(both == Err::<(u64,u64),&str>("invalid watch timeout"));
+    let selected = request_limits::<u8>(5, 7, Ok(None), Ok(Some(11)));
+    assert(selected == Ok::<(u64,u64),&str>((5,11)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn one_byte_probe_distinguishes_a_full_file_from_a_truncated_prefix() {
+    use policy::{bounded_file, host_path};
+    let read = |n: u64| -> (r:Result<Vec<u8>,u8>)
+        ensures n == 3 ==> (r matches Ok(v) && v.len() == 3),
+    { Ok(vec![0u8, 1u8, 2u8]) };
+    let too_long = bounded_file(2, read, 9u8);
+    assert(too_long == Err::<Vec<u8>,u8>(9));
+    let bad = |_: u64| -> (r:Result<Vec<u8>,u8>) ensures r == Err::<Vec<u8>,u8>(7), { Err(7) };
+    let failed = bounded_file(2, bad, 9u8);
+    assert(failed == Err::<Vec<u8>,u8>(7));
+    let path = host_path(Err(7u8), 9u8);
+    assert(path == Err::<(),u8>(7));
+    let redirected = host_path(Ok(false), 9u8);
+    assert(redirected == Err::<(),u8>(9));
+}
+
+#[cfg(verus_keep_ghost)]
+fn helper_precedence_and_rejection_use_the_observed_reply() {
+    use policy::{credentials, Credentials, helper_success, graphic_token};
+    expect_snapshot_true(matches!(credentials::<u8>(None, true, true), Credentials::Inherit));
+    expect_snapshot_true(matches!(credentials(Some(1u8), false, false), Credentials::Local));
+    let create = credentials(Some(2u8), true, true);
+    assert(create == Credentials::Refresh(2u8, "GH_TOKEN"));
+    let query = credentials(Some(3u8), false, true);
+    assert(query == Credentials::Refresh(3u8, "GITHUB_TOKEN"));
+    expect_snapshot_true(!helper_success(None, false, false));
+    expect_snapshot_true(!helper_success(Some(0), false, true));
+    expect_snapshot_true(!helper_success(Some(0), true, false));
+    expect_snapshot_true(helper_success(Some(0), false, false));
+    expect_snapshot_true(graphic_token(&[33,126]));
+    expect_snapshot_true(!graphic_token(&[33,127]));
+    expect_snapshot_true(!graphic_token(&[32,126]));
+    expect_snapshot_true(!graphic_token(&[]));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_message_separator_does_not_consume_any_part_of_the_body() {
+    use policy::body_start;
+    let pair: &[u8] = &[13,10,13,10];
+    expect_snapshot_true(matches!(body_start(true, pair, false, false), Ok(2)));
+    expect_snapshot_true(matches!(body_start(false, pair, false, false), Ok(0)));
+    expect_snapshot_true(matches!(body_start(true, &[10,10], false, false), Ok(1)));
+    expect_snapshot_true(matches!(body_start(true, &[13], false, false), Ok(0)));
+    expect_snapshot_true(body_start(true, &[], true, false).is_err());
+    expect_snapshot_true(body_start(false, &[], false, true).is_err());
+}
+
+#[cfg(verus_keep_ghost)]
 fn verifier_and_mock_exit_before_ordinary_commands() {
     use publication::offline;
     let check = || -> (r: Result<(),u8>) ensures r == Err::<(),u8>(7), { Err(7) };

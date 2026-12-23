@@ -90,34 +90,36 @@ struct WorktreeOriginConfig {
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
-    // verus-boundary 592c7f7950350de2915d8a23d21c23901d4f0074e61efa1375e4ec12654e6b81 Decode host strings and sets for valid_config and config_limits.
+    // verus-boundary 25177ce85fd28ad03a6f84ec5f529d3ec4571a62f8d6fb2f1cc3dee3be64c86e Decode strings and check names for validate_host, valid_config and config_limits.
     fn validate(&self) -> Result<(), String> {
-        if self.schema != "chrono-pr-config/v3" || !valid_repository(&self.repository) {
-            return Err("invalid config schema or owner/repository".into());
-        }
-        let tool = |s: &str| !s.is_empty() && !s.contains('\0');
-        if !verified_snapshot::valid_config(
-            branch(&self.base),
-            tool(&self.gh),
-            self.gh_app.as_deref().is_none_or(tool),
-            self.required_checks.len(),
-            self.required_checks
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            self.required_checks
-                .iter()
-                .all(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
-            verified_snapshot::config_limits(
-                self.api_timeout_seconds,
-                self.watch_timeout_seconds,
-                self.watch_interval_seconds,
-                self.output_limit_bytes,
-            ),
-        ) {
-            return Err("invalid PR config: branch, tool, checks or resource bounds".into());
-        }
-        Ok(())
+        verified_snapshot::validate_host(&self.schema, valid_repository(&self.repository), || {
+            let tool = |s: &str| !s.is_empty() && !s.contains('\0');
+            verified_snapshot::valid_config(
+                branch(&self.base),
+                tool(&self.gh),
+                self.gh_app.as_deref().is_none_or(tool),
+                self.required_checks.len(),
+                self.required_checks
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                self.required_checks.iter().all(|s| {
+                    verified_snapshot::protected_name(
+                        s,
+                        s.trim().is_empty(),
+                        s.chars().any(char::is_control),
+                    )
+                    .is_ok()
+                }),
+                verified_snapshot::config_limits(
+                    self.api_timeout_seconds,
+                    self.watch_timeout_seconds,
+                    self.watch_interval_seconds,
+                    self.output_limit_bytes,
+                ),
+            )
+        })
+        .map_err(str::to_owned)
     }
 }
 
@@ -326,18 +328,21 @@ fn branch(value: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 47dcd976683ce859bc1ce115f92c57a643305f2fce70b4956d2416f9b9e025c7 Read file bytes with a bounded OS reader.
+// verus-boundary d8075b756da6566ffe6e843078dab1a22c832d7d48fcd7548dabbe6d18d24d10 Open the file and return the bytes requested by bounded_file.
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let mut data = Vec::new();
-    fs::File::open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    if data.len() > limit {
-        return Err(format!("{} exceeds byte limit", path.display()));
-    }
-    Ok(data)
+    verified_snapshot::bounded_file(
+        limit,
+        |count| {
+            let mut data = Vec::new();
+            fs::File::open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .take(count)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            Ok(data)
+        },
+        format!("{} exceeds byte limit", path.display()),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -387,12 +392,14 @@ fn worktree_origin_line<'a>(bytes: &'a [u8], branch: &str) -> Result<&'a str, St
 const PR_CONFIG_LIMIT: usize = 1048576;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1eca5e1c9775ecaed6d24abb7ded140e386054858adb2d9b7e4de22e794eb737 Compare the supplied path to the filesystem canonical path.
+// verus-boundary cca739cf668b8d705cd37ed3ac05c80feba557b958416dd52d2402a660031a12 Report filesystem canonicalization and path equality to host_path.
 fn checked_host_path(path: &Path) -> Result<(), String> {
-    if fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))? != path {
-        return Err(format!("{} must not contain symlinks", path.display()));
-    }
-    Ok(())
+    verified_snapshot::host_path(
+        fs::canonicalize(path)
+            .map(|observed| observed == path)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        format!("{} must not contain symlinks", path.display()),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -719,7 +726,7 @@ struct Client<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Client<'a> {
-    // verus-boundary 7afda9992357cce979aefe8d31d9a278c115be4da8acc14b7cc13101350ca2ab Read and validate host config, process environment and clock budget.
+    // verus-boundary ae0f3d22320d471214895cace6e31dd182b570f88fe05a0e20e5bbca92498569 Apply config_source, client_settings and client_budget to OS paths, config and clock observations.
     fn new(args: &Args, result: Value, wait: &'a mut dyn FnMut(Duration)) -> Result<Self, String> {
         let root = fs::canonicalize(
             args.values
@@ -733,54 +740,52 @@ impl<'a> Client<'a> {
             .get("--config")
             .map(String::as_str)
             .unwrap_or(".chrono-harness/pr.json");
-        if !Path::new(config_path)
+        use verified_snapshot::ConfigSource;
+        let action = verified_snapshot::client_action(&args.command);
+        let normal = Path::new(config_path)
             .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err("config must be relative to the host".into());
-        }
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
         let path = root.join(config_path);
-        if args.command == "pr-open"
-            && !args.values.contains_key("--config")
-            && fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            initialize_pr_config(&root, &path)?;
+        match verified_snapshot::config_source(
+            normal,
+            &action,
+            args.values.contains_key("--config"),
+            || fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        ) {
+            ConfigSource::Reject => return Err("config must be relative to the host".into()),
+            ConfigSource::Initialize => initialize_pr_config(&root, &path)?,
+            ConfigSource::Read => {}
         }
         checked_host_path(&path)?;
         let config_bytes = read_bounded(&path, PR_CONFIG_LIMIT)?;
         let mut config: Config =
             serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
-        let host_repository = args
-            .values
-            .get("--repository")
-            .is_none_or(|repo| repo.eq_ignore_ascii_case(&config.repository));
-        if matches!(
-            args.command.as_str(),
-            "pr-open" | "pr-watch" | "pr-merge-watch"
-        ) {
-            if let Some(repository) = args.values.get("--repository") {
+        let requested = args.values.get("--repository");
+        let settings = verified_snapshot::client_settings(
+            &action,
+            requested.map(|repo| repo.eq_ignore_ascii_case(&config.repository)),
+        );
+        if settings.overrides {
+            if let Some(repository) = requested {
                 config.repository = repository.clone();
             }
-            if let Some(seconds) = args.values.get("--timeout-seconds") {
-                config.watch_timeout_seconds =
-                    seconds.parse().map_err(|_| "invalid watch timeout")?;
-            }
-            if let Some(seconds) = args.values.get("--api-timeout-seconds") {
-                config.api_timeout_seconds = seconds.parse().map_err(|_| "invalid API timeout")?;
-            }
+            let seconds = |key: &str| args.values.get(key).map(|s| s.parse::<u64>()).transpose();
+            (config.watch_timeout_seconds, config.api_timeout_seconds) =
+                verified_snapshot::request_limits(
+                    config.watch_timeout_seconds,
+                    config.api_timeout_seconds,
+                    seconds("--timeout-seconds"),
+                    seconds("--api-timeout-seconds"),
+                )?;
         }
         config.validate()?;
-        if let Some(interval) = args.interval_seconds {
-            config.watch_interval_seconds = Some(interval);
-        }
-        if matches!(args.command.as_str(), "pr-open" | "pr-status" | "pr-watch") {
-            let target = verified_snapshot::status_base(
+        config.watch_interval_seconds = args.interval_seconds.or(config.watch_interval_seconds);
+        if settings.bind_base {
+            let target = verified_snapshot::checked_target(
                 &config.base,
                 args.values.get("--base").map(String::as_str),
-            );
-            if !branch(target) {
-                return Err("invalid expected base branch".into());
-            }
+                branch,
+            )?;
             config.base = target.to_owned();
         }
         let mut env = BTreeMap::new();
@@ -810,19 +815,14 @@ impl<'a> Client<'a> {
         ]);
         let executable = which::which_in(&config.gh, env.get("PATH"), &root)
             .map_err(|e| format!("cannot resolve {}: {e}", config.gh))?;
-        let budget = Duration::from_secs(
-            if matches!(
-                args.command.as_str(),
-                "pr-watch" | "pr-merge-watch" | "run-watch"
-            ) {
-                config.watch_timeout_seconds
-            } else {
-                config.api_timeout_seconds.saturating_mul(4)
-            },
-        );
+        let budget = Duration::from_secs(verified_snapshot::client_budget(
+            settings.waiting,
+            config.watch_timeout_seconds,
+            config.api_timeout_seconds,
+        ));
         let mut client = Self {
             root,
-            host_repository,
+            host_repository: settings.host,
             config,
             executable: executable.to_str().ok_or("gh path must be UTF-8")?.into(),
             env,
@@ -838,22 +838,25 @@ impl<'a> Client<'a> {
         Ok(client)
     }
 
-    // verus-boundary 6b8705f0b9efbfc4ed3238e8ff38daa0613322e1d853b5d26e818a5bb677f8ab Fetch application credentials under refresh_app_token and the OS deadline.
+    // verus-boundary 0aa079a3b341ef64d1a7496c106c9a83ba36bbb545d433bebc17e355dba63037 Resolve the helper and project credentials, helper_success and graphic_token into the per-command environment.
     fn command_env(&self, creating: bool, deadline: Instant) -> BTreeMap<String, String> {
         let mut env = self.env.clone();
-        let Some(helper) = &self.config.gh_app else {
-            return env;
-        };
-        env.remove("GH_TOKEN");
+        use verified_snapshot::Credentials;
         let has_token = env.get("GITHUB_TOKEN").is_some_and(|s| !s.is_empty());
-        if !verified_snapshot::refresh_app_token(creating, has_token) {
+        let plan =
+            verified_snapshot::credentials(self.config.gh_app.as_deref(), creating, has_token);
+        if matches!(plan, Credentials::Inherit) {
             return env;
         }
+        env.remove("GH_TOKEN");
+        let Credentials::Refresh(helper, key) = plan else {
+            return env;
+        };
         let Ok(executable) = which::which_in(helper, env.get("PATH"), &self.root) else {
             return env;
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if gh_process::launch_window(remaining.as_nanos()).is_err() {
             return env;
         }
         // The helper's output is a credential. Its streams never enter a command receipt.
@@ -868,16 +871,17 @@ impl<'a> Client<'a> {
         ) else {
             return env;
         };
-        if secret.exit_code != Some(0) || secret.failure.is_some() || secret.signal.is_some() {
+        if !verified_snapshot::helper_success(
+            secret.exit_code,
+            secret.failure.is_some(),
+            secret.signal.is_some(),
+        ) {
             return env;
         }
         if let Ok(text) = std::str::from_utf8(&secret.stdout) {
             let token = text.trim_end_matches(['\n', '\r']);
-            if !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) {
-                env.insert(
-                    if creating { "GH_TOKEN" } else { "GITHUB_TOKEN" }.into(),
-                    token.into(),
-                );
+            if verified_snapshot::graphic_token(token.as_bytes()) {
+                env.insert(key.into(), token.into());
             }
         }
         env
@@ -1138,7 +1142,7 @@ impl<'a> Client<'a> {
         Ok(parsed)
     }
 
-    // verus-boundary c4d507d6f993fbd11dc6f2bf5b646747a66b86636487da88af2ca097c3277788 Read and split UTF-8 PR message files.
+    // verus-boundary 4fae70ff1336ca29eefbd8d02e0d62c17f53e8d5f47037a848dad7fa5b7654fd Decode UTF-8 and split the first line for body_start.
     fn open_message(&self, args: &Args) -> Result<(String, String), String> {
         let file = args.values.get("--message-file");
         let path = match file {
@@ -1147,18 +1151,24 @@ impl<'a> Client<'a> {
         };
         let bytes = read_bounded(&self.root.join(path), self.config.output_limit_bytes)?;
         let text = String::from_utf8(bytes).map_err(|_| "PR message must be UTF-8")?;
-        let (title, body) = if file.is_some() {
+        let (title, rest) = if file.is_some() {
             let (line, rest) = text.split_once('\n').unwrap_or((&text, ""));
-            (
-                line.strip_suffix('\r').unwrap_or(line).to_owned(),
-                rest.strip_prefix('\n').unwrap_or(rest).to_owned(),
-            )
+            (line.strip_suffix('\r').unwrap_or(line), rest)
         } else {
-            (args.get("--title")?.to_owned(), text)
+            (args.get("--title")?, text.as_str())
         };
-        if title.trim().is_empty() || title.chars().any(char::is_control) {
-            return Err("invalid PR title".into());
-        }
+        let start = verified_snapshot::body_start(
+            file.is_some(),
+            rest.as_bytes(),
+            title.trim().is_empty(),
+            title.chars().any(char::is_control),
+        )?;
+        let title = title.to_owned();
+        let body = if file.is_some() {
+            rest[start..].to_owned()
+        } else {
+            text
+        };
         Ok((title, body))
     }
 
