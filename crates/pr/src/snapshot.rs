@@ -1,5 +1,5 @@
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_snapshot::{self, CheckClass, CheckContext, CheckRunState};
+use crate::verified_snapshot::{self, CheckClass, CheckContext, CheckRunState, LatestCheck};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -241,7 +241,7 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 727ea0a8245e81d9dd4f66a72fec7f6bb5e84aa02b0d7e90fc7eaf8edc4d036c Bind suite observations and cached JSON equality to suite_page_key, then check latest membership and fold required checks.
+// verus-boundary 7921973b08836d86d35158e5c7d3914e9d7e152234439d5c0b72e00cf6da568c Project JSON, page cache and name indexes into suite_page_key, latest_check and required_check_state before folding checks.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -256,7 +256,6 @@ pub(crate) fn evaluate_checks(
 ) -> Result<(), String> {
     let observed = result.head.as_str();
     let state = result.state.as_str();
-    let allow_empty_latest = protected && verified_snapshot::pull_request_open(state);
     if verified_snapshot::observed_head_is_stale(observed, head) {
         result.outcome = "stale";
         return Ok(());
@@ -333,7 +332,7 @@ pub(crate) fn evaluate_checks(
                     }
                     let name = field(node, "/name")?;
                     let status = field(node, "/status")?;
-                    let state = match verified_snapshot::check_run_state(
+                    let run_state = match verified_snapshot::check_run_state(
                         status,
                         node.get("conclusion").is_some_and(Value::is_null),
                     ) {
@@ -417,32 +416,29 @@ pub(crate) fn evaluate_checks(
                         latest_ids.insert(latest_id);
                     }
                     let latest_ids: Vec<_> = latest_ids.into_iter().collect();
-                    let empty = !verified_snapshot::nonempty_latest_ids(&latest_ids);
-                    if empty {
-                        if !allow_empty_latest {
-                            return Err("empty latest check set".into());
-                        }
-                        if latest["totalCount"].as_u64() != Some(0)
-                            || !latest
-                                .pointer("/pageInfo/endCursor")
-                                .is_some_and(Value::is_null)
-                        {
-                            return Err("incomplete empty latest check page".into());
-                        }
-                    }
+                    let selection = verified_snapshot::latest_check(
+                        &latest_ids,
+                        id,
+                        protected,
+                        state,
+                        latest["totalCount"].as_u64(),
+                        latest
+                            .pointer("/pageInfo/endCursor")
+                            .is_some_and(Value::is_null),
+                    )?;
                     suites_by_check.insert(id, suite_id);
                     if let Some((_, previous)) = previous {
                         if !verified_snapshot::canonical_set_equal(previous, &latest_ids) {
                             return Err("inconsistent latest check set".into());
                         }
                     }
-                    let latest = verified_snapshot::contains_check_id(&latest_ids, id);
                     suites.entry(suite_id).or_insert((key, latest_ids));
-                    if !latest && !empty {
-                        continue;
+                    match selection {
+                        LatestCheck::Superseded => continue,
+                        LatestCheck::Unresolved => empty_suite = true,
+                        LatestCheck::Current => {}
                     }
-                    empty_suite = empty;
-                    (name, state)
+                    (name, run_state)
                 }
                 CheckContext::Status => {
                     if !verified_snapshot::same_text(field(node, "/commit/oid")?, head) {
@@ -504,22 +500,14 @@ pub(crate) fn evaluate_checks(
         }
     }
     result.empty_latest = !empty_names.is_empty();
-    if result.empty_latest {
-        // An unresolved suite prevents green, but cannot erase an independent failure.
-        current.retain(|name, state| {
-            !empty_names.contains(name)
-                && matches!(
-                    verified_snapshot::classify_check(verified_snapshot::receipt_state(
-                        state,
-                        legacy_receipt
-                    )),
-                    CheckClass::Failed
-                )
-        });
-    }
     let mut states = Vec::with_capacity(required.len());
     for name in required {
-        let state = verified_snapshot::missing_check_state(current.get(name.as_str()).copied());
+        let state = verified_snapshot::required_check_state(
+            current.get(name.as_str()).copied(),
+            result.empty_latest,
+            empty_names.contains(name.as_str()),
+            legacy_receipt,
+        );
         if let CheckClass::Unknown = verified_snapshot::classify_check(state) {
             return Err(format!("unknown check conclusion {state}"));
         }

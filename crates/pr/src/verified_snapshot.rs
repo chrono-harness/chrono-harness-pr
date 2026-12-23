@@ -1716,6 +1716,33 @@ pub fn contains_check_id(ids: &[u64], id: u64) -> (present: bool)
     false
 }
 
+pub(crate) enum LatestCheck { Current, Superseded, Unresolved }
+
+/// Called after page completeness and ID validation. Only a protected open PR
+/// can wait for a fully described empty suite.
+pub(crate) fn latest_check(
+    ids: &[u64], id: u64, protected: bool, state: &str, total: Option<u64>, null_cursor: bool,
+) -> (result: Result<LatestCheck, &'static str>)
+    ensures result == if ids@.len() > 0 {
+        if exists|i: int| 0 <= i < ids@.len() && (#[trigger] ids@[i]) == id {
+            Ok(LatestCheck::Current)
+        } else { Ok(LatestCheck::Superseded) }
+    } else if !protected || state@ != "OPEN"@ { Err("empty latest check set") }
+    else if total != Some(0u64) || !null_cursor { Err("incomplete empty latest check page") }
+    else { Ok(LatestCheck::Unresolved) },
+{
+    if nonempty_latest_ids(ids) {
+        if contains_check_id(ids, id) { Ok(LatestCheck::Current) }
+        else { Ok(LatestCheck::Superseded) }
+    } else if !protected || !pull_request_open(state) {
+        Err("empty latest check set")
+    } else if !matches!(total, Some(0)) || !null_cursor {
+        Err("incomplete empty latest check page")
+    } else {
+        Ok(LatestCheck::Unresolved)
+    }
+}
+
 pub fn latest_members_belong(suite: u64, observed_suites: &[Option<u64>]) -> (complete: bool)
     ensures complete == (forall|i: int| 0 <= i < observed_suites@.len()
         ==> (#[trigger] observed_suites@[i]) == Some(suite)),
@@ -1752,12 +1779,36 @@ pub fn missing_check_state(observed: Option<&str>) -> (state: &str)
     match observed { Some(state) => state, None => "MISSING" }
 }
 
+pub open spec fn receipt_state_spec(state: Seq<char>, legacy: bool) -> Seq<char> {
+    if legacy && (state == "NEUTRAL"@ || state == "SKIPPED"@) { "SUCCESS"@ } else { state }
+}
+
 /// The legacy consumer accepts GitHub's two non-failing completed check conclusions.
 pub fn receipt_state(state: &str, legacy: bool) -> (effective: &str)
-    ensures effective@ == (if legacy && (state@ == "NEUTRAL"@ || state@ == "SKIPPED"@)
-        { "SUCCESS"@ } else { state@ }),
+    ensures effective@ == receipt_state_spec(state@, legacy),
 {
     if legacy && (same_text(state, "NEUTRAL") || same_text(state, "SKIPPED")) { "SUCCESS" } else { state }
+}
+
+/// An unresolved suite prevents green. Keep the raw conclusion of a failure
+/// only when its name is independent and the selected policy considers it red.
+pub(crate) fn required_check_state(
+    observed: Option<&str>, any_empty: bool, same_name_empty: bool, legacy: bool,
+) -> (state: &str)
+    ensures state@ == match observed {
+        Some(raw) => if !any_empty || (!same_name_empty
+            && check_class_spec(receipt_state_spec(raw@, legacy)) == CheckClass::Failed)
+            { raw@ } else { "MISSING"@ },
+        None => "MISSING"@,
+    },
+{
+    if !any_empty { return missing_check_state(observed); }
+    if let Some(raw) = observed {
+        if !same_name_empty && matches!(classify_check(receipt_state(raw, legacy)), CheckClass::Failed) {
+            return raw;
+        }
+    }
+    "MISSING"
 }
 
 /// A legacy wait can resume when GitHub again reports the requested PR revision.
