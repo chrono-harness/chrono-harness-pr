@@ -498,6 +498,55 @@ fn gh_output_keeps_previous_bytes_and_only_the_accepted_prefix() {
 
 
 #[cfg(verus_keep_ghost)]
+fn one_observation_must_pass_decoding_and_member_inspection() {
+    let decode = |b: &[u8]| -> (r: Result<usize, String>)
+        ensures r == Ok::<usize, String>(b.len()),
+    { Ok(b.len()) };
+    let unique = |_: &[u8]| -> (r: Result<Option<String>, String>)
+        ensures r == Ok::<Option<String>, String>(None),
+    { Ok(None) };
+    let duplicate = |_: &[u8]| -> (r: Result<Option<String>, String>)
+        ensures r matches Ok(Some(k)) && k@ == "login"@,
+    { Ok(Some("login".to_string())) };
+    let ok = policy::checked_response(&[1, 2], decode, unique);
+    assert(ok == Ok::<usize, String>(2));
+    let repeated = policy::checked_response(&[1, 2], decode, duplicate);
+    assert(repeated matches Err(e) && e@ == "duplicate JSON member "@ + "login"@);
+    let invalid = policy::checked_response(&[], |_: &[u8]| -> (r: Result<usize, String>)
+        ensures r matches Err(e) && e@ == "bad number"@,
+    { Err("bad number".to_string()) }, duplicate);
+    assert(invalid matches Err(e) && e@ == "bad number"@);
+    let bad_syntax = policy::checked_response(&[], decode, |_: &[u8]| -> (r: Result<Option<String>, String>)
+        ensures r matches Err(e) && e@ == "bad syntax"@,
+    { Err("bad syntax".to_string()) });
+    assert(bad_syntax matches Err(e) && e@ == "bad syntax"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn queue_transport_failure_precedes_status_and_json() {
+    use policy::{GetFailure, queue_get};
+    let read = |b: &[u8]| -> (r: Result<usize, String>)
+        ensures r == Ok::<usize, String>(b.len()),
+    { Ok(b.len()) };
+    let ok = queue_get(false, false, Some(0), None, &[1, 2], read);
+    assert(ok matches Ok(2));
+    let timeout = queue_get(true, false, Some(0), None, &[], read);
+    assert(timeout matches Err(GetFailure::Unavailable));
+    let failure = queue_get(false, true, Some(1), None, &[], read);
+    assert(failure matches Err(GetFailure::Unavailable));
+    let nonzero = queue_get(false, false, Some(9), None, &[], read);
+    assert(nonzero matches Err(GetFailure::Nonzero(9)));
+    let signal = queue_get(false, false, None, Some(15), &[], read);
+    assert(signal matches Err(GetFailure::Signal(15)));
+    let missing = queue_get(false, false, None, None, &[], read);
+    assert(missing matches Err(GetFailure::MissingStatus));
+    let malformed = queue_get(false, false, Some(0), None, &[], |_: &[u8]| -> (r: Result<usize, String>)
+        ensures r.is_err(),
+    { Err("ambiguous".to_string()) });
+    assert(malformed matches Err(GetFailure::InvalidJson));
+}
+
+#[cfg(verus_keep_ghost)]
 fn command_limits_distinguish_api_watch_and_helper_expiration() {
     use policy::gh_process::{command_plan, launch_window};
     let wait = command_plan(&["run".to_string(), "watch".to_string()], false, 70, 10);

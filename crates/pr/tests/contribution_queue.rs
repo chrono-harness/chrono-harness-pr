@@ -76,6 +76,15 @@ fn fixture() -> Value {
 }
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value, Vec<String>) {
+    run_responses(changes, focused, |_| None)
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+fn run_responses(
+    changes: impl Fn(&str, usize, &mut Value),
+    focused: bool,
+    edit: impl FnOnce(&mut [Value]) -> Option<usize>,
+) -> (i32, Value, Vec<String>) {
     let data = fixture();
     let pulls = format!("{ROOT}/pulls");
     let pr = format!("{pulls}/7");
@@ -110,11 +119,22 @@ fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value,
         changes(path, count, &mut value);
         steps.push(json!({"prefix":["api","--hostname"],"stdout":value.to_string()}));
     }
-    replay(&paths, steps, focused)
+    let expected = edit(&mut steps).unwrap_or(paths.len());
+    replay_prefix(&paths, steps, focused, expected)
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 fn replay(paths: &[&str], steps: Vec<Value>, focused: bool) -> (i32, Value, Vec<String>) {
+    replay_prefix(paths, steps, focused, paths.len())
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+fn replay_prefix(
+    paths: &[&str],
+    steps: Vec<Value>,
+    focused: bool,
+    expected: usize,
+) -> (i32, Value, Vec<String>) {
     let tmp = tempdir().unwrap();
     let source = Path::new(env!("CARGO_BIN_EXE_chrono-pr-test-gh"));
     symlink(source, tmp.path().join("gh")).unwrap();
@@ -183,9 +203,96 @@ fn replay(paths: &[&str], steps: Vec<Value>, focused: bool) -> (i32, Value, Vec<
             path.to_string()
         })
         .collect::<Vec<_>>();
-    assert_eq!(calls.as_slice(), paths);
+    assert_eq!(calls.as_slice(), &paths[..expected], "{report}");
     (result.status.code().unwrap(), report, calls)
 }
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn incomplete_and_ambiguous_pr_responses_stop_before_policy_reads() {
+    let path = format!("{ROOT}/pulls/7");
+    let mut missing = fixture()[&path].clone();
+    missing["head"].as_object_mut().unwrap().remove("sha");
+    let raw = fixture()[&path].to_string();
+    let ambiguous = raw.replace(
+        r#""login":"contributor""#,
+        r#""login":"owner","lo\u0067in":"contributor""#,
+    );
+    assert_ne!(raw, ambiguous);
+    let invalid = format!("GitHub GET returned invalid JSON: {path}");
+    for (response, message) in [
+        (
+            missing.to_string(),
+            "GitHub evidence shape was incomplete; retry or inspect API permissions",
+        ),
+        ("{".to_string(), invalid.as_str()),
+        (ambiguous, invalid.as_str()),
+    ] {
+        let (code, result, _) = run_responses(
+            |_, _, _| {},
+            true,
+            |steps| {
+                assert_eq!(steps[4]["stdout"], raw);
+                steps[4]["stdout"] = json!(response);
+                Some(5)
+            },
+        );
+        assert_eq!(code, 2);
+        assert_eq!(result["schema_version"], "contribution-queue.v1");
+        assert_eq!(result["status"], "error");
+        assert_eq!(
+            result["error"],
+            json!({"code":"invalid_api_response","message":message})
+        );
+        assert_eq!(result["prs"], json!({"ready":[],"waiting":[]}));
+        assert_eq!(result["issues"]["triage"], json!([]));
+    }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn unavailable_gh_discards_queue_classifications() {
+    let tmp = tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir(tmp.path())
+        .env("PATH", tmp.path())
+        .args(["contribution-queue", "--repo", REPO, "--pr", "7"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "api_unavailable");
+    assert_eq!(report["prs"], json!({"ready":[],"waiting":[]}));
+    assert_eq!(report["issues"]["triage"], json!([]));
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn queue_never_consumes_valid_json_from_a_failed_command() {
+    for (failure, message) in [
+        (
+            json!({"signal":"TERM"}),
+            "GitHub GET failed: /user. gh terminated by signal 15.",
+        ),
+        (
+            json!({"exit":9}),
+            "GitHub GET failed: /user; check repository, Members/read:org, Actions, Checks and Administration read rights",
+        ),
+    ] {
+        let mut step = failure;
+        step["prefix"] = json!(["api", "--hostname"]);
+        step["stdout"] = json!(fixture()["/user"].to_string());
+        let (code, result, _) = replay(&["/user"], vec![step], true);
+        assert_eq!(code, 2);
+        assert_eq!(
+            result["error"],
+            json!({"code":"api_error","message":message})
+        );
+        assert_eq!(result["prs"], json!({"ready":[],"waiting":[]}));
+        assert_eq!(result["issues"]["triage"], json!([]));
+    }
+}
+
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
 fn full_snapshot_separates_external_issues_and_ready_prs() {
