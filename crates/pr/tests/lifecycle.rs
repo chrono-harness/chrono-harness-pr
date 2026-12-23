@@ -6623,3 +6623,262 @@ fn failed_reminder_update_preserves_creation_and_readback() {
     assert_eq!(h.calls().len(), 4);
     assert_eq!(fs::read(path).unwrap(), b"broken");
 }
+
+#[cfg(not(verus_keep_ghost))]
+fn config_value(host: &Host) -> Value {
+    serde_json::from_slice(&fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap())
+        .unwrap()
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn config_limit_rejects_one_extra_byte_even_after_a_complete_document() {
+    let host = Host::new(vec![api(snapshot()), api(snapshot())]);
+    let path = host.root.path().join(".chrono-harness/pr.json");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.resize(1_048_576, b' ');
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(host.status().0, 0);
+    bytes.push(b' ');
+    fs::write(&path, &bytes).unwrap();
+    let (code, result) = host.status();
+    assert_eq!(code, 2);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .ends_with("pr.json exceeds byte limit")
+    );
+    assert_eq!(result["receipts"], json!([]));
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn config_path_rejects_escape_and_existing_symlinks_before_gh() {
+    let host = Host::new(vec![api(snapshot())]);
+    let root = host.root.path();
+    std::os::unix::fs::symlink(".chrono-harness", root.join("alias")).unwrap();
+    for (path, error) in [
+        ("alias/pr.json", "must not contain symlinks"),
+        (
+            "./.chrono-harness/pr.json",
+            "config must be relative to the host",
+        ),
+        (
+            ".chrono-harness/../.chrono-harness/pr.json",
+            "config must be relative to the host",
+        ),
+    ] {
+        let (code, result) = host.run(&[
+            "pr-status",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--config",
+            path,
+        ]);
+        assert_eq!(code, 2, "{path}");
+        assert!(
+            result["error"].as_str().unwrap().ends_with(error),
+            "{result}"
+        );
+        assert_eq!(result["receipts"], json!([]));
+    }
+    assert!(host.calls().is_empty());
+    assert_eq!(
+        host.run(&[
+            "pr-status",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--config",
+            ".chrono-harness/pr.json"
+        ])
+        .0,
+        0
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn configuration_reports_identity_before_fields_and_before_resolution() {
+    let host = Host::new(vec![]);
+    let original = config_value(&host);
+    let mut bad = original.clone();
+    bad["schema"] = json!("chrono-pr-config/v2");
+    bad["gh"] = json!("");
+    host.write_config(bad);
+    assert_eq!(
+        host.status().1["error"],
+        "invalid config schema or owner/repository"
+    );
+    for (key, value) in [
+        ("gh", json!("bad\0exe")),
+        ("gh_app", json!("")),
+        ("base", json!("bad..base")),
+        ("required_checks", json!(["check", "check"])),
+        ("required_checks", json!([" \t"])),
+        ("required_checks", json!(["x\ny"])),
+        ("watch_timeout_seconds", json!(86401)),
+        ("output_limit_bytes", json!(4095)),
+        ("api_timeout_seconds", json!(3601)),
+    ] {
+        let mut bad = original.clone();
+        bad[key] = value;
+        host.write_config(bad);
+        let (code, result) = host.status();
+        assert_eq!(code, 2, "{key}");
+        assert_eq!(
+            result["error"], "invalid PR config: branch, tool, checks or resource bounds",
+            "{key}"
+        );
+        assert_eq!(result["receipts"], json!([]));
+    }
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn helper_output_requires_a_complete_successful_graphic_line() {
+    for (reply, exit, expected) in [
+        ("synthetic-helper-token\r\n", 0, "repository"),
+        ("synthetic-helper-token", 1, "fallback"),
+        ("synthetic-helper-token extra\n", 0, "fallback"),
+        ("two\nlines", 0, "fallback"),
+        ("é", 0, "fallback"),
+        ("\r\n", 0, "fallback"),
+    ] {
+        let mut read = api(snapshot());
+        read["credential"] = json!(expected);
+        read["client_env"] = json!(true);
+        let helper = json!({"prefix":["token","--auto"],"stdin":"","stdout":reply,"exit":exit,
+            "credential":"fallback","client_env":true,"stderr":"synthetic-helper-diagnostic"});
+        let host = Host::new(vec![helper, read]);
+        let mut config = config_value(&host);
+        config["gh_app"] = config["gh"].clone();
+        host.write_config(config);
+        let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .env_clear()
+            .env("PATH", host.root.path())
+            .env("GH_TOKEN", "synthetic-inherited-token")
+            .env("GITHUB_TOKEN", "synthetic-repository-token")
+            .env("GH_HOST", "unrelated.example")
+            .env("GH_PROMPT_DISABLED", "0")
+            .env("GH_PAGER", "bad")
+            .env("NO_COLOR", "0")
+            .env("UNRELATED_MARKER", "ignored")
+            .args(["pr-status", "--pr", "42", "--head-sha", HEAD, "--host-root"])
+            .arg(host.root.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["receipts"].as_array().unwrap().len(), 1);
+        assert!(!json.to_string().contains("synthetic-"));
+        let calls = host.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["args"], json!(["token", "--auto"]));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn message_consumes_just_one_crlf_separator_and_preserves_the_remaining_bytes() {
+    for (text, expected) in [
+        ("T\r\n\r\nB", "B"),
+        ("T\n\r\n\r\nB\n", "\r\nB\n"),
+        ("T\r\n\rB", "\rB"),
+        ("T\nB\r\n", "B\r\n"),
+        ("T", ""),
+    ] {
+        let h = Host::new(vec![
+            resolve(),
+            list(json!([])),
+            json!({"prefix":["pr","create"],"stdout":"https://github.com/example/host/pull/42\n"}),
+            api(snapshot()),
+        ]);
+        fs::write(h.root.path().join("message.md"), text).unwrap();
+        let (code, _) = h.run(&[
+            "pr-open",
+            "--head",
+            "integration/change",
+            "--resolve-head",
+            "--message-file",
+            "message.md",
+        ]);
+        assert_eq!(code, 0);
+        let calls = h.calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[2]["stdin"], expected);
+        assert!(
+            calls[2]["args"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|a| a == [json!("--title"), json!("T")])
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn oversized_body_is_not_truncated_into_a_create_request() {
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([])),
+        json!({"prefix":["pr","create"],"stdout":"https://github.com/example/host/pull/42\n"}),
+        api(snapshot()),
+    ]);
+    let mut config = config_value(&host);
+    config["output_limit_bytes"] = json!(4096);
+    host.write_config(config);
+    fs::write(host.root.path().join("body.md"), vec![b'x'; 4097]).unwrap();
+    let (code, result) = host.run(&open_args());
+    assert!(host.calls().is_empty());
+    assert_eq!(result["receipts"], json!([]));
+    assert_eq!(code, 2);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .ends_with("body.md exceeds byte limit")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn watch_timeout_overrides_are_parsed_in_order_before_config_validation() {
+    let host = Host::new(vec![api(snapshot())]);
+    let mut config = config_value(&host);
+    config["required_checks"] = json!([]);
+    host.write_config(config);
+    for (watch, api, message) in [
+        ("bad", "bad", "invalid watch timeout"),
+        ("60", "bad", "invalid API timeout"),
+        (
+            "60",
+            "5",
+            "invalid PR config: branch, tool, checks or resource bounds",
+        ),
+    ] {
+        let (code, result) = host.run(&[
+            "pr-watch",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--timeout-seconds",
+            watch,
+            "--api-timeout-seconds",
+            api,
+        ]);
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["error"], message);
+        assert_eq!(result["receipts"], json!([]));
+    }
+    assert!(host.calls().is_empty());
+}

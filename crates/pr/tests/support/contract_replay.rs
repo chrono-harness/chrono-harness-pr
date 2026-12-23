@@ -53,6 +53,20 @@ pub(crate) fn replay(args: &[String]) -> Value {
         args[0..2],
         serde_json::from_value::<Vec<String>>(step["prefix"].clone()).unwrap()
     );
+    if step["client_env"] == true {
+        for (key, expected) in [
+            ("GH_HOST", "github.com"),
+            ("GH_PROMPT_DISABLED", "1"),
+            ("GH_PAGER", "cat"),
+            ("NO_COLOR", "1"),
+        ] {
+            assert!(
+                matches_value(std::env::var(key).ok().as_deref(), Some(expected)),
+                "unexpected client setting {key}"
+            );
+        }
+        assert!(std::env::var_os("UNRELATED_MARKER").is_none());
+    }
     if let Some(expected) = step["credential"].as_str() {
         let app = std::env::var("GH_TOKEN").ok();
         let repository = std::env::var("GITHUB_TOKEN").ok();

@@ -374,6 +374,228 @@ pub fn valid_config(base: bool, gh: bool, app: bool, total: usize, unique: usize
 
 pub enum Contribution { ExcludeOwner, RejectChanged, Inspect }
 
+/// Preserve the identity error even if the remaining settings are also bad.
+pub(crate) fn validate_host<F: FnOnce() -> bool>(schema: &str, repository: bool, fields: F)
+    -> (result: Result<(), &'static str>)
+    requires schema@ == "chrono-pr-config/v3"@ && repository ==> fields.requires(()),
+    ensures if schema@ != "chrono-pr-config/v3"@ || !repository {
+        result == Err("invalid config schema or owner/repository")
+    } else {
+        match result {
+            Ok(()) => fields.ensures((), true),
+            Err(message) => fields.ensures((), false)
+                && message@ == "invalid PR config: branch, tool, checks or resource bounds"@,
+        }
+    },
+{
+    if !same_text(schema, "chrono-pr-config/v3") || !repository {
+        return Err("invalid config schema or owner/repository");
+    }
+    if !fields() {
+        return Err("invalid PR config: branch, tool, checks or resource bounds");
+    }
+    Ok(())
+}
+
+/// Read one byte past the allowed prefix. A complete document followed
+/// by more data is too large even when the prefix would parse.
+pub(crate) fn bounded_file<E, F: FnOnce(u64) -> Result<Vec<u8>, E>>(
+    limit: usize, read: F, overflow: E,
+) -> (result: Result<Vec<u8>, E>)
+    requires limit < u64::MAX ==> read.requires(((limit + 1) as u64,)),
+    ensures if limit >= u64::MAX { result == Err::<Vec<u8>, E>(overflow) }
+        else { exists|seen: Result<Vec<u8>, E>|
+            #[trigger] read.ensures(((limit + 1) as u64,), seen)
+            && result == match seen {
+                Err(e) => Err(e),
+                Ok(bytes) => if bytes.len() > limit { Err(overflow) } else { Ok(bytes) },
+            }
+        },
+        result matches Ok(bytes) ==> bytes.len() <= limit,
+{
+    if limit as u64 == u64::MAX { return Err(overflow); }
+    let seen = read(limit as u64 + 1);
+    assert(read.ensures(((limit + 1) as u64,), seen));
+    match seen {
+        Ok(bytes) if bytes.len() > limit => Err(overflow),
+        other => other,
+    }
+}
+
+pub(crate) fn host_path<E>(canonical: Result<bool,E>, redirected: E) -> (out: Result<(),E>)
+    ensures out == match canonical {
+        Err(e) => Err(e), Ok(false) => Err(redirected), Ok(true) => Ok(()),
+    },
+{
+    match canonical {
+        Err(e) => Err(e),
+        Ok(false) => Err(redirected),
+        Ok(true) => Ok(()),
+    }
+}
+
+pub(crate) enum ConfigSource { Reject, Initialize, Read }
+
+pub(crate) fn config_source<M: FnOnce() -> bool>(
+    normal: bool, action: &ClientAction, explicit: bool, missing: M,
+) -> (src: ConfigSource)
+    requires normal && *action == ClientAction::Open && !explicit ==> missing.requires(()),
+    ensures if !normal { src == ConfigSource::Reject }
+        else if *action == ClientAction::Open && !explicit {
+            (src == ConfigSource::Initialize && missing.ensures((), true))
+                || (src == ConfigSource::Read && missing.ensures((), false))
+        } else { src == ConfigSource::Read },
+{
+    if !normal { ConfigSource::Reject }
+    else if matches!(action, ClientAction::Open) && !explicit && missing() { ConfigSource::Initialize }
+    else { ConfigSource::Read }
+}
+
+pub(crate) struct ClientSettings {
+    pub(crate) host: bool,
+    pub(crate) overrides: bool,
+    pub(crate) bind_base: bool,
+    pub(crate) waiting: bool,
+}
+
+pub(crate) fn client_settings(action: &ClientAction, requested_matches: Option<bool>)
+    -> (opts: ClientSettings)
+    ensures opts.host == (requested_matches != Some(false)),
+        opts.overrides == (*action == ClientAction::Open || *action == ClientAction::Snapshot(false)
+            || *action == ClientAction::MergeWatch),
+        opts.bind_base == (*action == ClientAction::Open || *action == ClientAction::Snapshot(true) || *action == ClientAction::Snapshot(false)),
+        opts.waiting == (*action == ClientAction::MergeWatch || *action == ClientAction::RunWatch
+            || *action == ClientAction::Snapshot(false)),
+{
+    ClientSettings {
+        host: !matches!(requested_matches, Some(false)),
+        overrides: matches!(action, ClientAction::Open | ClientAction::Snapshot(false) | ClientAction::MergeWatch),
+        bind_base: matches!(action, ClientAction::Open | ClientAction::Snapshot(_)),
+        waiting: matches!(action, ClientAction::MergeWatch | ClientAction::RunWatch | ClientAction::Snapshot(false)),
+    }
+}
+
+/// The native adapter parses unsigned integers. The effective limits still
+/// go through config_limits after applying any authorized overrides.
+pub(crate) fn request_limits<E>(watch: u64, api: u64,
+    requested_watch: Result<Option<u64>, E>, requested_api: Result<Option<u64>, E>)
+    -> (selected: Result<(u64,u64), &'static str>)
+    ensures selected == match (requested_watch, requested_api) {
+        (Err(_), _) => Err("invalid watch timeout"),
+        (Ok(_), Err(_)) => Err("invalid API timeout"),
+        (Ok(w), Ok(a)) => Ok((match w { Some(n) => n, None => watch },
+            match a { Some(n) => n, None => api })),
+    },
+{
+    let w = match requested_watch {
+        Err(_) => return Err("invalid watch timeout"),
+        Ok(Some(n)) => n, Ok(None) => watch,
+    };
+    let a = match requested_api {
+        Err(_) => return Err("invalid API timeout"),
+        Ok(Some(n)) => n, Ok(None) => api,
+    };
+    Ok((w, a))
+}
+
+pub(crate) fn client_budget(waiting: bool, watch: u64, api: u64) -> (seconds: u64)
+    ensures seconds == if waiting { watch }
+        else if api * 4 > u64::MAX { u64::MAX } else { (api * 4) as u64 },
+{
+    if waiting { watch }
+    else if api > u64::MAX / 4 { u64::MAX }
+    else { api * 4 }
+}
+
+mod command_settings {
+pub enum Credentials<T> { Inherit, Local, Refresh(T, &'static str) }
+}
+pub(crate) use self::command_settings::Credentials;
+
+/// A configured application always suppresses the inherited application
+/// token. The destination of a successful refresh depends on the command.
+pub(crate) fn credentials<T>(helper: Option<T>, creating: bool, repository_token: bool)
+    -> (plan: Credentials<T>)
+    ensures plan == match helper {
+        None => Credentials::Inherit,
+        Some(h) => if creating { Credentials::Refresh(h, "GH_TOKEN") }
+            else if repository_token { Credentials::Refresh(h, "GITHUB_TOKEN") }
+            else { Credentials::Local },
+    },
+{
+    match helper {
+        None => Credentials::Inherit,
+        Some(h) if refresh_app_token(creating, repository_token) =>
+            Credentials::Refresh(h, if creating { "GH_TOKEN" } else { "GITHUB_TOKEN" }),
+        Some(_) => Credentials::Local,
+    }
+}
+
+/// Neither a failed launch nor a partial or signalled helper response
+/// authorizes using its output.
+pub(crate) fn helper_success(exit: Option<u32>, failure: bool, signal: bool) -> (ok: bool)
+    ensures ok == (exit == Some(0) && !failure && !signal),
+{
+    matches!(exit, Some(0)) && !failure && !signal
+}
+
+/// The adapter decodes UTF-8 and strips trailing CR and LF. Whitespace
+/// or any other non-graphic byte in the remaining value rejects it.
+pub(crate) fn graphic_token(bytes: &[u8]) -> (valid: bool)
+    ensures valid == (bytes.len() > 0 && forall|i:int| #![trigger bytes@[i]] 0 <= i < bytes.len() ==> 33 <= bytes@[i] <= 126),
+{
+    if bytes.is_empty() { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant 0 <= i <= bytes.len(),
+            forall|j:int| #![trigger bytes@[j]] 0 <= j < i ==> 33 <= bytes@[j] <= 126,
+        decreases bytes.len() - i,
+    {
+        if bytes[i] < 33 || bytes[i] > 126 {
+            assert(!(33 <= bytes@[i as int] <= 126));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validate the branch selected for this command.
+pub(crate) fn checked_target<'a, F: FnOnce(&'a str) -> bool>(
+    configured: &'a str, requested: Option<&'a str>, valid: F,
+) -> (out: Result<&'a str, &'static str>)
+    requires forall|name: &'a str| valid.requires((name,)),
+    ensures ({
+        let target = match requested { Some(name) => name, None => configured };
+        match out {
+            Ok(name) => name@ == target@ && valid.ensures((name,), true),
+            Err(error) => error@ == "invalid expected base branch"@
+                && exists|name:&str| #[trigger] valid.ensures((name,), false) && name@ == target@,
+        }
+    }),
+{
+    let target = status_base(configured, requested);
+    if valid(target) { Ok(target) } else { Err("invalid expected base branch") }
+}
+
+/// A message file may have one LF or CRLF separator after the title.
+/// A separate body file starts at byte zero, including any leading newline.
+pub(crate) fn body_start(message: bool, rest: &[u8], blank: bool, control: bool)
+    -> (out: Result<usize, &'static str>)
+    ensures out == if blank || control { Err("invalid PR title") }
+        else if !message { Ok(0usize) }
+        else if rest.len() >= 2 && rest@[0] == 13 && rest@[1] == 10 { Ok(2usize) }
+        else if rest.len() >= 1 && rest@[0] == 10 { Ok(1usize) }
+        else { Ok(0usize) },
+        out matches Ok(n) ==> n <= rest.len(),
+{
+    if blank || control { return Err("invalid PR title"); }
+    if !message { return Ok(0); }
+    if rest.len() >= 2 && rest[0] == 13 && rest[1] == 10 { return Ok(2); }
+    if !rest.is_empty() && rest[0] == 10 { return Ok(1); }
+    Ok(0)
+}
+
 pub fn contribution(owner: bool, id: Option<u64>, requested: u64, same_author: bool)
     -> (decision: Contribution)
     ensures
