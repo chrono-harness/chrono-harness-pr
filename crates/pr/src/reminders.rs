@@ -31,6 +31,43 @@ pub fn opens_database(present: bool, create: bool) -> (open: bool)
 pub fn visible_reminders(rows: usize) -> (count: usize)
     ensures count <= rows, count <= 3, count == if rows <= 3 { rows } else { 3usize },
 { if rows <= 3 { rows } else { 3 } }
+
+pub enum Store { Reject, Existing, Create }
+
+/// Both a redirected host directory and a symlink at the database path
+/// disqualify the store, even when the caller is allowed to create it.
+pub fn store(local: bool, symlink: bool, create: bool) -> (plan: Store)
+    ensures plan == if !local || symlink { Store::Reject }
+        else if create { Store::Create } else { Store::Existing },
+{
+    if !local || symlink { Store::Reject }
+    else if create { Store::Create }
+    else { Store::Existing }
+}
+
+pub fn needs_full_vacuum(mode: i64) -> (needed: bool)
+    ensures needed == (mode != 1),
+{ mode != 1 }
+
+pub enum Root { Current, Explicit, Invalid }
+
+pub fn list_root(count: usize, host_flag: bool) -> (root: Root)
+    ensures root == if count == 1 { Root::Current }
+        else if count == 3 && host_flag { Root::Explicit }
+        else { Root::Invalid },
+{
+    if count == 1 { Root::Current }
+    else if count == 3 && host_flag { Root::Explicit }
+    else { Root::Invalid }
+}
+
+pub fn list_result<T,E>(read: core::result::Result<T,E>)
+    -> (out: (u8, core::result::Result<T,E>))
+    ensures out.1 == read, out.0 == (if read.is_ok() { 0u8 } else { 2u8 }),
+{
+    let code = if read.is_ok() { 0 } else { 2 };
+    (code, read)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -46,30 +83,34 @@ use std::{error::Error, ffi::OsString, path::Path, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2ca926f08d87e69b3bc73e8e7948651fd386fe2681d94a1e22c13041f0b02a7a Open SQLite with the requested filesystem and journal settings.
+// verus-boundary 949ccc8ef2ee68721a206ceca79334890cfc65f06ef5dc41c30b520160ca3c92 Open SQLite with the requested filesystem and journal settings.
 fn database(root: &Path, create: bool) -> Result<Option<Connection>> {
     let dir = root.join(".chrono-harness");
     let path = dir.join("pr-reminders.sqlite3");
     if !opens_database(path.try_exists()?, create) {
         return Ok(None);
     }
-    if dir.canonicalize()? != dir || path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-        return Err("reminder storage must belong to this checkout".into());
-    }
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if create {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
-    }
+    let base = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let local = dir.canonicalize()? == dir;
+    let flags = match store(
+        local,
+        local && path.symlink_metadata().is_ok_and(|m| m.is_symlink()),
+        create,
+    ) {
+        Store::Reject => return Err("reminder storage must belong to this checkout".into()),
+        Store::Existing => base,
+        Store::Create => base | OpenFlags::SQLITE_OPEN_CREATE,
+    };
     let db = Connection::open_with_flags(path, flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "secure_delete", true)?;
     let mode: i64 = db.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-    if mode != 1 {
+    if needs_full_vacuum(mode) {
         // Empty databases adopt the format before their first table. Existing
         // databases require a one-time rebuild to add SQLite's pointer map.
         db.execute_batch("PRAGMA auto_vacuum=FULL")?;
         let applied: i64 = db.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-        if applied != 1 {
+        if needs_full_vacuum(applied) {
             db.execute_batch("VACUUM")?;
         }
     }
@@ -149,12 +190,15 @@ pub(crate) fn update(root: &Path, repository: &str, number: u64, head: Option<&s
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ce587a28a08ea1daba4608865f35d0c76a9078057b16600377a69c8480efcea3 Decode host arguments and read reminders from SQLite.
+// verus-boundary 52584b07b9572da7cf193614658179f7a446b315a86b57abaf4fabdbd5becb1b Decode host arguments and read reminders from SQLite.
 fn read(raw: &[OsString]) -> Result<Vec<Value>> {
-    let root = match raw {
-        [_] => Path::new("."),
-        [_, flag, path] if flag == "--host-root" => Path::new(path),
-        _ => return Err("usage: chrono-pr pr-reminders [--host-root ROOT]".into()),
+    let root = match list_root(
+        raw.len(),
+        raw.get(1).is_some_and(|flag| flag == "--host-root"),
+    ) {
+        Root::Current => Path::new("."),
+        Root::Explicit => Path::new(&raw[2]),
+        Root::Invalid => return Err("usage: chrono-pr pr-reminders [--host-root ROOT]".into()),
     }
     .canonicalize()?;
     let Some(db) = database(&root, false)? else {
@@ -175,17 +219,12 @@ fn read(raw: &[OsString]) -> Result<Vec<Value>> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c2acb8d6c13b910460a9528a060fb012d2204cb744a1d5eb1b4bd0068ce01375 Serialize the SQLite query result for the CLI.
+// verus-boundary fa95714209f80e10a67f3c0a1a113a884ef1aef43f512f65b6ce8138b548ef08 Serialize the SQLite query result for the CLI.
 pub(crate) fn list(raw: &[OsString]) -> CliOutput {
-    let (exit_code, body) = match read(raw) {
-        Ok(prs) => (
-            0,
-            json!({"schema":"chrono-pr-reminders/v1","pull_requests":prs}),
-        ),
-        Err(err) => (
-            2,
-            json!({"schema":"chrono-pr-reminders/v1","error":err.to_string()}),
-        ),
+    let (exit_code, result) = list_result(read(raw));
+    let body = match result {
+        Ok(prs) => json!({"schema":"chrono-pr-reminders/v1","pull_requests":prs}),
+        Err(err) => json!({"schema":"chrono-pr-reminders/v1","error":err.to_string()}),
     };
     CliOutput {
         exit_code,

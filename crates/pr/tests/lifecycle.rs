@@ -6374,3 +6374,252 @@ fn replay_uses_first_key_position_last_value_and_recorded_number_format() {
         b"{\"z\": [-0.0, 21, 0.5, 1e-09, 1e+21], \"a\": [true, null, \"\\u6811\", {\"n\": 0}]}\n"
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+fn number_sink_failure(pipe: bool, draft: bool) {
+    let mut opened = snapshot();
+    opened["data"]["repository"]["pullRequest"]["isDraft"] = json!(draft);
+    let protection = || branch_protection(&["chrono / collection"]);
+    let h = Host::new(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(opened),
+        protection(),
+        api(snapshot()),
+        protection(),
+    ]);
+    let root = h.root.path();
+    let path = root.join("readonly");
+    fs::write(&path, b"kept").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-pr"));
+    cmd.current_dir(root)
+        .env_clear()
+        .env("PATH", root)
+        .args(open_args())
+        .arg("--watch-receipt")
+        .arg("--host-root")
+        .arg(root);
+    if pipe {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        cmd.stdout(write);
+    } else {
+        cmd.stdout(fs::File::open(&path).unwrap());
+    }
+    let out = cmd.output().unwrap();
+    let calls = h.calls();
+    assert_eq!(fs::read(path).unwrap(), b"kept");
+    assert_eq!(calls.len(), 3, "{out:?}");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(
+        out.stderr.starts_with(b"cannot publish opened PR number: "),
+        "{out:?}"
+    );
+    let log = std::str::from_utf8(&out.stderr).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{out:?}");
+    let event: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(event["event"], "pr.output_publication_failed");
+    assert_eq!(event["stream"], "stdout");
+    assert_eq!(event["operation_exit_code"], 2);
+    assert_eq!(event["output_bytes"], b"42\n".len());
+    assert_eq!(event["published_bytes"], 0);
+    assert_eq!(
+        event["native_code"],
+        if pipe { libc::EPIPE } else { libc::EBADF }
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn read_only_number_sink_stops_before_the_first_protection_query() {
+    number_sink_failure(false, false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn read_only_number_sink_cannot_report_a_published_draft() {
+    number_sink_failure(false, true);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn closed_number_pipe_stops_before_the_first_protection_query() {
+    number_sink_failure(true, false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn failed_json_publication_retains_the_nonzero_operation_status() {
+    let root = TempDir::new().unwrap();
+    let expected = chrono_pr::run(&["bad-command".into()]);
+    assert_eq!(expected.exit_code, 2);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir(root.path())
+        .arg("bad-command")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let event: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(event["event"], "pr.output_publication_failed");
+    assert_eq!(event["stream"], "stdout");
+    assert_eq!(event["operation_exit_code"], 2);
+    assert_eq!(event["output_bytes"], expected.stdout.len());
+    assert_eq!(event["published_bytes"], 0);
+    assert_eq!(event["native_code"], libc::EPIPE);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn incomplete_mock_request_does_not_enter_replay_or_ordinary_json() {
+    let root = TempDir::new().unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let missing = invoke(&["verify-contribution-queue", "--mock-gh"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(!missing.stderr.is_empty());
+    assert!(!root.path().join("calls.jsonl").exists());
+    let ordinary = invoke(&["--help", "--mock-gh", "unused"]);
+    assert_eq!(ordinary.status.code(), Some(2));
+    let body: Value = serde_json::from_slice(&ordinary.stdout).unwrap();
+    assert_eq!(body["schema"], "chrono-pr-result/v3");
+    assert_eq!(body["command_exit_code"], 2);
+    assert!(!root.path().join("unused").exists());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn parse_and_setup_failures_preserve_the_selected_protocol() {
+    let h = Host::new(vec![]);
+    h.write_config(json!({}));
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .current_dir(h.root.path())
+            .env_clear()
+            .env("PATH", h.root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let unavailable = run(&[
+        "pr-watch",
+        "--pr",
+        "42",
+        "--head-sha",
+        HEAD,
+        "--protected-receipt",
+    ]);
+    assert_eq!(unavailable.status.code(), Some(69), "{unavailable:?}");
+    assert_eq!(unavailable.stdout, format!("PR_WATCH_RESULT pr=42 outcome=query-unavailable step=setup attempts=0 head_sha={HEAD}\n").as_bytes());
+    assert!(unavailable.stderr.is_empty());
+    for (command, schema) in [
+        ("pr-status", "chrono-pr-result/v3"),
+        ("run-watch", "chrono-run-result/v1"),
+    ] {
+        let out = run(&[command, "--bad"]);
+        assert_eq!(out.status.code(), Some(2));
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["schema"], schema);
+        assert_eq!(body["command_exit_code"], 2);
+        assert_eq!(body["outcome"], "unknown");
+        assert!(body["error"].is_string());
+        assert_eq!(body["receipts"], json!([]));
+    }
+    assert!(h.calls().is_empty());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn reminder_list_distinguishes_absence_bad_arguments_and_broken_storage() {
+    let h = Host::new(vec![]);
+    let db = h.root.path().join(".chrono-harness/pr-reminders.sqlite3");
+    let run = |args: &[&str], code| {
+        let result = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .current_dir(h.root.path())
+            .arg("pr-reminders")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code));
+        assert!(result.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(v["schema"], "chrono-pr-reminders/v1");
+        v
+    };
+    assert_eq!(run(&[], 0)["pull_requests"], json!([]));
+    assert!(!db.exists());
+    for args in [
+        vec!["--host-root"],
+        vec!["--other", "."],
+        vec!["--host-root", ".", "extra"],
+    ] {
+        let error = run(&args, 2);
+        assert_eq!(
+            error["error"],
+            "usage: chrono-pr pr-reminders [--host-root ROOT]"
+        );
+        assert!(error.get("pull_requests").is_none());
+    }
+    fs::write(&db, b"not a database").unwrap();
+    let broken = run(&["--host-root", "."], 2);
+    assert!(broken["error"].is_string() && broken.get("pull_requests").is_none());
+    assert_eq!(fs::read(db).unwrap(), b"not a database");
+    assert!(h.calls().is_empty());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn reminder_store_rejects_a_symlink_to_another_file() {
+    let h = Host::new(vec![]);
+    let file = h.root.path().join("untouched");
+    fs::write(&file, b"kept").unwrap();
+    std::os::unix::fs::symlink(
+        &file,
+        h.root.path().join(".chrono-harness/pr-reminders.sqlite3"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir(h.root.path())
+        .arg("pr-reminders")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        body["error"],
+        "reminder storage must belong to this checkout"
+    );
+    assert_eq!(fs::read(file).unwrap(), b"kept");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn failed_reminder_update_preserves_creation_and_readback() {
+    let h = Host::new(vec![
+        resolve(),
+        list(json!([])),
+        json!({"prefix":["pr","create"],"stdout":"https://github.com/example/host/pull/42\n"}),
+        api(snapshot()),
+    ]);
+    let path = h.root.path().join(".chrono-harness/pr-reminders.sqlite3");
+    fs::write(&path, b"broken").unwrap();
+    let (code, result) = h.run(&open_args());
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["pr"], 42);
+    assert_eq!(result["observed_head"], HEAD);
+    assert!(result["reminder_error"].is_string());
+    assert!(result["error"].is_null());
+    assert_eq!(h.calls().len(), 4);
+    assert_eq!(fs::read(path).unwrap(), b"broken");
+}
