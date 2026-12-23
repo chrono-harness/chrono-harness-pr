@@ -1018,7 +1018,7 @@ impl<'a> Client<'a> {
             .map(|(value, _)| value)
     }
 
-    // verus-boundary 52893b74cdd92574ff276f8f0e65e934c74d5da63ee29ccd611eb2736be12fd9 Encode the GraphQL request as gh argv.
+    // verus-boundary f611e6cbc2dd2ff49f9fc9c5a475debb8513578da3c1b871aa552d92079024eb Encode GraphQL argv with graphql_field before call_bounded.
     fn graphql_bounded(
         &mut self,
         repository: &str,
@@ -1040,17 +1040,13 @@ impl<'a> Client<'a> {
             format!("name={name}"),
         ];
         for (key, value) in variables {
-            argv.push(if key == "number" {
-                "-F".into()
-            } else {
-                "-f".into()
-            });
+            argv.push(verified_snapshot::graphql_field(key).into());
             argv.push(format!("{key}={value}"));
         }
         self.call_bounded(argv, &[], limit)
     }
 
-    // verus-boundary 481871cc8d91c370d096bc8e2997d1a6a4fd876e45b7f1ecd5948e39778351ce Read GraphQL pages and persist observations according to record_pr_observation.
+    // verus-boundary f1da283633316bdf440fe53c341d9c85d49e397db33e453802fc011481e9873b Pass the shared byte budget to fetch_page, bind protected sources with check_source and publish according to record_pr_observation.
     fn snapshot(
         &mut self,
         number: u64,
@@ -1062,13 +1058,10 @@ impl<'a> Client<'a> {
         let required = self.config.required_checks.clone();
         let mut remaining = self.config.output_limit_bytes;
         let mut fetch = |client: &mut Self, query: &str, variables: Vec<(&'static str, String)>| {
-            if remaining == 0 {
-                return Err("check pages exceed the configured output limit".into());
-            }
-            let (value, used) = client.graphql_bounded(&repo, query, variables, remaining)?;
-            remaining = remaining
-                .checked_sub(used)
-                .ok_or("check pages exceed the configured output limit")?;
+            let (value, left) = verified_snapshot::fetch_page(remaining, |limit| {
+                client.graphql_bounded(&repo, query, variables, limit)
+            })?;
+            remaining = left;
             snapshot::repository(&value, &repo)?;
             Ok(value)
         };
@@ -1079,21 +1072,30 @@ impl<'a> Client<'a> {
         )?;
         let mut parsed = snapshot::pull_request(&raw, &repo, &base, number)?;
         let active = verified_snapshot::pull_request_open(&parsed.state);
-        let protected =
-            args.protected_receipt || (args.watch_receipt && !args.draft && !parsed.draft);
-        if protected {
-            if parsed.head != parsed.pr_head_oid {
-                return Err("recorded PR head does not match live head".into());
-            }
-            if !branch(&parsed.branch) {
-                return Err("invalid PR head branch".into());
-            }
-            if let Some((repository, branch)) = &self.watch_head_branch {
-                if parsed.head_repository != *repository || parsed.branch != *branch {
-                    return Err("PR head branch mismatch".into());
-                }
-            }
-        }
+        let protected = verified_snapshot::protected_snapshot(
+            args.protected_receipt,
+            args.watch_receipt,
+            args.draft,
+            parsed.draft,
+        );
+        let bind_source = if protected {
+            let prior = self.watch_head_branch.as_ref().map(|(repository, name)| {
+                verified_snapshot::matching_head(
+                    &parsed.head_repository,
+                    repository,
+                    &parsed.branch,
+                    name,
+                )
+            });
+            verified_snapshot::check_source(
+                &parsed.head,
+                &parsed.pr_head_oid,
+                branch(&parsed.branch),
+                prior,
+            )?
+        } else {
+            false
+        };
         let checks = snapshot::evaluate_checks(
             &raw,
             &mut parsed,
@@ -1126,7 +1128,7 @@ impl<'a> Client<'a> {
             self.result["checks"] = json!([]);
         }
         checks?;
-        if protected && self.watch_head_branch.is_none() {
+        if bind_source {
             self.watch_head_branch = Some((parsed.head_repository.clone(), parsed.branch.clone()));
         }
         self.result["checks"] = json!(parsed.checks);

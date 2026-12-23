@@ -54,7 +54,7 @@ const SUITE_QUERY: &str = r#"query($owner:String!,$name:String!,$suite:ID!,$curs
 
 /// Concatenate a GitHub connection only after all pages agree on its size.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0fbc3fdbb62d9f25a9273a357c5d3df5c3d2fc811194ba4b3500b5ed2c893a57 Follow GraphQL cursors with page_count_agrees and a seen-cursor set.
+// verus-boundary 2a74514321891d0d3904fbba15a750223edf8c2e1a46b737a7dfa82618022674 Follow GraphQL cursors with page_count_agrees and a seen-cursor set.
 fn read_pages(
     first: &Value,
     mut next: impl FnMut(&str) -> Result<Value, String>,
@@ -72,9 +72,11 @@ fn read_pages(
     };
     let mut rows = nodes(first)?;
     if !more(first)? {
-        if first.get("totalCount").is_some()
-            && first["totalCount"].as_u64() != Some(rows.len() as u64)
-        {
+        if !verified_snapshot::single_page_count(
+            first.get("totalCount").is_some(),
+            first["totalCount"].as_u64(),
+            rows.len(),
+        ) {
             return Err("incomplete check page".into());
         }
         return Ok(rows);
@@ -90,15 +92,15 @@ fn read_pages(
             return Err("inconsistent check page count".into());
         }
         let cursor = field(page, "/pageInfo/endCursor")?;
-        if cursor.is_empty() || !cursors.insert(cursor.to_owned()) {
+        if !verified_snapshot::advancing_cursor(cursor, cursors.insert(cursor.to_owned())) {
             return Err("check page cursor did not advance".into());
         }
         following = next(cursor)?;
-        if following["totalCount"].as_u64() != Some(count) {
+        if !verified_snapshot::continuation_count(following["totalCount"].as_u64(), count) {
             return Err("check page count changed".into());
         }
         let entries = nodes(&following)?;
-        if entries.is_empty() {
+        if !verified_snapshot::continuation_nodes(entries.len()) {
             return Err("empty check continuation".into());
         }
         rows.extend(entries);
@@ -164,7 +166,7 @@ pub(crate) struct Snapshot {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5581c3957954ff5a6ab5348f7738bdb57f35f4605548f972d4d4e35a2cab84fc Decode PR JSON for state, SHA, repository and mergeability validators.
+// verus-boundary 470802a6ebe8d4085b53d0878cb8fcc9ecb0dfaaec2a8f6910d7f5ed05a04b0b Decode PR JSON for state, SHA, repository and mergeability validators.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
@@ -207,23 +209,16 @@ pub(crate) fn pull_request(
     if !verified_snapshot::same_text(url, &expected_url) {
         return Err("PR URL mismatch (only github.com is supported)".into());
     }
-    let merge_commit = if pull_request_merged(state) {
-        let oid = field(pr, "/mergeCommit/oid")?;
-        if !verified_snapshot::valid_sha_text(oid) {
-            return Err("invalid actual merge commit".into());
-        }
-        Some(oid.to_owned())
-    } else {
-        if !pr.get("mergeCommit").is_some_and(Value::is_null) {
-            return Err("unmerged PR has a merge commit".into());
-        }
-        None
-    };
-    let auto_merge_enabled = match pr.get("autoMergeRequest") {
-        Some(Value::Null) => false,
-        Some(request) if field(request, "/enabledAt").is_ok_and(|at| !at.trim().is_empty()) => true,
-        _ => return Err("invalid auto-merge request state".into()),
-    };
+    let merge_commit = verified_snapshot::recorded_merge(
+        state,
+        pr.get("mergeCommit").is_some_and(Value::is_null),
+        text_at(pr, "/mergeCommit/oid"),
+    )?
+    .map(str::to_owned);
+    let auto_merge_enabled = verified_snapshot::auto_merge_request(
+        pr.get("autoMergeRequest").is_some_and(Value::is_null),
+        text_at(pr, "/autoMergeRequest/enabledAt").map(str::trim),
+    )?;
     Ok(Snapshot {
         number,
         node_id: pr["id"].as_str().map(str::to_owned),
@@ -246,7 +241,7 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 13c2a7a841a2e36b98ead6ae63297fc9baee437153ca1b98c3271314618048e3 Feed GraphQL pages and suite indexes to continuation, check_run_state and fold_required_checks.
+// verus-boundary 7f2ae5bf143bf3ad56a7bed09862a55e28ed160a1001fcfcee6091743d4897a7 Feed GraphQL pages and suite indexes to continuation, check_run_state and fold_required_checks.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -298,17 +293,20 @@ pub(crate) fn evaluate_checks(
                     ("cursor", cursor.into()),
                 ],
             )?;
-            if field(&raw, "/data/repository/object/oid")? != head
-                || field(&raw, "/data/repository/pullRequest/headRefOid")? != result.pr_head_oid
-                || raw
-                    .pointer("/data/repository/pullRequest/number")
-                    .and_then(Value::as_u64)
-                    != Some(result.number)
-            {
-                return Err("check continuation identity mismatch".into());
-            }
-            if protected || auto_merge {
-                let base = field(value, "/data/repository/pullRequest/baseRefName")?;
+            let base = field(value, "/data/repository/pullRequest/baseRefName")?;
+            let pr = &raw["data"]["repository"]["pullRequest"];
+            if verified_snapshot::context_page(
+                field(&raw, "/data/repository/object/oid")?,
+                head,
+                text_at(pr, "/headRefOid"),
+                &result.pr_head_oid,
+                pr["number"].as_u64(),
+                result.number,
+                text_at(pr, "/baseRefName"),
+                base,
+                protected,
+                auto_merge,
+            )? {
                 let page = pull_request(&raw, repo, base, result.number)?;
                 verified_snapshot::continuation(
                     page.state == result.state,
@@ -372,15 +370,16 @@ pub(crate) fn evaluate_checks(
                                         vec![("suite", key.into()), ("cursor", cursor.into())],
                                     )?;
                                     let page = &mut reply["data"]["node"];
-                                    if field(page, "/id")? != key
-                                        || page["databaseId"].as_u64() != Some(suite_id)
-                                        || field(page, "/commit/oid")? != head
-                                        || field(page, "/commit/repository/nameWithOwner")? != repo
-                                    {
-                                        return Err(
-                                            "check suite continuation identity mismatch".into()
-                                        );
-                                    }
+                                    verified_snapshot::suite_page(
+                                        field(page, "/id")?,
+                                        key,
+                                        page["databaseId"].as_u64(),
+                                        suite_id,
+                                        text_at(page, "/commit/oid"),
+                                        head,
+                                        text_at(page, "/commit/repository/nameWithOwner"),
+                                        repo,
+                                    )?;
                                     Ok(page["checkRuns"].take())
                                 })?;
                                 entry.insert(((key, latest), all))
@@ -393,9 +392,11 @@ pub(crate) fn evaluate_checks(
                     } else {
                         complete(latest)?;
                         let rows = latest["nodes"].as_array().ok_or("invalid latest checks")?;
-                        if latest.get("totalCount").is_some()
-                            && latest["totalCount"].as_u64() != Some(rows.len() as u64)
-                        {
+                        if !verified_snapshot::single_page_count(
+                            latest.get("totalCount").is_some(),
+                            latest["totalCount"].as_u64(),
+                            rows.len(),
+                        ) {
                             return Err("incomplete suite check page".into());
                         }
                         rows.as_slice()
