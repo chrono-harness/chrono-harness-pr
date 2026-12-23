@@ -4,6 +4,16 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// RFC 3986 unreserved bytes may pass through as path or query data.
+pub(crate) fn unreserved(byte: u8) -> (literal: bool)
+    ensures literal == (48 <= byte <= 57 || 65 <= byte <= 90 || 97 <= byte <= 122
+        || byte == 45 || byte == 46 || byte == 95 || byte == 126),
+{
+    (b'0' <= byte && byte <= b'9') || (b'A' <= byte && byte <= b'Z')
+        || (b'a' <= byte && byte <= b'z') || byte == b'-' || byte == b'.'
+        || byte == b'_' || byte == b'~'
+}
+
 /// Distinguish a complete page from overrun and short-page truncation.
 pub fn queue_page_state(length: u64, count: Option<u64>, short: bool) -> (state: (bool,bool,bool))
     ensures
@@ -37,11 +47,11 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 495732661efa7ba110659a914a80625fc01073394531f52d5514f47552c2e9a6 Percent-encode branch bytes for GitHub REST paths.
-pub(super) fn encoded(text: &str) -> String {
+// verus-boundary 15110695ec8fb6e31fcc42c2c6318a79c83060c5cee3773c34a424d33c422a70 Format non-unreserved UTF-8 bytes as uppercase percent escapes for REST paths and queries.
+pub(crate) fn encoded(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+        if unreserved(byte) {
             out.push(char::from(byte));
         } else {
             use std::fmt::Write;
