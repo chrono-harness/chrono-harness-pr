@@ -1299,7 +1299,7 @@ impl<'a> Client<'a> {
         Ok(format!("{line}\n\n{body}"))
     }
 
-    // verus-boundary bd6b405d594af979d384e5f767f0590d99eb0ffe0d74c80349041144c1359766 Issue GitHub reads and writes selected by open_candidate, accept_open_readback and open_auto_merge.
+    // verus-boundary 1e9140d98965184fe0fbbf3d2630a365ee61866cf1c351f4a22e3781547a46a1 Execute open_candidate, accept_open_readback and open_auto_merge with covers_checks before queuing.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1430,12 +1430,7 @@ impl<'a> Client<'a> {
                 verified_snapshot::AutoMerge::Preserve => return Ok(()),
                 verified_snapshot::AutoMerge::Queue => {
                     let protected = self.protected_checks()?;
-                    if !self
-                        .config
-                        .required_checks
-                        .iter()
-                        .all(|name| protected.contains(name))
-                    {
+                    if !verified_snapshot::covers_checks(&protected, &self.config.required_checks) {
                         return Ok(());
                     }
                     self.queue_auto_merge(&parsed, head)?;
@@ -1449,16 +1444,13 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary 5a14f4e1d8935fa603d4818680d0a6383d9f546167beafdd3452f838bba599ac Send the GraphQL mutation and validate its decoded queue_receipt.
+    // verus-boundary b0bc20295b79c835e2eba1c50c59d32f7de8b2b138970478e1fa507112e8d8f0 Send the queue_target mutation and supply identity and nonblank enablement to queue_receipt.
     fn queue_auto_merge(&mut self, parsed: &snapshot::Snapshot, head: &str) -> Result<(), String> {
-        if parsed.auto_merge_enabled {
+        let Some(id) =
+            verified_snapshot::queue_target(parsed.auto_merge_enabled, parsed.node_id.as_deref())?
+        else {
             return Ok(());
-        }
-        let id = parsed
-            .node_id
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .ok_or("missing PR node ID for auto-merge")?;
+        };
         let mutation = "mutation($pr:ID!,$head:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$pr,expectedHeadOid:$head,mergeMethod:MERGE}){pullRequest{id headRefOid autoMergeRequest{enabledAt}}}}";
         let reply = self.call(
             vec![
@@ -1476,8 +1468,11 @@ impl<'a> Client<'a> {
         let pr = &reply["data"]["enablePullRequestAutoMerge"]["pullRequest"];
         let same_pr = pr["id"].as_str() == Some(id);
         let same_head = pr["headRefOid"].as_str() == Some(head);
-        let enabled =
-            same_pr && same_head && !snapshot::field(pr, "/autoMergeRequest/enabledAt")?.is_empty();
+        let enabled = same_pr
+            && same_head
+            && !snapshot::field(pr, "/autoMergeRequest/enabledAt")?
+                .trim()
+                .is_empty();
         if !verified_snapshot::queue_receipt(same_pr, same_head, enabled) {
             return Err("auto-merge queue receipt does not match requested PR and head".into());
         }
@@ -1505,73 +1500,68 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary 62fcdc6b40409f197c5ca650fcf9635a95365b282c07daa6e5772d6dbaae700d Read branch protection JSON and collect GitHub context names.
+    // verus-boundary 8f0cd99e3cff67fb90340e3e221533661a4bca7ac3efb08963ad75d36d7de3b4 Decode REST arrays for protection_arrays and protected_name, sorting and deduplicating the union.
     fn protected_checks(&mut self) -> Result<Vec<String>, String> {
-        let mut encoded_base = String::new();
-        for byte in self.config.base.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                encoded_base.push(char::from(byte));
-            } else {
-                use std::fmt::Write;
-                write!(encoded_base, "%{byte:02X}").unwrap();
-            }
-        }
+        let encoded_base = contribution_queue::transport::encoded(&self.config.base);
         let path = format!("repos/{}/branches/{encoded_base}", self.config.repository);
         let raw = self.call(vec!["api".into(), path], &[])?;
-        if raw["name"].as_str() != Some(&self.config.base) || raw["protected"] != true {
-            return Err("branch protection not established".into());
-        }
         let policy = &raw["protection"]["required_status_checks"];
-        let contexts = policy["contexts"]
-            .as_array()
-            .ok_or("missing protection contexts")?;
-        let checks = policy["checks"]
-            .as_array()
-            .ok_or("missing protected checks")?;
+        let (contexts, checks) = verified_snapshot::protection_arrays(
+            &self.config.base,
+            raw["name"].as_str(),
+            raw["protected"] == true,
+            policy["contexts"].as_array(),
+            policy["checks"].as_array(),
+        )?;
         let mut names = std::collections::BTreeSet::new();
         for name in contexts
             .iter()
             .chain(checks.iter().map(|check| &check["context"]))
         {
-            let name = name.as_str().ok_or("invalid protected check name")?;
-            if name.trim().is_empty() || name.chars().any(char::is_control) {
-                return Err("invalid protected check name".into());
-            }
-            names.insert(name.to_owned());
-        }
-        if names.is_empty() {
-            return Err("empty protected check set".into());
+            let name = name.as_str().unwrap_or("");
+            names.insert(
+                verified_snapshot::protected_name(
+                    name,
+                    name.trim().is_empty(),
+                    name.chars().any(char::is_control),
+                )?
+                .to_owned(),
+            );
         }
         Ok(names.into_iter().collect())
     }
 
-    // verus-boundary 4faa4245c7e2819ec8e3af55fabdb29c5f62863573b981b9386435a432b883f6 Read live protection, render receipt_detail and send the selected mutation.
+    // verus-boundary 3c8f10922c314b8274cb96e1ecb6b25e6f82b4e3393cf10ea555775fc816e08f Supply protected_observation callbacks and project the checked receipt onto CLI text and gh.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
-        let mut step = "required-set";
+        let required = self.protected_checks();
+        let (_, mut step, observation) = verified_snapshot::protected_observation(
+            &mut *self,
+            required,
+            |client, names| {
+                client.config.required_checks = names;
+                let run = client.execute(args);
+                let deadline = client.result["watch_deadline_reached"] == true;
+                let outcome = client.result["outcome"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_owned();
+                (client, run, deadline, outcome)
+            },
+            |client| {
+                let confirmation = client.protected_checks().map(|names| {
+                    (
+                        verified_snapshot::same_requirements(
+                            &client.config.required_checks,
+                            &names,
+                        ),
+                        client.started.elapsed() >= client.budget,
+                    )
+                });
+                (client, confirmation)
+            },
+        );
         let verdict: Result<(&str, String), String> = (|| {
-            self.config.required_checks = self.protected_checks()?;
-            step = "snapshot";
-            let run = self.execute(args);
-            let deadline = self.result["watch_deadline_reached"] == true;
-            if !deadline {
-                run?;
-            }
-            let outcome = if deadline {
-                "timeout"
-            } else {
-                self.result["outcome"].as_str().unwrap_or("unknown")
-            }
-            .to_owned();
-            if outcome == "passed" {
-                step = "required-set";
-                let final_checks = self.protected_checks()?;
-                if !verified_snapshot::confirmed_requirements(
-                    final_checks == self.config.required_checks,
-                    self.started.elapsed() >= self.budget,
-                ) {
-                    return Err("unconfirmed required check set at deadline".into());
-                }
-            }
+            let outcome = observation?;
             let rows = self.result["checks"]
                 .as_array()
                 .ok_or("missing check observations")?;
@@ -1583,31 +1573,31 @@ impl<'a> Client<'a> {
                 .iter()
                 .map(|row| snapshot::field(row, "/state"))
                 .collect::<Result<Vec<_>, _>>()?;
-            let required = self
-                .config
-                .required_checks
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
             let head = self.result["observed_head"]
                 .as_str()
                 .ok_or("missing observed head")?;
             let expected = args.get("--head-sha")?;
-            let complete = observed_names == required && states.len() == required.len();
+            let complete = verified_snapshot::complete_rows(
+                &observed_names,
+                states.len(),
+                &self.config.required_checks,
+            );
             let policy_states: Vec<_> = states
                 .iter()
                 .map(|state| verified_snapshot::receipt_state(state, args.legacy_receipt))
                 .collect();
             use verified_snapshot::ReceiptDetail;
-            let detail = match verified_snapshot::receipt_detail(
+            let detail = verified_snapshot::receipt_detail(
                 &outcome,
                 expected,
                 head,
                 complete,
                 &policy_states,
-                deadline,
+                self.result["watch_deadline_reached"] == true,
                 args.legacy_receipt,
-            )? {
+            )?;
+            let label = verified_snapshot::receipt_label(&detail);
+            let message = match detail {
                 ReceiptDetail::Green => {
                     if verified_snapshot::request_after_green(
                         args.auto_merge,
@@ -1618,41 +1608,24 @@ impl<'a> Client<'a> {
                         step = "auto-merge";
                         self.request_auto_merge(args.number()?, expected)?;
                     }
-                    ("green", String::new())
+                    String::new()
                 }
-                ReceiptDetail::LegacyDeadline => ("timeout", format!(" observed_head={head}")),
-                ReceiptDetail::Stale => ("stale", format!(" observed_head={head}")),
-                ReceiptDetail::Closed => ("closed", String::new()),
-                ReceiptDetail::Conflict => ("red", " check=mergeability state=CONFLICTING".into()),
+                ReceiptDetail::LegacyDeadline | ReceiptDetail::Stale => {
+                    format!(" observed_head={head}")
+                }
+                ReceiptDetail::Closed => String::new(),
+                ReceiptDetail::Conflict => " check=mergeability state=CONFLICTING".into(),
                 ReceiptDetail::Failure => {
                     let i = verified_snapshot::first_failed_check(&policy_states)
                         .ok_or("no failed context")?;
-                    (
-                        "red",
-                        format!(" check={} state={}", observed_names[i], states[i]),
-                    )
+                    format!(" check={} state={}", observed_names[i], states[i])
                 }
                 ReceiptDetail::Timeout => {
-                    let missing = states.iter().filter(|s| **s == "MISSING").count();
-                    let unfinished = states
-                        .iter()
-                        .filter(|s| {
-                            matches!(
-                                verified_snapshot::classify_check(s),
-                                verified_snapshot::CheckClass::Pending
-                            )
-                        })
-                        .count();
-                    if unfinished == 0 {
-                        return Err("missing pending observation".into());
-                    }
-                    (
-                        "timeout",
-                        format!(" pending={} missing={missing}", unfinished - missing),
-                    )
+                    let (pending, missing) = verified_snapshot::timeout_counts(&states)?;
+                    format!(" pending={pending} missing={missing}")
                 }
             };
-            Ok(detail)
+            Ok((label, message))
         })();
         match verdict {
             Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),

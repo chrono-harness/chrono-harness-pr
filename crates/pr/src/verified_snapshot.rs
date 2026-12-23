@@ -248,6 +248,233 @@ pub fn receipt_detail(outcome: &str, expected: &str, head: &str, complete: bool,
     else { Err("incomplete terminal evidence") }
 }
 
+/// Check the branch before either array. Both arrays are required even when
+/// a host publishes all its names through just one of them.
+pub(crate) fn protection_arrays<'a, T>(
+    expected: &str, branch: Option<&str>, protected: bool,
+    contexts: Option<&'a Vec<T>>, checks: Option<&'a Vec<T>>,
+) -> (reply: Result<(&'a Vec<T>, &'a Vec<T>), &'static str>)
+    ensures reply == if branch.is_none() || branch.unwrap()@ != expected@ || !protected {
+        Err("branch protection not established")
+    } else if contexts.is_none() { Err("missing protection contexts") }
+    else if checks.is_none() { Err("missing protected checks") }
+    else if contexts.unwrap().len() == 0 && checks.unwrap().len() == 0 {
+        Err("empty protected check set")
+    } else { Ok((contexts.unwrap(), checks.unwrap())) },
+{
+    if !protected || !match branch { Some(name) => same_text(name, expected), None => false } {
+        return Err("branch protection not established");
+    }
+    let Some(contexts) = contexts else { return Err("missing protection contexts"); };
+    let Some(checks) = checks else { return Err("missing protected checks"); };
+    if contexts.is_empty() && checks.is_empty() { return Err("empty protected check set"); }
+    Ok((contexts, checks))
+}
+
+/// Rust supplies Unicode whitespace and control character observations.
+pub(crate) fn protected_name(name: &str, blank: bool, control: bool)
+    -> (valid: Result<&str, &'static str>)
+    ensures valid == if blank || control { Err("invalid protected check name") } else { Ok(name) },
+{
+    if blank || control { Err("invalid protected check name") } else { Ok(name) }
+}
+
+pub open spec fn includes(names: Seq<String>, name: Seq<char>) -> bool {
+    exists|j: int| 0 <= j < names.len() && (#[trigger] names[j])@ == name
+}
+
+fn contains_name(names: &[String], name: &String) -> (found: bool)
+    ensures found == includes(names@, name@),
+{
+    let mut j = 0;
+    while j < names.len()
+        invariant j <= names.len(),
+            forall|k: int| 0 <= k < j ==> (#[trigger] names@[k])@ != name@,
+        decreases names.len() - j,
+    {
+        if &names[j] == name {
+            assert(names@[j as int]@ == name@);
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Queuing needs coverage, not equality. A host may protect extra checks.
+pub(crate) fn covers_checks(names: &[String], required: &[String]) -> (covered: bool)
+    ensures covered == (forall|i: int| 0 <= i < required.len() ==>
+        includes(names@, (#[trigger] required@[i])@)),
+{
+    let mut i = 0;
+    while i < required.len()
+        invariant i <= required.len(),
+            forall|k: int| 0 <= k < i ==> includes(names@, (#[trigger] required@[k])@),
+        decreases required.len() - i,
+    {
+        if !contains_name(names, &required[i]) {
+            assert(!includes(names@, required@[i as int]@));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Both vectors come from the same sorted, duplicate-free projection.
+pub(crate) fn same_requirements(initial: &[String], observed: &[String]) -> (same: bool)
+    ensures same == (observed.len() == initial.len() &&
+        forall|i: int| 0 <= i < initial.len() ==> (#[trigger] initial@[i])@ == observed@[i]@),
+{
+    if initial.len() != observed.len() { return false; }
+    let mut i = 0;
+    while i < initial.len()
+        invariant i <= initial.len(), initial.len() == observed.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] initial@[k])@ == observed@[k]@,
+        decreases initial.len() - i,
+    {
+        if initial[i] != observed[i] {
+            assert(initial@[i as int]@ != observed@[i as int]@);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A terminal receipt must account for each required row in order.
+pub(crate) fn complete_rows(names: &[&str], states: usize, required: &[String]) -> (ok: bool)
+    ensures ok == (names.len() == required.len() && states == required.len()
+        && forall|j: int| 0 <= j < names.len() ==> (#[trigger] names@[j])@ == required@[j]@),
+{
+    if names.len() != required.len() || states != required.len() { return false; }
+    let mut i = 0;
+    while i < names.len()
+        invariant i <= names.len(), names.len() == required.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] names@[j])@ == required@[j]@,
+        decreases names.len() - i,
+    {
+        if !same_text(names[i], required[i].as_str()) {
+            assert(names@[i as int]@ != required@[i as int]@);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Only a passing snapshot can trigger a second protection read. The reader
+/// observes equality of the sorted sets and expiry after that same read.
+pub(crate) fn protected_observation<S, W, R>(
+    state: S, initial: Result<Vec<String>, String>, watch: W, reread: R,
+) -> (out: (S, &'static str, Result<String, String>))
+    where W: FnOnce(S, Vec<String>) -> (S, Result<(), String>, bool, String),
+          R: FnOnce(S) -> (S, Result<(bool, bool), String>),
+    requires
+        forall|names: Vec<String>| watch.requires((state, names)),
+        forall|s: S| reread.requires((s,)),
+    ensures match initial {
+        Err(e) => out == (state, "required-set", Err::<String, String>(e)),
+        Ok(names) => exists|seen: (S, Result<(), String>, bool, String)|
+            #[trigger] watch.ensures((state, names), seen) && (
+                if seen.2 {
+                    out.0 == seen.0 && out.1 == "snapshot" && out.2.is_ok()
+                        && out.2.unwrap()@ == "timeout"@
+                } else if seen.1.is_err() {
+                    out == (seen.0, "snapshot", Err::<String, String>(seen.1.unwrap_err()))
+                } else if seen.3@ != "passed"@ {
+                    out == (seen.0, "snapshot", Ok::<String, String>(seen.3))
+                } else {
+                    exists|last: (S, Result<(bool, bool), String>)|
+                        #[trigger] reread.ensures((seen.0,), last) &&
+                        out.0 == last.0 && out.1 == "required-set" && match last.1 {
+                            Err(e) => out.2 == Err::<String, String>(e),
+                            Ok((same, expired)) => if same && !expired {
+                                out.2 == Ok::<String, String>(seen.3)
+                            } else {
+                                out.2.is_err() && out.2.unwrap_err()@
+                                    == "unconfirmed required check set at deadline"@
+                            },
+                        }
+                }),
+    },
+{
+    let names = match initial {
+        Err(e) => return (state, "required-set", Err(e)),
+        Ok(names) => names,
+    };
+    let ghost start = state;
+    let (state, run, deadline, outcome) = watch(state, names);
+    assert(watch.ensures((start, names), (state, run, deadline, outcome)));
+    if deadline { return (state, "snapshot", Ok("timeout".to_string())); }
+    if let Err(e) = run { return (state, "snapshot", Err(e)); }
+    if !same_text(outcome.as_str(), "passed") { return (state, "snapshot", Ok(outcome)); }
+    let ghost next = state;
+    let (state, result) = reread(state);
+    assert(reread.ensures((next,), (state, result)));
+    let confirmed = match result {
+        Err(e) => Err(e),
+        Ok((same, expired)) => if confirmed_requirements(same, expired) { Ok(outcome) }
+            else { Err("unconfirmed required check set at deadline".to_string()) },
+    };
+    (state, "required-set", confirmed)
+}
+
+pub open spec fn pending_prefix(states: Seq<&str>, n: nat, missing: bool) -> nat
+    decreases n,
+{
+    if n == 0 || n > states.len() { 0 } else {
+        let last = states[n - 1]@;
+        pending_prefix(states, (n - 1) as nat, missing)
+            + if check_class_spec(last) == CheckClass::Pending
+                && (last == "MISSING"@) == missing { 1nat } else { 0nat }
+    }
+}
+
+/// A missing context is unfinished but must not be counted twice.
+pub(crate) fn timeout_counts(states: &[&str]) -> (counts: Result<(usize, usize), &'static str>)
+    ensures
+        counts.is_err() == (pending_prefix(states@, states@.len(), false) == 0
+            && pending_prefix(states@, states@.len(), true) == 0),
+        counts.is_err() ==> counts == Err("missing pending observation"),
+        counts.is_ok() ==> counts.unwrap().0 == pending_prefix(states@, states@.len(), false)
+            && counts.unwrap().1 == pending_prefix(states@, states@.len(), true),
+{
+    let mut pending = 0;
+    let mut missing = 0;
+    let mut i = 0;
+    while i < states.len()
+        invariant i <= states.len(), pending + missing <= i,
+            pending == pending_prefix(states@, i as nat, false),
+            missing == pending_prefix(states@, i as nat, true),
+        decreases states.len() - i,
+    {
+        if matches!(classify_check(states[i]), CheckClass::Pending) {
+            if same_text(states[i], "MISSING") { missing += 1; } else { pending += 1; }
+        }
+        i += 1;
+    }
+    if pending == 0 && missing == 0 { return Err("missing pending observation"); }
+    Ok((pending, missing))
+}
+
+pub(crate) fn receipt_label(detail: &ReceiptDetail) -> (label: &'static str)
+    ensures
+        (label@ == "green"@) == (*detail == ReceiptDetail::Green),
+        (label@ == "timeout"@) == (*detail == ReceiptDetail::LegacyDeadline || *detail == ReceiptDetail::Timeout),
+        (label@ == "stale"@) == (*detail == ReceiptDetail::Stale),
+        (label@ == "closed"@) == (*detail == ReceiptDetail::Closed),
+        (label@ == "red"@) == (*detail == ReceiptDetail::Conflict || *detail == ReceiptDetail::Failure),
+{
+    match detail {
+        ReceiptDetail::Green => "green",
+        ReceiptDetail::LegacyDeadline | ReceiptDetail::Timeout => "timeout",
+        ReceiptDetail::Stale => "stale",
+        ReceiptDetail::Closed => "closed",
+        ReceiptDetail::Conflict | ReceiptDetail::Failure => "red",
+    }
+}
+
 pub fn confirmed_requirements(unchanged: bool, expired: bool) -> (ok: bool)
     ensures ok == (unchanged && !expired),
 { unchanged && !expired }
@@ -255,6 +482,20 @@ pub fn confirmed_requirements(unchanged: bool, expired: bool) -> (ok: bool)
 pub fn request_after_green(requested: bool, open: bool, ready: bool, queued: bool) -> (send: bool)
     ensures send == (requested && open && ready && !queued),
 { requested && open && ready && !queued }
+
+/// A request already visible on this PR needs no second mutation.
+pub(crate) fn queue_target(enabled: bool, id: Option<&str>)
+    -> (target: Result<Option<&str>, &'static str>)
+    ensures target == if enabled { Ok(None) }
+        else if id.is_none() || id.unwrap()@ == ""@ { Err("missing PR node ID for auto-merge") }
+        else { Ok(id) },
+{
+    if enabled { return Ok(None); }
+    match id {
+        Some(node) if !same_text(node, "") => Ok(Some(node)),
+        _ => Err("missing PR node ID for auto-merge"),
+    }
+}
 
 pub fn queue_receipt(same_pr: bool, same_head: bool, enabled: bool) -> (ok: bool)
     ensures ok == (same_pr && same_head && enabled),

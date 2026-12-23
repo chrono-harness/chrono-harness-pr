@@ -900,6 +900,190 @@ fn empty_optional_suite_preserves_required_red_and_can_trigger_readback() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn protection_rejects_the_first_bad_field_before_reading_the_pr() {
+    let wrong_branch = "branch protection not established";
+    let bad_name = "invalid protected check name";
+    for (branch, protected, contexts, checks, why) in [
+        ("other", true, Value::Null, Value::Null, wrong_branch),
+        ("dev", false, json!([]), json!([]), wrong_branch),
+        (
+            "dev",
+            true,
+            Value::Null,
+            Value::Null,
+            "missing protection contexts",
+        ),
+        (
+            "dev",
+            true,
+            json!([""]),
+            Value::Null,
+            "missing protected checks",
+        ),
+        ("dev", true, json!([1]), json!([]), bad_name),
+        ("dev", true, json!(["safe"]), json!([{}]), bad_name),
+        ("dev", true, json!(["\u{3000}"]), json!([]), bad_name),
+        (
+            "dev",
+            true,
+            json!([]),
+            json!([{"context":"a\nb"}]),
+            bad_name,
+        ),
+        (
+            "dev",
+            true,
+            json!([]),
+            json!([]),
+            "empty protected check set",
+        ),
+    ] {
+        let reply = json!({"name":branch, "protected":protected, "protection":{
+            "required_status_checks":{"contexts":contexts,"checks":checks}
+        }});
+        let mut read = branch_protection(&[]);
+        read["stdout"] = json!(reply.to_string());
+        let host = Host::new(vec![read]);
+        let output = host.wait_output(
+            &[
+                "pr-watch",
+                "--protected-receipt",
+                "--pr",
+                "42",
+                "--head-sha",
+                HEAD,
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(69));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=required-set attempts=1 head_sha={HEAD}\n"
+            )
+        );
+        assert!(String::from_utf8(output.stderr).unwrap().contains(why));
+        assert_eq!(
+            host.calls(),
+            [json!({"args":["api","repos/example/host/branches/dev"],"stdin":""})]
+        );
+        assert!(host.waits().is_empty());
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_branch_escapes_path_bytes_and_rechecks_normalized_names() {
+    let branch = "dev/A.b-c_9+%中";
+    let path = "repos/example/host/branches/dev%2FA.b-c_9%2B%25%E4%B8%AD";
+    let name = "chrono / collection";
+    let read = |contexts: Value, checks: Value| {
+        let reply = json!({"name":branch,"protected":true,"protection":{
+            "required_status_checks":{"contexts":contexts,"checks":checks}
+        }});
+        json!({"prefix":["api",path],"stdin":"","stdout":reply.to_string()})
+    };
+    let mut pr = snapshot();
+    pr["data"]["repository"]["pullRequest"]["baseRefName"] = json!(branch);
+    let first = read(json!([]), json!([{"context":name},{"context":name}]));
+    let last = read(json!([name]), json!([]));
+    let host = Host::new(vec![first, api(pr), last]);
+    assert_eq!(
+        host.receipt(
+            &[
+                "pr-watch",
+                "--protected-receipt",
+                "--base",
+                branch,
+                "--pr",
+                "42",
+                "--head-sha",
+                HEAD
+            ],
+            b""
+        ),
+        (
+            0,
+            format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+        )
+    );
+    let calls = host.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["args"], json!(["api", path]));
+    assert_eq!(calls[2], calls[0]);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_timeout_distinguishes_missing_from_running_in_the_union() {
+    let mut policy = branch_protection(&[]);
+    let reply = json!({"name":"dev","protected":true,"protection":{"required_status_checks":{
+        "contexts":["first","first"],"checks":[{"context":"chrono / collection"},{"context":"last"}]
+    }}});
+    policy["stdout"] = json!(reply.to_string());
+    let (exit, line) = receipt_case(
+        "--protected-receipt",
+        vec![policy, api(pending())],
+        HEAD,
+        "10",
+    );
+    assert_eq!(
+        (exit, line),
+        (
+            124,
+            format!("PR_WATCH_RESULT pr=42 outcome=timeout pending=1 missing=2 head_sha={HEAD}\n")
+        )
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn failed_confirmation_or_merge_never_publishes_green() {
+    let name = "chrono / collection";
+    let mut args = open_args();
+    args.extend(["--watch-receipt", "--auto-merge"]);
+    for step in ["required-set", "auto-merge"] {
+        let mut steps = vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(snapshot()),
+            branch_protection(&[name]),
+            api(snapshot()),
+        ];
+        if step == "required-set" {
+            let mut denied = branch_protection(&[name]);
+            denied["exit"] = json!(1);
+            denied["stderr"] = json!("read denied");
+            steps.push(denied);
+        } else {
+            steps.push(branch_protection(&[name]));
+            steps.push(
+                json!({"prefix":["pr","merge"],"stdin":"","stdout":"enabled",
+                "stderr":"denied","exit":1}),
+            );
+        }
+        let host = Host::new(steps);
+        assert_eq!(
+            host.receipt(&args, b""),
+            (
+                69,
+                format!(
+                    "42\nPR_WATCH_RESULT pr=42 outcome=query-unavailable step={step} attempts=1 head_sha={HEAD}\n"
+                )
+            )
+        );
+        let calls = host.calls();
+        assert_eq!(calls.len(), if step == "required-set" { 6 } else { 7 });
+        assert_eq!(calls[3], calls[5]);
+        assert_eq!(
+            calls.iter().filter(|c| is_auto_merge_call(c)).count(),
+            usize::from(step == "auto-merge")
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn protected_receipt_uses_live_protection_and_reports_transport_separately() {
     let name = "chrono / collection";
     let protection = || branch_protection(&[name]);
@@ -2588,6 +2772,86 @@ fn open_auto_merge_preserves_failed_required_checks_without_a_merge_request() {
     assert_eq!((code, result["outcome"].as_str()), (1, Some("failed")));
     assert_eq!(result["checks"][0]["state"], "FAILURE");
     assert!(result.get("auto_merge_requested").is_none());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn queued_merge_requires_the_requested_pr_head_and_nonblank_enablement() {
+    let mut args = open_args();
+    args.push("--auto-merge");
+    for (id, head, enabled) in [
+        ("different", HEAD, "2026-12-12T00:00:00Z"),
+        ("PR_example", OTHER, "2026-12-12T00:00:00Z"),
+        ("PR_example", HEAD, ""),
+        ("PR_example", HEAD, " \t"),
+    ] {
+        let mut observed = pending();
+        observed["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+        let reply = json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":{
+            "id":id, "headRefOid":head, "autoMergeRequest":{"enabledAt":enabled}
+        }}}});
+        let host = Host::new(vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(observed),
+            branch_protection(&["chrono / collection", "extra"]),
+            api(reply),
+        ]);
+        let (code, result) = host.run(&args);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 5);
+        assert!(is_auto_merge_call(&calls[4]));
+        assert_eq!(calls[4]["args"][5], "pr=PR_example");
+        assert_eq!(calls[4]["args"][7], format!("head={HEAD}"));
+        assert_eq!(calls[4]["stdin"], "");
+        assert_eq!(code, 2, "enabledAt={enabled:?}, result={result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert_ne!(result["auto_merge_requested"], true);
+        assert_eq!(
+            result["error"],
+            "auto-merge queue receipt does not match requested PR and head"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn pending_queue_requires_full_coverage_before_validating_a_new_target() {
+    let name = "chrono / collection";
+    let mut args = open_args();
+    args.push("--auto-merge");
+    for (covered, enabled, code, outcome) in [
+        (false, false, 3, "pending"),
+        (true, true, 0, "existing"),
+        (true, false, 2, "unknown"),
+    ] {
+        let mut observed = pending();
+        if enabled {
+            observed["data"]["repository"]["pullRequest"]["autoMergeRequest"] =
+                json!({"enabledAt":"2026-12-12T00:00:00Z"});
+        }
+        let second = if covered { "extra" } else { "different" };
+        let host = Host::new(vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(observed),
+            branch_protection(&[name, second]),
+        ]);
+        host.write_config(json!({"schema":"chrono-pr-config/v3","repository":"example/host",
+            "base":"dev","gh":env!("CARGO_BIN_EXE_chrono-pr-test-gh"),"required_checks":[name,"extra"],
+            "api_timeout_seconds":5,"watch_timeout_seconds":10,"watch_interval_seconds":60,
+            "output_limit_bytes":1048576}));
+        let (exit, result) = host.run(&args);
+        assert_eq!(exit, code, "{result}");
+        assert_eq!(result["outcome"], outcome);
+        if code == 2 {
+            assert_eq!(result["error"], "missing PR node ID for auto-merge");
+        }
+        assert_ne!(result["auto_merge_requested"], true);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(!calls.iter().any(is_auto_merge_call));
+    }
 }
 
 #[test]

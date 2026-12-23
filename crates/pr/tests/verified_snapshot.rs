@@ -448,6 +448,36 @@ fn protected_wait_and_first_failed_context() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn terminal_rows_require_count_order_and_disjoint_timeout_counts() {
+    let mut required = Vec::new();
+    required.push("build".to_string());
+    required.push("test".to_string());
+    let matched = policy::complete_rows(&["build", "test"], 2, &required);
+    let reversed = policy::complete_rows(&["test", "build"], 2, &required);
+    let incomplete = policy::complete_rows(&["build", "test"], 1, &required);
+    assert(matched && !reversed && !incomplete);
+    let mixed = policy::timeout_counts(&["MISSING", "SUCCESS", "MISSING", "QUEUED"]);
+    let settled = policy::timeout_counts(&["FAILURE", "SUCCESS"]);
+    proof { reveal_with_fuel(policy::pending_prefix, 5); }
+    assert(mixed == Ok::<(usize, usize), &'static str>((1usize, 2usize)));
+    assert(settled.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn protected_receipts_distinguish_drift_from_expiry() {
+    use policy::{receipt_label, watch_receipt_exit, ReceiptDetail};
+    let stale = receipt_label(&ReceiptDetail::Stale);
+    let expired = receipt_label(&ReceiptDetail::LegacyDeadline);
+    let failed = receipt_label(&ReceiptDetail::Failure);
+    let green = receipt_label(&ReceiptDetail::Green);
+    let stale_code = watch_receipt_exit(stale);
+    let expired_code = watch_receipt_exit(expired);
+    let failed_code = watch_receipt_exit(failed);
+    let green_code = watch_receipt_exit(green);
+    assert(stale_code == 4 && expired_code == 124 && failed_code == 1 && green_code == 0);
+}
+
+#[cfg(verus_keep_ghost)]
 fn run_ids_disallow_a_sign_even_when_rust_decodes_the_value() {
     use policy::client::run_watch::run_number;
     let plus = run_number(&[b'+', b'7'], Some(7));
