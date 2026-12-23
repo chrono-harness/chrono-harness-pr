@@ -665,6 +665,72 @@ fn local_reminder_opens_only_the_authorized_store(head: &str) {
     expect_snapshot_true(matches!(reminder_change(None), ReminderChange::Remove));
 }
 
+
+#[cfg(verus_keep_ghost)]
+fn verifier_and_mock_exit_before_ordinary_commands() {
+    use publication::offline;
+    let check = || -> (r: Result<(),u8>) ensures r == Err::<(),u8>(7), { Err(7) };
+    let replay = || -> (r: Result<u8,u8>) ensures r == Ok::<u8,u8>(33), { Ok(33) };
+    let absent = offline(false, true, 3, check, replay);
+    assert(absent.is_none());
+    let missing = offline(true, true, 2, check, replay);
+    assert(missing == Some((1u8, Some(7u8))));
+    let ordinary = offline(true, false, 3, check, replay);
+    assert(ordinary == Some((1u8, Some(7u8))));
+    let played = offline(true, true, 3, check, replay);
+    assert(played == Some((33u8, None::<u8>)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn publication_retains_the_first_failure_and_progress() {
+    use publication::{Progress, publish_step, final_output, finish};
+    let zero = || -> (e:u8) ensures e == 7, { 7 };
+    let flush = || -> (r:Result<(),u8>) ensures r == Err::<(),u8>(9), { Err(9) };
+    let short = publish_step(12, 4, Ok(2), zero, flush);
+    assert(short == Progress::<u8>::Continue(6));
+    let retry = publish_step(12, 6, Err((true, 4)), zero, flush);
+    assert(retry == Progress::<u8>::Continue(6));
+    let stopped = publish_step(12, 6, Ok(0), zero, flush);
+    assert(stopped == Progress::<u8>::Complete(6, Err(7)));
+    let last = publish_step(12, 6, Ok(6), zero, flush);
+    assert(last == Progress::<u8>::Complete(12, Err(9)));
+    let empty = || -> (r:(usize, Result<(),u8>)) ensures r == (0usize, Ok::<(),u8>(())), { (0, Ok(())) };
+    let (total, done, status) = final_output(Some((3, 1, 32)), 0, empty);
+    let (code, event) = finish(4, total, done, status);
+    assert(code == 2);
+    assert(event matches Some(f) && f.business == 4 && f.total == 3 && f.written == 1 && f.error == 32);
+    let (len, published, result) = final_output(None, 0, empty);
+    let (ok, none) = finish(69, len, published, result);
+    assert(ok == 69 && none.is_none());
+}
+
+#[cfg(verus_keep_ghost)]
+fn cli_setup_and_local_reminder_boundaries() {
+    use policy::client::{cli_route, CliRoute, setup, Setup, show_hint, receipt_with_hint, CliOutput};
+    use policy::reminders::{store, Store, list_root, Root, list_result};
+    expect_snapshot_true(matches!(cli_route("-h", 1), CliRoute::Help));
+    expect_snapshot_true(matches!(cli_route("-h", 2), CliRoute::PullRequest));
+    expect_snapshot_true(matches!(cli_route("contribution-queue", 3), CliRoute::Queue(1)));
+    expect_snapshot_true(matches!(cli_route("pr-reminders", 1), CliRoute::Reminders));
+    expect_snapshot_true(matches!(cli_route("run-watch", 3), CliRoute::Run));
+    expect_snapshot_true(matches!(setup::<u8,u8>(Err(8), true), Setup::Unavailable));
+    expect_snapshot_true(matches!(setup::<u8,u8>(Err(8), false), Setup::JsonError(8)));
+    expect_snapshot_true(show_hint("pr-merge-watch", false));
+    expect_snapshot_true(!show_hint("pr-open", true));
+    expect_snapshot_true(!show_hint("run-watch", false));
+    let response = receipt_with_hint(Some(CliOutput {
+        exit_code: 69, stdout: "receipt".to_string(), stderr: "first".to_string(),
+    }), "hint");
+    assert(response matches Some(o) && o.exit_code == 69 && o.stdout@ == "receipt"@
+        && o.stderr@ == "first"@ + "hint"@);
+    expect_snapshot_true(matches!(list_root(3, false), Root::Invalid));
+    expect_snapshot_true(matches!(list_root(3, true), Root::Explicit));
+    expect_snapshot_true(matches!(store(false, false, true), Store::Reject));
+    expect_snapshot_true(matches!(store(true, true, false), Store::Reject));
+    expect_snapshot_true(matches!(store(true, false, false), Store::Existing));
+    let (code, error) = list_result::<u8,u8>(Err(11));
+    assert(code == 2 && error == Err::<u8,u8>(11));
+}
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn stdout_write_boundaries() {
     use publication::{WriteStep, write_step, publication_exit};

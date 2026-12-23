@@ -23,12 +23,8 @@ pub mod verified_snapshot;
 #[path = "notification.rs"]
 mod watch_timer;
 
-#[cfg(not(verus_keep_ghost))]
-pub struct CliOutput {
-    pub exit_code: u8,
-    pub stdout: String,
-    pub stderr: String,
-}
+#[cfg(verus_keep_ghost)]
+use super::same_text;
 #[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
@@ -42,11 +38,16 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+#[cfg(not(verus_keep_ghost))]
+use verified_snapshot::same_text;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a1235a80ecf1323e751afc29d2c3b5369d604a766e58851d75c3e93a68a80e7a Read the locale environment variable.
+// verus-boundary 5722b040550b855ee41c280f20a97b7d476d104b6ab76f9c692a750f7d12fe9d Read the locale environment variable.
 fn chinese() -> bool {
-    std::env::var_os("CHRONO_CLI_LOCALE").is_some_and(|value| value == "zh-CN")
+    std::env::var_os("CHRONO_CLI_LOCALE")
+        .as_deref()
+        .and_then(|value| value.to_str())
+        .is_some_and(|locale| same_text(locale, "zh-CN"))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -980,20 +981,21 @@ impl<'a> Client<'a> {
         Ok((value, bytes))
     }
 
-    // verus-boundary 3ea09690ec381f9b8ca66cce6dca020bed89e0182014b45a71b60a8c5503298a Write the SQLite reminder or report its error.
+    // verus-boundary e9eadde2cb9553746e40c4eb4063b211979af3a1ddd891f1e9a39e6fa745f740 Write the SQLite reminder or report its error.
     fn update_reminder(&mut self, number: u64, head: Option<&str>) {
-        if let Err(err) = reminders::update(&self.root, &self.config.repository, number, head) {
+        if let Some(err) = reminder_problem(reminders::update(
+            &self.root,
+            &self.config.repository,
+            number,
+            head,
+        )) {
             self.result["reminder_error"] = json!(err.to_string());
         }
     }
 
-    // verus-boundary 70251e7cfb4f65c90218ed8530d48af2d940cdddb065815cd32e860b6d6e1b33 Render SQLite reminders on stderr for PR commands.
+    // verus-boundary 6551e366f7db77060024228c189212ae5099a7f7230e83aef37003fcea5eb6d7 Render SQLite reminders on stderr for PR commands.
     fn reminder_hint(&mut self, command: &str) -> String {
-        if !matches!(
-            command,
-            "pr-open" | "pr-status" | "pr-watch" | "pr-merge-watch"
-        ) || self.result.get("reminder_error").is_some()
-        {
+        if !show_hint(command, self.result.get("reminder_error").is_some()) {
             return String::new();
         }
         reminders::summary(
@@ -1913,30 +1915,31 @@ pub fn run_with_wait(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2b24714b1fcb64e2ffd4ebd490be04dfe95030874ae595a847e3619b083a4dce Decode the command and publish results through the caller's sink.
+// verus-boundary 46963e473384b24bbf6458178a54c7b05ebb70ff41eeeeb86e0664f6d98194c9 Decode the command and publish results through the caller's sink.
 fn run_with_callbacks(
     raw: &[OsString],
     publish: impl FnMut(u64) -> std::io::Result<()>,
     mut wait: impl FnMut(Duration),
 ) -> CliOutput {
-    if raw.len() == 1 && (raw[0] == "--help" || raw[0] == "-h") {
-        return CliOutput {
-            exit_code: 0,
-            stdout: help(),
-            stderr: String::new(),
-        };
-    }
-    if raw.first().is_some_and(|arg| arg == "contribution-queue") {
-        return contribution_queue::run(&raw[1..]);
-    }
-    if raw.first().is_some_and(|arg| arg == "pr-reminders") {
-        return reminders::list(raw);
-    }
-    let mut result = json!({"schema":"chrono-pr-result/v3","pr_state":null,"merge_commit":null,"command":raw.first().and_then(|s|s.to_str()),"repository":null,"base":null,"pr":null,"expected_head":null,"observed_head":null,"outcome":"unknown","checks":[],"error":null,"receipts":[]});
-    if raw.first().is_some_and(|name| name == "run-watch") {
-        result = json!({"schema":"chrono-run-result/v1","command":"run-watch","repository":null,"run_id":null,"run":null,
-            "expected_head":null,"observed_head":null,"outcome":"unknown","error":null,"receipts":[]});
-    }
+    let command = raw.first().and_then(|s| s.to_str());
+    let mut result = match cli_route(command.unwrap_or_default(), raw.len()) {
+        CliRoute::Help => {
+            return CliOutput {
+                exit_code: 0,
+                stdout: help(),
+                stderr: String::new(),
+            };
+        }
+        CliRoute::Queue(start) => return contribution_queue::run(&raw[start..]),
+        CliRoute::Reminders => return reminders::list(raw),
+        CliRoute::Run => {
+            json!({"schema":"chrono-run-result/v1","command":"run-watch","repository":null,"run_id":null,"run":null,
+            "expected_head":null,"observed_head":null,"outcome":"unknown","error":null,"receipts":[]})
+        }
+        CliRoute::PullRequest => {
+            json!({"schema":"chrono-pr-result/v3","pr_state":null,"merge_commit":null,"command":command,"repository":null,"base":null,"pr":null,"expected_head":null,"observed_head":null,"outcome":"unknown","checks":[],"error":null,"receipts":[]})
+        }
+    };
     let mut stderr = String::new();
     match Args::parse(raw) {
         Err(error) => result["error"] = json!(error),
@@ -1945,16 +1948,18 @@ fn run_with_callbacks(
             if let Ok(number) = args.number() {
                 result["pr"] = json!(number);
             }
-            match Client::new(&args, result.clone(), &mut wait) {
-                Err(_) if args.protected_receipt => {
+            match setup(
+                Client::new(&args, result.clone(), &mut wait),
+                args.protected_receipt,
+            ) {
+                Setup::Unavailable => {
                     return protected_receipt(&args, "query-unavailable", " step=setup attempts=0");
                 }
-                Err(error) => result["error"] = json!(error),
-                Ok(mut client) => {
+                Setup::JsonError(error) => result["error"] = json!(error),
+                Setup::Ready(mut client) => {
                     let receipt = execute_with_receipt(&mut client, &mut args, publish);
                     stderr = client.reminder_hint(&args.command);
-                    if let Some(mut output) = receipt {
-                        output.stderr.push_str(&stderr);
+                    if let Some(output) = receipt_with_hint(receipt, &stderr) {
                         return output;
                     }
                     result = client.result;
@@ -2080,6 +2085,79 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub struct CliOutput {
+    pub exit_code: u8,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub(crate) enum CliRoute { Help, Queue(usize), Reminders, Run, PullRequest }
+
+pub(crate) fn cli_route(command: &str, count: usize) -> (route: CliRoute)
+    ensures route == if count == 1 && (command@ == "--help"@ || command@ == "-h"@) {
+        CliRoute::Help
+    } else if command@ == "contribution-queue"@ { CliRoute::Queue(1) }
+    else if command@ == "pr-reminders"@ { CliRoute::Reminders }
+    else if command@ == "run-watch"@ { CliRoute::Run }
+    else { CliRoute::PullRequest },
+{
+    if count == 1 && (same_text(command, "--help") || same_text(command, "-h")) {
+        CliRoute::Help
+    } else if same_text(command, "contribution-queue") { CliRoute::Queue(1) }
+    else if same_text(command, "pr-reminders") { CliRoute::Reminders }
+    else if same_text(command, "run-watch") { CliRoute::Run }
+    else { CliRoute::PullRequest }
+}
+
+pub(crate) enum Setup<C,E> { Ready(C), Unavailable, JsonError(E) }
+
+pub(crate) fn setup<C,E>(result: Result<C,E>, protected: bool) -> (out: Setup<C,E>)
+    ensures out == match result {
+        Ok(client) => Setup::Ready(client),
+        Err(e) => if protected { Setup::Unavailable } else { Setup::JsonError(e) },
+    },
+{
+    match result {
+        Ok(client) => Setup::Ready(client),
+        Err(_) if protected => Setup::Unavailable,
+        Err(e) => Setup::JsonError(e),
+    }
+}
+
+/// A structured receipt retains its original status and output. Only a
+/// command without a receipt falls through to the JSON result.
+pub(crate) fn receipt_with_hint(receipt: Option<CliOutput>, hint: &str) -> (out: Option<CliOutput>)
+    ensures match receipt {
+        None => out.is_none(),
+        Some(r) => out matches Some(o) && o.exit_code == r.exit_code
+            && o.stdout == r.stdout && o.stderr@ == r.stderr@ + hint@,
+    },
+{
+    match receipt {
+        Some(mut output) => {
+            output.stderr.push_str(hint);
+            Some(output)
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn reminder_problem<E>(update: Result<(),E>) -> (problem: Option<E>)
+    ensures problem == match update { Ok(()) => None, Err(e) => Some(e) },
+{
+    match update { Ok(()) => None, Err(e) => Some(e) }
+}
+
+/// A failed update is already the authoritative diagnostic. Do not
+/// replace it with a second failure from a local summary query.
+pub(crate) fn show_hint(command: &str, failed: bool) -> (show: bool)
+    ensures show == (!failed && (command@ == "pr-open"@ || command@ == "pr-status"@
+        || command@ == "pr-watch"@ || command@ == "pr-merge-watch"@)),
+{
+    !failed && (same_text(command, "pr-open") || same_text(command, "pr-status")
+        || same_text(command, "pr-watch") || same_text(command, "pr-merge-watch"))
+}
+
 pub(crate) enum GithubFailure { RateLimit, Authentication, Integration, Permission, Other }
 
 /// GitHub may return 403 for primary and secondary rate limits.
