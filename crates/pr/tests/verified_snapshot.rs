@@ -240,6 +240,32 @@ fn protected_receipt_green_binds_head_and_all_required_states() {
     expect_snapshot_true(policy::watch_receipt_exit("timeout") == 124);
 }
 
+#[cfg(verus_keep_ghost)]
+fn suite_identity_survives_changes_in_pagination() {
+    proof { reveal_strlit("A"); reveal_strlit("B"); }
+    let first = policy::suite_page_key(None, Some("A"), Some(true), None);
+    assert(first == Ok(Some("A")));
+    let bound = Some(Some("A"));
+    let complete = policy::suite_page_key(bound, Some("A"), Some(false), Some(false));
+    assert(complete == Ok(None));
+    let conflict = policy::suite_page_key(bound, Some("B"), Some(false), Some(false));
+    assert(conflict == Err("check suite identity mismatch"));
+    let reverse = policy::suite_page_key(bound, Some("B"), Some(true), None);
+    assert(reverse == Err("check suite identity mismatch"));
+    let changed = policy::suite_page_key(bound, Some("A"), Some(true), Some(false));
+    assert(changed == Err("inconsistent first check suite page"));
+    let reused = policy::suite_page_key(bound, Some("A"), Some(true), Some(true));
+    assert(reused == Ok(Some("A")));
+    let missing = policy::suite_page_key(None, None, Some(true), None);
+    assert(missing == Err("invalid remote field /id"));
+    let lost = policy::suite_page_key(bound, None, Some(false), None);
+    assert(lost.is_err());
+    let unseen = policy::suite_page_key(Some(None), Some("A"), Some(true), None);
+    assert(unseen.is_err());
+    let unnamed = policy::suite_page_key(Some(None), None, Some(false), None);
+    assert(unnamed == Ok(None));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn snapshot_binding_and_check_pages_require_complete_facts() {
     expect_snapshot_true(policy::repository_envelope(true, false));

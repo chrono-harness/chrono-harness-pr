@@ -241,7 +241,7 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7f2ae5bf143bf3ad56a7bed09862a55e28ed160a1001fcfcee6091743d4897a7 Feed GraphQL pages and suite indexes to continuation, check_run_state and fold_required_checks.
+// verus-boundary 727ea0a8245e81d9dd4f66a72fec7f6bb5e84aa02b0d7e90fc7eaf8edc4d036c Bind suite observations and cached JSON equality to suite_page_key, then check latest membership and fold required checks.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -280,7 +280,7 @@ pub(crate) fn evaluate_checks(
     let mut empty_names = BTreeSet::new();
     let mut required_suites: BTreeMap<&str, (Option<u64>, BTreeSet<u64>)> = BTreeMap::new();
     let mut suites_by_check = BTreeMap::new();
-    let mut suites: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut suites: BTreeMap<u64, (Option<&str>, Vec<u64>)> = BTreeMap::new();
     let nodes;
     if !rollup.is_null() {
         let contexts = &rollup["contexts"];
@@ -320,7 +320,7 @@ pub(crate) fn evaluate_checks(
             }
             Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
         })?;
-        let mut suite_pages = BTreeMap::new();
+        let mut suite_pages: BTreeMap<u64, (&Value, Vec<Value>)> = BTreeMap::new();
         for node in &nodes {
             let mut empty_suite = false;
             let (name, state) = match verified_snapshot::check_context(field(node, "/__typename")?)
@@ -357,11 +357,20 @@ pub(crate) fn evaluate_checks(
                     let suite = &node["checkSuite"];
                     let suite_id = verified_snapshot::positive_id(suite["databaseId"].as_u64())
                         .ok_or("invalid check suite ID")?;
-                    let rows = if latest.pointer("/pageInfo/hasNextPage")
-                        == Some(&Value::Bool(true))
-                    {
-                        let key = field(suite, "/id")?;
-                        let (first, all) = match suite_pages.entry(suite_id) {
+                    let key = text_at(suite, "/id");
+                    let previous = suites.get(&suite_id);
+                    let page_key = verified_snapshot::suite_page_key(
+                        previous.map(|(node, _)| *node),
+                        key,
+                        latest
+                            .pointer("/pageInfo/hasNextPage")
+                            .and_then(Value::as_bool),
+                        suite_pages
+                            .get(&suite_id)
+                            .map(|(first, _)| *first == latest),
+                    )?;
+                    let rows = if let Some(key) = page_key {
+                        let (_, all) = match suite_pages.entry(suite_id) {
                             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                             std::collections::btree_map::Entry::Vacant(entry) => {
                                 let all = read_pages(latest, |cursor| {
@@ -382,12 +391,9 @@ pub(crate) fn evaluate_checks(
                                     )?;
                                     Ok(page["checkRuns"].take())
                                 })?;
-                                entry.insert(((key, latest), all))
+                                entry.insert((latest, all))
                             }
                         };
-                        if *first != (key, latest) {
-                            return Err("inconsistent first check suite page".into());
-                        }
                         all.as_slice()
                     } else {
                         complete(latest)?;
@@ -425,13 +431,13 @@ pub(crate) fn evaluate_checks(
                         }
                     }
                     suites_by_check.insert(id, suite_id);
-                    if let Some(previous) = suites.get(&suite_id) {
+                    if let Some((_, previous)) = previous {
                         if !verified_snapshot::canonical_set_equal(previous, &latest_ids) {
                             return Err("inconsistent latest check set".into());
                         }
                     }
                     let latest = verified_snapshot::contains_check_id(&latest_ids, id);
-                    suites.entry(suite_id).or_insert(latest_ids);
+                    suites.entry(suite_id).or_insert((key, latest_ids));
                     if !latest && !empty {
                         continue;
                     }
@@ -488,7 +494,7 @@ pub(crate) fn evaluate_checks(
             }
         }
     }
-    for (&suite, ids) in &suites {
+    for (&suite, (_, ids)) in &suites {
         let observed_suites: Vec<_> = ids
             .iter()
             .map(|id| suites_by_check.get(id).copied())
