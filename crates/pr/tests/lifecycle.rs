@@ -452,9 +452,12 @@ impl Host {
         let mut command = Command::new(env!("CARGO_BIN_EXE_chrono-pr"));
         if self.root.path().join("git").exists() {
             command
+                .env_clear()
+                .env("UNRELATED_MARKER", "synthetic")
+                .env("GIT_TERMINAL_PROMPT", "1")
                 .env("PATH", self.root.path())
-                .env_remove("CI")
-                .env_remove("GITHUB_ACTIONS");
+                .env("SSH_AUTH_SOCK", "synthetic-socket")
+                .env("XDG_CONFIG_HOME", "synthetic-xdg");
             let event = self.root.path().join("event.json");
             if event.exists() {
                 command
@@ -5285,9 +5288,9 @@ fn register_sync(host: &Host) {
 fn merge_host(reply: Value, exit: i32) -> Host {
     let host = Host::new(vec![
         json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
-        json!({"prefix":["remote","get-url"],"credential":"native","stdin":"",
+        json!({"prefix":["remote","get-url"],"credential":"native","local_env":true,"stdin":"",
             "stdout":"git@github.com:Example/Host.git\n"}),
-        json!({"prefix":["sync-default","--host-root"],"credential":"native","stdin":"",
+        json!({"prefix":["sync-default","--host-root"],"credential":"native","local_env":true,"stdin":"",
             "stdout":reply.to_string(),"exit":exit,"stderr":"worktree diagnostic"}),
     ]);
     register_sync(&host);
@@ -6881,4 +6884,256 @@ fn watch_timeout_overrides_are_parsed_in_order_before_config_validation() {
         assert_eq!(result["receipts"], json!([]));
     }
     assert!(host.calls().is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap(steps: Vec<Value>, changes: Value) -> Host {
+    let host = Host::new(steps);
+    register_pr_policy(&host);
+    let path = host.root.path().join(".chrono-harness/pr-policy.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (key, value) in changes.as_object().unwrap() {
+        if value.is_null() {
+            policy.as_object_mut().unwrap().remove(key);
+        } else {
+            policy[key] = value.clone();
+        }
+    }
+    fs::write(path, policy.to_string()).unwrap();
+    host
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn origin_query(url: &str) -> Value {
+    json!({"prefix":["config","--get"],"stdin":"","stdout":url,"credential":"native","local_env":true})
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn head_query(refs: &str) -> Value {
+    json!({"prefix":["ls-remote","--symref"],"stdin":"","stdout":refs,"credential":"native","local_env":true})
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_failure(host: &Host, expected: &str, count: usize) {
+    let (code, result) = host.run(&open_args());
+    assert_eq!(code, 2, "{result}");
+    assert_eq!(result["command_exit_code"], 2);
+    assert_eq!(result["outcome"], "unknown");
+    assert!(!result.to_string().contains("private-marker"));
+    assert!(!result.to_string().contains("private diagnostic"));
+    assert_eq!(result["error"], expected, "{result}");
+    assert_eq!(result["receipts"], json!([]));
+    assert!(!host.root.path().join(".chrono-harness/pr.json").exists());
+    let calls = host.calls();
+    assert_eq!(calls.len(), count);
+    for (call, argv) in calls.iter().zip([
+        json!(["config", "--get", "remote.origin.url"]),
+        json!(["ls-remote", "--symref", "origin", "HEAD"]),
+    ]) {
+        assert_eq!(call, &json!({"args":argv,"stdin":""}));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_policy_errors_precede_git_and_keep_json() {
+    for key in ["repository", "base"] {
+        let h = bootstrap(vec![], json!({(key):"forced","api_timeout_seconds":0}));
+        bootstrap_failure(
+            &h,
+            "pr-policy.json must leave repository and base to the origin binding",
+            0,
+        );
+    }
+    for timeout in [json!(0), json!(3601), json!("5"), Value::Null] {
+        let h = bootstrap(vec![], json!({"api_timeout_seconds":timeout}));
+        bootstrap_failure(&h, "invalid pr-policy.json API timeout", 0);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_rejects_unbound_origins_before_reading_the_event() {
+    for url in [
+        "ftp://github.com/example/host",
+        "https://github.com@elsewhere/example/host.git",
+        "github.com:no-owner",
+        "git@github.com:example/host/extra",
+    ] {
+        let h = bootstrap(vec![origin_query(url)], json!({"api_timeout_seconds":3600}));
+        fs::write(h.root.path().join("event.json"), "{").unwrap();
+        bootstrap_failure(&h, "origin must identify a GitHub owner/repository", 1);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_event_and_symref_choose_the_first_error() {
+    let origin = origin_query("ssh://git@GITHUB.com:22/example/host.git/\n");
+    let malformed = bootstrap(vec![origin.clone()], json!({}));
+    fs::write(malformed.root.path().join("event.json"), "{").unwrap();
+    let (code, result) = malformed.run(&open_args());
+    assert_eq!(code, 2);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("GitHub event:"),
+        "{result}"
+    );
+    assert_eq!(malformed.calls().len(), 1);
+    assert!(
+        !malformed
+            .root
+            .path()
+            .join(".chrono-harness/pr.json")
+            .exists()
+    );
+    for (refs, error) in [
+        (
+            "ref: refs/heads/bad..name\tHEAD\nref: refs/heads/dev\tHEAD\n",
+            "origin does not advertise a valid default branch",
+        ),
+        (
+            "ref: refs/heads/dev\tHEAD\nref: refs/heads/dev\tHEAD\n",
+            "origin advertises more than one default branch",
+        ),
+        (
+            "ref: refs/tags/dev\tHEAD\nref: refs/heads/dev\tOTHER\n",
+            "origin does not advertise a valid default branch",
+        ),
+    ] {
+        let h = bootstrap(
+            vec![origin.clone(), head_query(refs)],
+            json!({"required_checks":false}),
+        );
+        fs::write(
+            h.root.path().join("event.json"),
+            r#"{"repository":{"full_name":"example/host","default_branch":"bad..ref"}}"#,
+        )
+        .unwrap();
+        bootstrap_failure(&h, error, 2);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_rejects_git_failures_without_exposing_diagnostics() {
+    for (extra, suffix) in [
+        (
+            json!({"exit":9,"bad_bytes":true}),
+            " failed (exit Some(9), signal None)",
+        ),
+        (
+            json!({"signal":"TERM"}),
+            " failed (exit None, signal Some(15))",
+        ),
+        (json!({"bad_bytes":true}), ": output is not UTF-8"),
+    ] {
+        let mut step = origin_query("https://private-marker@github.com/example/host");
+        step["stderr"] = json!("private diagnostic");
+        step.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let h = bootstrap(vec![step], json!({}));
+        bootstrap_failure(
+            &h,
+            &format!("git config --get remote.origin.url{suffix}"),
+            1,
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_checks_all_scopes_before_publication() {
+    for (scoped, error) in [
+        (
+            json!({"other/host":["\t"]}),
+            "pr-policy.json: invalid check for other/host",
+        ),
+        (
+            json!({"A/repo":[],"a/Repo":[]}),
+            "pr-policy.json: invalid or duplicate repository a/Repo",
+        ),
+        (
+            json!({"bad":[""]}),
+            "pr-policy.json: invalid or duplicate repository bad",
+        ),
+        (
+            json!({"example/host":["a\nb"]}),
+            "pr-policy.json: invalid check for example/host",
+        ),
+    ] {
+        let h = bootstrap(
+            vec![
+                origin_query("git://github.com/example/host"),
+                head_query("ref: refs/heads/dev\tHEAD\n"),
+            ],
+            json!({"additional_required_checks_by_repository":scoped}),
+        );
+        bootstrap_failure(&h, error, 2);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_keeps_and_revalidates_a_competing_config() {
+    let mut step = head_query("ref: refs/heads/dev\tHEAD\n");
+    step["config_winner"] = json!(true);
+    let h = bootstrap(
+        vec![origin_query("http://github.com/example/host"), step],
+        json!({}),
+    );
+    let (code, result) = h.run(&open_args());
+    assert_eq!(code, 2, "{result}");
+    assert!(
+        result["error"].as_str().unwrap().contains("missing field"),
+        "{result}"
+    );
+    assert_eq!(
+        fs::read(h.root.path().join(".chrono-harness/pr.json")).unwrap(),
+        b"{}"
+    );
+    assert_eq!(h.calls().len(), 2);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_checks_git_and_generated_byte_limits_separately() {
+    let limit = 1048576;
+    let mut step = origin_query(&"x".repeat(limit + 1));
+    step["exit"] = json!(9);
+    let overflow = bootstrap(vec![step], json!({}));
+    bootstrap_failure(
+        &overflow,
+        "git config --get remote.origin.url: gh output limit exceeded",
+        1,
+    );
+
+    let steps = || {
+        vec![
+            origin_query("https://github.com/example/host"),
+            head_query("ref: refs/heads/dev\tHEAD\n"),
+        ]
+    };
+    let invalid = bootstrap(steps(), json!({"watch_timeout_seconds":0}));
+    bootstrap_failure(
+        &invalid,
+        "invalid PR config: branch, tool, checks or resource bounds",
+        2,
+    );
+    let generated = bootstrap(
+        steps(),
+        json!({"additional_required_checks_by_repository":null}),
+    );
+    let policy = generated.root.path().join(".chrono-harness/pr-policy.json");
+    let mut bytes = fs::read(&policy).unwrap();
+    bytes.pop();
+    let mut prefix = String::from_utf8(bytes).unwrap();
+    prefix.push_str(",\"pad\":\"");
+    prefix.push_str(&"x".repeat(limit - prefix.len() - 2));
+    prefix.push_str("\"}");
+    fs::write(policy, prefix).unwrap();
+    bootstrap_failure(&generated, "generated PR config exceeds byte limit", 2);
 }
