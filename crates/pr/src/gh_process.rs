@@ -66,7 +66,7 @@ impl Write for Stream {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
+verus! {
 pub(crate) struct Call {
     pub child_pid: u32,
     pub stdout: Vec<u8>,
@@ -77,7 +77,63 @@ pub(crate) struct Call {
     pub timed_out: bool,
 }
 
-verus! {
+/// A cancelled command still has a receipt. Only a completed reap followed
+/// by confirmed group absence can resolve a possible exit race.
+pub(crate) fn finish_call(mut call: Call, cancellation: Option<String>, exit_race: bool,
+                           cleanup: Option<String>) -> (out: Call)
+    ensures
+        out.child_pid == call.child_pid,
+        out.stdout@ == call.stdout@,
+        out.stderr@ == call.stderr@,
+        out.exit_code == call.exit_code,
+        out.signal == call.signal,
+        out.timed_out == call.timed_out,
+        out.failure.is_none() == (call.failure.is_none() && cancellation.is_none() && cleanup.is_none()),
+        match call.failure {
+            Some(first) => match out.failure {
+                Some(message) => {
+                    let extra = if exit_race && cleanup.is_none() { None } else { cancellation };
+                    message@ == first@ + suffix(extra) + suffix(cleanup)
+                },
+                None => false,
+            },
+            None => match cancellation {
+                Some(err) => out.failure matches Some(m) && m@ == err@ + suffix(cleanup),
+                None => out.failure == cleanup,
+            },
+        },
+{
+    if !exit_race || cleanup.is_some() || call.failure.is_none() {
+        call.failure = append_failure(call.failure, cancellation);
+    }
+    call.failure = append_failure(call.failure, cleanup);
+    call
+}
+
+pub(crate) open spec fn suffix(issue: Option<String>) -> Seq<char> {
+    match issue { None => Seq::empty(), Some(e) => "; "@ + e@ }
+}
+
+fn append_failure(first: Option<String>, next: Option<String>) -> (out: Option<String>)
+    ensures match first {
+        None => out == next,
+        Some(message) => out matches Some(s) && s@ == message@ + suffix(next),
+    },
+{
+    let Some(mut message) = first else { return next; };
+    if let Some(detail) = next {
+        message.push_str("; ");
+        message.push_str(detail.as_str());
+    }
+    Some(message)
+}
+
+pub(crate) fn possible_exit_race(darwin: bool, denied: bool, missing: bool) -> (possible: bool)
+    ensures possible == (missing || (darwin && denied)),
+{
+    missing || (darwin && denied)
+}
+
 pub(crate) fn is_run_watch(args: &[String]) -> (watch: bool)
     ensures watch == (args.len() >= 2 && args@[0]@ == "run"@ && args@[1]@ == "watch"@),
 {
@@ -143,7 +199,7 @@ pub(crate) fn launch_window(remaining: u128) -> (result: Result<u64, &'static st
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d3d845aa4e2225eb62eaaab929b81f6e9f2c797d0455e07c99d2e56fe20c3756 Spawn gh in a process group and retain bounded streams and kernel status.
+// verus-boundary 3e647651837c6c6e4f5caff5d056027a6186ca38800f42d09b6a4a3b34f33c38 Spawn gh in a process group and retain bounded streams and kernel status.
 pub(crate) fn run(
     root: &Path,
     executable: &Path,
@@ -180,40 +236,65 @@ pub(crate) fn run(
         job.communicate()?
             .limit_time(timeout.saturating_sub(started.elapsed()))
             .read_to(&mut stdout, &mut stderr)?;
-        group::wait(job.pid(), started + timeout)?;
-        job.wait()
+        group::wait(job.pid(), started + timeout)
     })();
-    let (status, failure, timed_out) = match result {
+    let timed_out = result
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
+    let failure = result.err().map(|error| {
+        if timed_out {
+            "process timed out".to_string()
+        } else {
+            error.to_string()
+        }
+    });
+
+    // Signal at most once, while the unreaped leader still pins the group.
+    // Darwin can return EPERM for a group containing only the exited child.
+    let cancellation = failure
+        .as_ref()
+        .and_then(|_| job.send_signal_group(libc::SIGKILL).err());
+    // Observe once, without extending the deadline. A still-running child
+    // cannot turn a denied signal into an exit race by exiting later.
+    let (waited, exit_race) = if let Some(error) = &cancellation {
+        match job.wait_timeout(Duration::ZERO) {
+            Ok(Some(status)) => (
+                Ok(status),
+                possible_exit_race(
+                    cfg!(target_os = "macos"),
+                    error.raw_os_error() == Some(libc::EPERM),
+                    error.raw_os_error() == Some(libc::ESRCH),
+                ),
+            ),
+            Ok(None) => (
+                job.wait_timeout(timeout.saturating_sub(started.elapsed()))
+                    .and_then(|status| status.ok_or_else(|| io::ErrorKind::TimedOut.into())),
+                false,
+            ),
+            Err(e) => (Err(e), false),
+        }
+    } else {
+        (job.wait(), false)
+    };
+    let (status, cleanup) = match waited {
         Ok(status) => (
             Some(status),
-            group::verify_empty(job.pid())
-                .err()
-                .map(|error| error.to_string()),
-            false,
+            group::verify_empty(job.pid()).err().map(|e| e.to_string()),
         ),
-        Err(error) => {
-            let timed_out = error.kind() == io::ErrorKind::TimedOut;
-            // The direct child is still unreaped, so cancellation can only
-            // signal the original process group.
-            job.send_signal_group(libc::SIGKILL)?;
-            (
-                Some(job.wait()?),
-                Some(if timed_out {
-                    "process timed out".into()
-                } else {
-                    error.to_string()
-                }),
-                timed_out,
-            )
-        }
+        Err(e) => (None, Some(format!("wait for child: {e}"))),
     };
-    Ok(Call {
-        child_pid: job.pid(),
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
-        exit_code: status.and_then(|status| status.code()),
-        signal: status.and_then(|status| status.signal()),
-        failure,
-        timed_out,
-    })
+    Ok(finish_call(
+        Call {
+            child_pid: job.pid(),
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+            exit_code: status.and_then(|status| status.code()),
+            signal: status.and_then(|status| status.signal()),
+            failure,
+            timed_out,
+        },
+        cancellation.map(|e| format!("cancel process group: {e}")),
+        exit_race,
+        cleanup,
+    ))
 }

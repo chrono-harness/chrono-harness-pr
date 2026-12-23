@@ -152,6 +152,31 @@ mod publication;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn cancellation_cannot_replace_the_original_failure_or_hide_uncertain_cleanup() {
+    use policy::gh_process::{Call, finish_call, possible_exit_race};
+    let darwin = possible_exit_race(true, true, false);
+    assert(darwin);
+    let denied = possible_exit_race(false, true, false);
+    let other = possible_exit_race(true, false, false);
+    let missing = possible_exit_race(false, false, true);
+    assert(!denied && !other && missing);
+    let over = Call { child_pid: 7, stdout: vec![1u8], stderr: vec![255u8], exit_code: Some(0),
+        signal: None, failure: Some("limit".to_string()), timed_out: false };
+    let done = finish_call(over, Some("denied".to_string()), darwin, None);
+    assert(done.failure matches Some(s) && s@ == "limit"@);
+    assert(done.exit_code == Some(0) && done.stderr@[0] == 255 && done.child_pid == 7);
+    let pending = Call { child_pid: 8, stdout: vec![], stderr: vec![], exit_code: None,
+        signal: None, failure: Some("timeout".to_string()), timed_out: true };
+    let unknown = finish_call(pending, Some("denied".to_string()), darwin, Some("wait".to_string()));
+    assert(unknown.timed_out && unknown.exit_code.is_none());
+    assert(unknown.failure matches Some(s) && s@ == "timeout"@ + "; "@ + "denied"@ + "; "@ + "wait"@);
+    let live = Call { child_pid: 9, stdout: vec![], stderr: vec![], exit_code: None,
+        signal: Some(9), failure: Some("limit".to_string()), timed_out: false };
+    let refused = finish_call(live, Some("denied".to_string()), false, None);
+    assert(refused.failure matches Some(s) && s@ == "limit"@ + "; "@ + "denied"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn origin_only_decorates_creation_and_preserves_the_complete_body() {
     use policy::{OriginFailure, origin_command, origin_status, origin_window, with_origin};
     let bad = origin_command("producer", " ", None, false, false, true, false);
