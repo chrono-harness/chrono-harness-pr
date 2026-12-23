@@ -74,6 +74,12 @@ pub(crate) fn main() {
     }
     // Simulate an independently installed product returning the wrong status.
     if args.first().is_some_and(|arg| arg == "contribution-queue") {
+        // The single-request fixture also reports a corrupt call. Give the
+        // verifier matching counts so its readback reaches the bad record.
+        if args.ends_with(&["--pr".to_owned(), "7".to_owned()]) {
+            fs::write("calls.jsonl", b"{\"args\":[],\"stdin\":\"unexpected\"}\n").unwrap();
+            fs::write("delivered.jsonl", b"{\"index\":0,\"exit\":0}\n").unwrap();
+        }
         std::process::exit(17);
     }
     #[cfg(target_os = "linux")]

@@ -8,6 +8,50 @@ use vstd::prelude::*;
 use vstd::vpanic as panic;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn replay_rejects_the_second_value_and_keeps_the_first_bad_field() {
+    use super::policy::client::offline_contract::{mock_parameters, first_bad_field, mock_target, Target};
+    let good = mock_parameters(2, &[(1,true), (1,true)]);
+    let twice = mock_parameters(2, &[(1,true), (2,true)]);
+    let missing = mock_parameters(2, &[(1,true)]);
+    let wrong = mock_parameters(1, &[(1,false)]);
+    assert(good && !twice && !missing && !wrong);
+    let assigned = |i:usize| -> (ok:bool) ensures ok == (i == 0), { i == 0 };
+    let field = first_bad_field(3, assigned);
+    assert(field.is_none() || field.unwrap() > 1 ==> assigned.ensures((1usize,), true));
+    assert(field == Some(1usize));
+    let bad_method = mock_target(false, false, false, false, Err::<bool,u8>(4));
+    assert(bad_method == Ok::<Target,u8>(Target::Invalid));
+}
+
+#[cfg(verus_keep_ghost)]
+fn replay_and_readback_keep_their_own_first_failure() {
+    use super::policy::client::offline_contract::{validate_request, replay_result, fixture_exit};
+    let bad_url = || -> (r:Result<u8,u8>) ensures r == Err(2u8), { Err(2) };
+    let input = || -> (r:u8) ensures r == 3, { 3 };
+    let live = validate_request(false, false, bad_url, input);
+    let log = validate_request(true, false, bad_url, input);
+    assert(live == Err::<u8,u8>(2u8) && log == Err::<u8,u8>(3u8));
+    let write = |e:u8| -> (r:Result<(),u8>) ensures r == Err(e), { Err(e) };
+    let failed = replay_result(Err(Ok(4u8)), write);
+    let plain = replay_result(Err(Err(5u8)), write);
+    assert(failed == Err::<i32,u8>(4u8) && plain == Err::<i32,u8>(5u8));
+    let ignored = fixture_exit(false, || -> Result<i32,u8> { Err(1) });
+    assert(ignored.is_none());
+}
+
+#[cfg(verus_keep_ghost)]
+fn failure_before_or_after_flush_cannot_report_delivery() {
+    use super::policy::client::offline_contract::{deliver, MockReply};
+    let write = |r:MockReply| -> (out:Result<(),u8>)
+        ensures out == if r == MockReply::ApiFault { Err(2u8) } else { Ok(()) },
+    { match r { MockReply::ApiFault => Err(2), _ => Ok(()) } };
+    let record = |c:i32| -> (out:Result<(),u8>) ensures out == Err(3u8), { Err(3) };
+    let failed = deliver(true, true, write, record);
+    let unsaved = deliver(false, true, write, record);
+    assert(failed == Err::<i32,u8>(2u8) && unsaved == Err::<i32,u8>(3u8));
+}
+
 fn initial_query_requires_unknown(deliberate_timeout: bool, actual_timeout: bool) -> (unknown: bool)
     ensures unknown == (deliberate_timeout || actual_timeout),
 {
@@ -5043,14 +5087,9 @@ fn push_run_readback_rejects_invalid_headers_before_jobs_and_orders_valid_jobs()
     assert_eq!(result["run"]["jobs"][1]["databaseId"], 912);
 }
 
-#[test]
 #[cfg(not(verus_keep_ghost))]
-fn mock_gh_preserves_tape_order_streams_and_delivery_receipts() {
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path();
-    fs::write(cwd.join("tape.json"),
-        r#"[{"path":"/r","params":{},"body":{"z":"树","a":2}},{"path":"/r","params":{},"fault":true},{"path":"/r","params":{},"invalid_json":true}]"#).unwrap();
-    let args = [
+fn mock_get(url: &str) -> [&str; 12] {
+    [
         "api",
         "--hostname",
         "github.com",
@@ -5062,8 +5101,18 @@ fn mock_gh_preserves_tape_order_streams_and_delivery_receipts() {
         "X-GitHub-Api-Version: 2022-11-28",
         "-H",
         "Cache-Control: no-cache",
-        "/r?_cq_observation=00000000000000000000000000000000",
-    ];
+        url,
+    ]
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn mock_gh_preserves_tape_order_streams_and_delivery_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    fs::write(cwd.join("tape.json"),
+        r#"[{"path":"/r","params":{},"body":{"z":"树","a":2}},{"path":"/r","params":{},"fault":true},{"path":"/r","params":{},"invalid_json":true}]"#).unwrap();
+    let args = mock_get("/r?_cq_observation=00000000000000000000000000000000");
     let private = "private diagnostics and response body\n";
     let expected_call = format!(
         "{{\"args\": [{}], \"stdin\": \"\"}}\n",
@@ -5121,20 +5170,7 @@ fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
     .unwrap();
     let gh = cwd.join("gh");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_chrono-pr"), &gh).unwrap();
-    let args = [
-        "api",
-        "--hostname",
-        "github.com",
-        "--method",
-        "GET",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        "X-GitHub-Api-Version: 2022-11-28",
-        "-H",
-        "Cache-Control: no-cache",
-        "/wrong?_cq_observation=00000000000000000000000000000000",
-    ];
+    let args = mock_get("/wrong?_cq_observation=00000000000000000000000000000000");
     let output = Command::new(gh)
         .current_dir(cwd)
         .args(args)
@@ -5142,6 +5178,10 @@ fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+        json!({"exception":"AssertionError","detail":["/wrong","/expected"],"tuple":true})
+    );
     let call: Value = serde_json::from_slice(&fs::read(cwd.join("calls.jsonl")).unwrap()).unwrap();
     assert_eq!(call, json!({"args": args, "stdin": ""}));
     assert!(!cwd.join("delivered.jsonl").exists());
@@ -5726,4 +5766,300 @@ fn contribution_queue_distinguishes_a_denied_read_from_a_throttled_read() {
             assert!(!error.contains("permission") && !error.contains("rights"));
         }
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn replay_case(
+    args: &[&str],
+    request: Option<Value>,
+    input: &str,
+) -> (TempDir, std::process::Output) {
+    let dir = TempDir::new().unwrap();
+    if let Some(request) = request {
+        fs::write(
+            dir.path().join("tape.json"),
+            serde_json::to_vec(&[request]).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir(dir.path())
+        .args(["verify-contribution-queue", "--mock-gh", "exception.json"])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let call: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("calls.jsonl")).unwrap()).unwrap();
+    assert_eq!(call, json!({"args":args,"stdin":input}));
+    (dir, output)
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn mock_query_requires_one_value_per_decoded_key() {
+    let request = json!({"path":"/r","params":{"p":"a b"},"body":7});
+    for (query, accepted) in [
+        ("p=a+b", true),
+        ("%70=a%20b", true),
+        ("p=a+b&%70=other", false),
+        ("p=a+b&p=a+b", false),
+        ("p=no", false),
+        ("q=a+b", false),
+        ("p=a+b&q=", false),
+        (
+            "p=a+b&_cq_observation=00000000000000000000000000000000",
+            false,
+        ),
+    ] {
+        let url = format!("/r?_cq_observation=00000000000000000000000000000000&{query}");
+        let args = mock_get(&url);
+        let (dir, out) = replay_case(&args, Some(request.clone()), "");
+        assert_eq!(
+            out.status.code(),
+            Some(if accepted { 0 } else { 1 }),
+            "{query}"
+        );
+        assert!(out.stderr.is_empty());
+        assert_eq!(dir.path().join("delivered.jsonl").exists(), accepted);
+        if accepted {
+            assert_eq!(out.stdout, b"7\n");
+            assert!(!dir.path().join("exception.json").exists());
+        } else {
+            assert!(out.stdout.is_empty());
+            let detail: Value =
+                serde_json::from_slice(&fs::read(dir.path().join("exception.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                detail,
+                json!({"exception":"AssertionError","detail":args,"tuple":false})
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn mock_request_stops_before_delivery_and_reports_the_first_fault() {
+    let url = "/r?_cq_observation=00000000000000000000000000000000";
+    let mut post = mock_get(url);
+    post[4] = "POST";
+    let request = json!({"path":"/r","params":{},"body":1});
+    for (args, tape, expected) in [
+        (
+            post,
+            Some(json!({})),
+            json!({"exception":"AssertionError","detail":post,"tuple":false}),
+        ),
+        (
+            mock_get(url),
+            Some(json!({})),
+            json!({"exception":"KeyError","key":"path"}),
+        ),
+        (
+            mock_get("/r?bad&later"),
+            Some(request.clone()),
+            json!({"exception":"ValueError","field":"bad"}),
+        ),
+        (
+            mock_get(url),
+            Some(request),
+            json!({"exception":"AssertionError","detail":"input","tuple":false}),
+        ),
+        (mock_get(url), None, Value::Null),
+    ] {
+        let (dir, out) = replay_case(&args, tape, "input");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        assert!(!dir.path().join("delivered.jsonl").exists());
+        let detail: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("exception.json")).unwrap()).unwrap();
+        if expected.is_null() {
+            assert_eq!(
+                detail,
+                json!({"exception":"OSError","errno":2,"path":dir.path().canonicalize().unwrap().join("tape.json")})
+            );
+        } else {
+            assert_eq!(detail, expected);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn mock_flags_preserve_fault_priority_and_body_fallback() {
+    let args = mock_get("/r?_cq_observation=00000000000000000000000000000000");
+    for (flag, expected) in [
+        (Value::Null, false),
+        (json!(false), false),
+        (json!(0), false),
+        (json!(-1), true),
+        (json!(""), false),
+        (json!("no"), true),
+        (json!([]), false),
+        (json!([false]), true),
+        (json!({}), false),
+        (json!({"x":false}), true),
+    ] {
+        let tape = json!({"path":"/r","params":{},"fault":flag,"invalid_json":expected,"body":7});
+        let (dir, out) = replay_case(&args, Some(tape), "");
+        let code = i32::from(expected);
+        assert_eq!(out.status.code(), Some(code));
+        let diagnostic = b"private diagnostics and response body\n".as_slice();
+        assert_eq!(out.stdout, if expected { diagnostic } else { b"7\n" });
+        assert_eq!(out.stderr, if expected { diagnostic } else { b"" });
+        assert!(!dir.path().join("exception.json").exists());
+        let log: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("delivered.jsonl")).unwrap()).unwrap();
+        assert_eq!(log, json!({"index":0,"exit":code}));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn fixture_requires_name_marker_and_self_link() {
+    use std::os::unix::process::CommandExt;
+    let binary = env!("CARGO_BIN_EXE_chrono-pr");
+    for (name, marker, target) in [
+        ("gh", "chrono-pr/v0", binary),
+        (
+            "gh",
+            "chrono-pr/v1",
+            env!("CARGO_BIN_EXE_chrono-pr-test-gh"),
+        ),
+        ("other", "chrono-pr/v1", binary),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(".chrono-pr-offline-replay"), marker).unwrap();
+        std::os::unix::fs::symlink(target, dir.path().join("gh")).unwrap();
+        let out = Command::new(binary)
+            .arg0(name)
+            .current_dir(dir.path())
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("contribution-queue")
+        );
+        assert!(!dir.path().join("calls.jsonl").exists());
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn readback_checks_recorded_stdin_before_url_and_product_exit() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("history.json");
+    let mut history: Value =
+        serde_json::from_str(include_str!("contribution_queue_contract/historical.json")).unwrap();
+    history["cases"][0]["focused"] = json!(7);
+    history["cases"][0]["requests"] = json!([0]);
+    fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args([
+            "verify-contribution-queue",
+            "--python-errors",
+            "--historical",
+        ])
+        .arg(path)
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+        json!({
+            "case":"test_combined_latest_success_and_unrequired_legacy_status_are_eligible [0]",
+            "exception":"AssertionError","detail":{"args":[],"stdin":"unexpected"},"tuple":false
+        })
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn failed_mock_output(broken_pipe: bool, api_fault: bool) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tape.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!([{"path":"/r","params":{},"body":7,"fault":api_fault}])).unwrap(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-pr"));
+    cmd.current_dir(dir.path())
+        .args(["verify-contribution-queue", "--mock-gh", "exception.json"])
+        .args(mock_get(
+            "/r?_cq_observation=00000000000000000000000000000000",
+        ));
+    if broken_pipe {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        cmd.stdout(writer);
+    } else if api_fault {
+        cmd.stderr(fs::File::open(&path).unwrap());
+    } else {
+        cmd.stdout(fs::File::open(&path).unwrap());
+    }
+    let out = cmd.output().unwrap();
+    let delivered = fs::read_to_string(dir.path().join("delivered.jsonl")).ok();
+    assert_eq!((out.status.code(), delivered), (Some(1), None));
+    if api_fault {
+        assert_eq!(out.stdout, b"private diagnostics and response body\n");
+    } else {
+        assert!(!out.stderr.is_empty());
+    }
+    assert!(dir.path().join("calls.jsonl").exists());
+    assert!(!dir.path().join("exception.json").exists());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn read_only_stdout_cannot_publish_a_mock_delivery() {
+    failed_mock_output(false, false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn closed_reader_cannot_publish_a_mock_delivery() {
+    failed_mock_output(true, false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn fault_requires_both_mock_streams_before_delivery() {
+    failed_mock_output(false, true);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn unreadable_call_log_must_not_restart_the_tape() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("calls.jsonl");
+    fs::write(&log, [0xff]).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir(dir.path())
+        .args(["verify-contribution-queue", "--mock-gh", "exception.json"])
+        .args(mock_get(
+            "/r?_cq_observation=00000000000000000000000000000000",
+        ))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+    assert_eq!(fs::read(log).unwrap(), [0xff]);
+    assert!(!dir.path().join("delivered.jsonl").exists());
+    assert!(!dir.path().join("exception.json").exists());
 }

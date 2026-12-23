@@ -94,6 +94,195 @@ pub fn accepts_mock_query(nonce_count: usize, first: &[u8], same_params: bool) -
     nonce_count == 1 && same_params && observation_nonce(first)
 }
 
+/// The parser groups URL-decoded keys. Each group must have exactly one
+/// value, including groups whose first value is the one we expected.
+pub(crate) fn mock_parameters(expected: usize, groups: &[(usize, bool)]) -> (ok: bool)
+    ensures ok == (groups.len() == expected && forall|i:int| 0 <= i < groups.len()
+        ==> (#[trigger] groups@[i]) == (1usize, true)),
+{
+    if groups.len() != expected { return false; }
+    let mut i = 0;
+    while i < groups.len()
+        invariant i <= groups.len(), groups.len() == expected,
+            forall|j:int| 0 <= j < i ==> (#[trigger] groups@[j]) == (1usize, true),
+        decreases groups.len() - i,
+    {
+        if groups[i].0 != 1 || !groups[i].1 {
+            assert(groups@[i as int] != (1usize, true));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub enum Target { Invalid, Changed, Query }
+
+/// Check the method, headers and local target before consulting the tape.
+pub(crate) fn mock_target<E>(get: bool, scheme: bool, fragment: bool, authority: bool,
+    same: Result<bool,E>) -> (out: Result<Target,E>)
+    ensures out == if !get || scheme || fragment || authority { Ok(Target::Invalid) }
+        else { match same {
+            Err(e) => Err(e), Ok(true) => Ok(Target::Query), Ok(false) => Ok(Target::Changed),
+        } },
+{
+    if !get || !local_mock_path(scheme, fragment, authority) { return Ok(Target::Invalid); }
+    match same { Err(e) => Err(e), Ok(equal) => Ok(if equal { Target::Query } else { Target::Changed }) }
+}
+
+pub(crate) fn first_bad_field<F: Fn(usize) -> bool>(count: usize, has_equals: F)
+    -> (bad: Option<usize>)
+    requires forall|i: usize| i < count ==> has_equals.requires((i,)),
+    ensures match bad {
+        Some(k) => k < count && has_equals.ensures((k,), false)
+            && forall|i: usize| i < k ==> has_equals.ensures((i,), true),
+        None => forall|i: usize| i < count ==> has_equals.ensures((i,), true),
+    },
+{
+    let mut i = 0;
+    while i < count
+        invariant i <= count,
+            forall|j: usize| j < count ==> has_equals.requires((j,)),
+            forall|j: usize| j < i ==> has_equals.ensures((j,), true),
+        decreases count - i,
+    {
+        let ok = has_equals(i);
+        assert(has_equals.ensures((i,), ok));
+        if !ok { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// Live replay validates the URL first. Readback rejects recorded input
+/// first, retaining the entire offending call as its diagnostic.
+pub(crate) fn validate_request<T,E,F: FnOnce() -> Result<T,E>, G: FnOnce() -> E>(
+    recorded: bool, empty: bool, url: F, input_error: G,
+) -> (out: Result<T,E>)
+    requires url.requires(()), input_error.requires(()),
+    ensures if empty { url.ensures((), out) } else { match out {
+        Ok(_) => false,
+        Err(e) => if recorded { input_error.ensures((), e) }
+            else { url.ensures((), out) ||
+                ((exists|v:T| #[trigger] url.ensures((), Ok::<T,E>(v)))
+                    && input_error.ensures((), e)) },
+    } },
+{
+    if recorded && !empty { return Err(input_error()); }
+    let result = url();
+    assert(url.ensures((), result));
+    match result {
+        Err(e) => Err(e),
+        Ok(value) => if empty { Ok(value) } else { Err(input_error()) },
+    }
+}
+
+pub enum Flag { Null, Boolean(bool), Number(bool), Sized(usize) }
+
+fn fixture_truth(flag: Flag) -> (yes: bool)
+    ensures yes == match flag {
+        Flag::Null => false, Flag::Boolean(b) => b,
+        Flag::Number(zero) => !zero, Flag::Sized(n) => n > 0,
+    },
+{
+    match flag {
+        Flag::Null => false,
+        Flag::Boolean(b) => b,
+        Flag::Number(zero) => !zero,
+        Flag::Sized(n) => n != 0,
+    }
+}
+
+/// Only an absent log starts a new tape. Never rewind after a read error.
+pub(crate) fn request_index<E>(log: Result<usize,(bool,E)>) -> (out: Result<usize,E>)
+    ensures out == match log {
+        Ok(n) => Ok(n), Err((missing,e)) => if missing { Ok(0usize) } else { Err(e) },
+    },
+{
+    match log {
+        Ok(count) => Ok(count),
+        Err((true,_)) => Ok(0),
+        Err((false,error)) => Err(error),
+    }
+}
+
+/// A failed write or flush cannot become a successful delivery. A failed
+/// receipt write takes precedence even when the intended exit was zero.
+pub(crate) fn deliver<E, W: FnOnce(MockReply) -> Result<(), E>, R: FnOnce(i32) -> Result<(), E>>(
+    fault: bool, invalid: bool, write: W, record: R,
+) -> (out: Result<i32,E>)
+    requires forall|reply: MockReply| write.requires((reply,)),
+        forall|code: i32| record.requires((code,)),
+    ensures exists|reply:MockReply, written:Result<(),E>|
+        #[trigger] write.ensures((reply,), written)
+        && reply == (if fault { MockReply::ApiFault } else if invalid { MockReply::InvalidJson } else { MockReply::Body })
+        && match written {
+            Err(e) => out == Err(e),
+            Ok(_) => exists|code:i32, saved:Result<(),E>| #[trigger] record.ensures((code,), saved)
+                && code == (if fault { 1i32 } else { 0i32 })
+                && out == match saved { Ok(_) => Ok(code), Err(e) => Err(e) },
+        },
+{
+    let reply = mock_reply(fault, invalid);
+    let code = match reply { MockReply::ApiFault => 1, _ => 0 };
+    let written = write(reply);
+    assert(write.ensures((reply,), written));
+    if let Err(e) = written { return Err(e); }
+    let saved = record(code);
+    assert(record.ensures((code,), saved));
+    match saved { Ok(()) => Ok(code), Err(e) => Err(e) }
+}
+
+/// Only a typed fixture exception generates a launcher receipt.
+pub(crate) fn replay_result<T,E,F: FnOnce(T) -> Result<(), E>>(
+    result: Result<i32, Result<T,E>>, save: F,
+) -> (out: Result<i32,E>)
+    requires forall|v:T| save.requires((v,)),
+    ensures match result {
+        Ok(code) => out == Ok(code),
+        Err(Err(error)) => out == Err(error),
+        Err(Ok(v)) => exists|saved: Result<(),E>| #[trigger] save.ensures((v,), saved)
+            && out == match saved { Ok(_) => Ok(1i32), Err(e) => Err(e) },
+    },
+{
+    match result {
+        Ok(code) => Ok(code),
+        Err(Err(error)) => Err(error),
+        Err(Ok(v)) => {
+            let saved = save(v);
+            assert(save.ensures((v,), saved));
+            match saved { Ok(()) => Ok(1), Err(e) => Err(e) }
+        },
+    }
+}
+
+pub(crate) fn fixture_enabled<M: FnOnce() -> bool, L: FnOnce() -> bool>(
+    gh: bool, marker: M, linked: L,
+) -> (yes: bool)
+    requires marker.requires(()), linked.requires(()),
+    ensures
+        yes ==> gh && marker.ensures((), true) && linked.ensures((), true),
+        !yes ==> !gh || marker.ensures((), false)
+            || (marker.ensures((), true) && linked.ensures((), false)),
+{
+    gh && marker() && linked()
+}
+
+pub(crate) fn fixture_exit<E, F: FnOnce() -> Result<i32,E>>(enabled: bool, consume: F)
+    -> (out: Option<(i32,Option<E>)>)
+    requires consume.requires(()),
+    ensures match out {
+        None => !enabled,
+        Some((code, None)) => enabled && consume.ensures((), Ok(code)),
+        Some((code, Some(e))) => enabled && code == 1 && consume.ensures((), Err(e)),
+    },
+{
+    if !enabled { return None; }
+    let result = consume();
+    assert(consume.ensures((), result));
+    Some(match result { Ok(n) => (n, None), Err(e) => (1, Some(e)) })
+}
+
 /// Each UTC timestamp has a whole second or one to nine fractional digits.
 pub open spec fn timestamp_byte(i: int, size: int, b: u8) -> bool {
     if i == size - 1 { b == 90 }
@@ -330,14 +519,11 @@ mod offline {
         })))
     }
 
-    // verus-boundary 1abd39523aeaff1d26b98aeb9c2d044d4eb570c25c1b8060a2dd4f40ff365bae Parse mock URL fields for local_mock_path and accepts_mock_query.
+    // verus-boundary 6239cd8f46cdbfde4650c7700d6d63533fd4e0317e1628b232b303fab99c7334 Parse mock URL fields for local_mock_path and accepts_mock_query.
     fn validate_url(args: &[String], request: &Value) -> Result<String> {
         let Some((url, prefix)) = args.split_last() else {
             return Err(assertion(json!(args), false));
         };
-        if prefix != GET {
-            return Err(assertion(json!(args), false));
-        }
         let url = url
             .trim_start_matches(|c: char| c <= ' ')
             .replace(['\t', '\n', '\r'], "");
@@ -348,21 +534,23 @@ mod offline {
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
         });
-        if !super::local_mock_path(
+        let local = path.strip_prefix("//").unwrap_or(path);
+        match super::mock_target(
+            prefix == GET,
             scheme,
             !fragment.is_empty(),
             path.strip_prefix("//")
                 .is_some_and(|v| !v.is_empty() && !v.starts_with('/')),
-        ) {
-            return Err(assertion(json!(args), false));
-        }
-        let path = path.strip_prefix("//").unwrap_or(path);
-        let expected_path = required_member(request, "path")?;
-        if *expected_path != path {
-            return Err(assertion(json!([path, expected_path]), true));
+            required_member(request, "path").map(|p| p == local),
+        )? {
+            super::Target::Invalid => return Err(assertion(json!(args), false)),
+            super::Target::Changed => return Err(assertion(json!([local, request["path"]]), true)),
+            super::Target::Query => {}
         }
         if !query.is_empty() {
-            if let Some(field) = query.split('&').find(|field| !field.contains('=')) {
+            let fields: Vec<_> = query.split('&').collect();
+            if let Some(i) = super::first_bad_field(fields.len(), |i| fields[i].contains('=')) {
+                let field = fields[i];
                 return Err(Box::new(FixtureException(
                     json!({"exception":"ValueError","field":field}),
                 )));
@@ -380,8 +568,17 @@ mod offline {
         let values = required_member(request, "params")?
             .as_object()
             .ok_or("expected query parameter map")?;
-        let same_params = params.len() == values.len() && params.iter().all(|(key, observed)|
-            matches!(observed.as_slice(), [only] if values.get(key).and_then(Value::as_str) == Some(only)));
+        let groups: Vec<_> = params
+            .iter()
+            .map(|(key, observed)| {
+                let expected = values.get(key).and_then(Value::as_str);
+                (
+                    observed.len(),
+                    observed.first().map(String::as_str) == expected,
+                )
+            })
+            .collect();
+        let same_params = super::mock_parameters(values.len(), &groups);
         if !super::accepts_mock_query(nonces.len(), first.as_bytes(), same_params) {
             return Err(assertion(json!(args), false));
         }
@@ -441,16 +638,17 @@ mod offline {
         }
     }
 
-    // verus-boundary a908324fcd59dbe2c16ef5457d09de978ed359dabb900757bfafd6f1b61575a1 Decode JSON value kinds using fixture truth semantics.
+    // verus-boundary 9a6e184f5366d01a30e72743249bb13d8efd3986ac31a793ea875cf7b5bb63b9 Decode JSON value kinds using fixture truth semantics.
     fn truthy(value: &Value) -> bool {
-        match value {
-            Value::Null => false,
-            Value::Bool(b) => *b,
-            Value::Number(n) => n.as_f64() != Some(0.0),
-            Value::String(s) => !s.is_empty(),
-            Value::Array(items) => !items.is_empty(),
-            Value::Object(fields) => !fields.is_empty(),
-        }
+        use super::Flag;
+        super::fixture_truth(match value {
+            Value::Null => Flag::Null,
+            Value::Bool(b) => Flag::Boolean(*b),
+            Value::Number(n) => Flag::Number(n.as_f64() == Some(0.0)),
+            Value::String(s) => Flag::Sized(s.len()),
+            Value::Array(items) => Flag::Sized(items.len()),
+            Value::Object(fields) => Flag::Sized(fields.len()),
+        })
     }
 
     // verus-boundary 24efded466ddcf5332e027300b7b74521cb377de59c9ac3b2ab7a6c8b7c9355c Normalize newline encodings in captured text.
@@ -474,28 +672,25 @@ mod offline {
         writeln!(file, "{line}")
     }
 
-    // verus-boundary 4134108206e67b09ab2638cd43dc26e0cbc9df9f64c9303cbdbd0fe85b165961 Write the recorded mock exception or forward the fixture exit.
+    // verus-boundary 4ace139d544d8a9a74f7e62cc5a89cb0576ce019f7034a0bfbb9cf744b1bd664 Write the recorded mock exception or forward the fixture exit.
     pub fn replay_mock(args: &[String], receipt: &Path) -> Result<i32> {
-        match consume_mock_request(args) {
-            Err(error) if error.is::<FixtureException>() => {
-                let detail = error.downcast::<FixtureException>().unwrap();
-                fs::write(receipt, serde_json::to_vec(&detail.0)?)?;
-                Ok(1)
-            }
-            result => result,
-        }
+        let result = consume_mock_request(args).map_err(|e| e.downcast::<FixtureException>());
+        super::replay_result(result, |detail| {
+            fs::write(receipt, serde_json::to_vec(&detail.0)?)?;
+            Ok(())
+        })
     }
 
-    // verus-boundary d25f24d335cc0cb18413c2bceee40740a4b2511d0fd8fd9830c6fcff438dda33 Read the recorded exchange and emit the selected mock_reply.
+    // verus-boundary 7392d94b1205a0b9ac910f76fd7fa83bd5580ddcd9418e8208f94fe453c664e7 Read the recorded exchange and emit the selected mock_reply.
     pub(super) fn consume_mock_request(args: &[String]) -> Result<i32> {
         use json_syntax::{JsonParse, JsonValue};
         use std::io::{Read, Write};
 
-        let index = match fs::read_to_string("calls.jsonl") {
-            Ok(text) => splitline_count(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e.into()),
-        };
+        let index = super::request_index(
+            fs::read_to_string("calls.jsonl")
+                .map(|text| splitline_count(&text))
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)),
+        )?;
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input)?;
         append_line(
@@ -513,58 +708,71 @@ mod offline {
         let request = requests
             .get(index)
             .ok_or_else(|| assertion(json!(["unexpected request", args]), true))?;
-        validate_url(args, request)?;
-        if !input.is_empty() {
-            return Err(assertion(json!(input), false));
-        }
-        let mut stdout = std::io::stdout().lock();
-        let mut stderr = std::io::stderr().lock();
-        let exit =
-            match super::mock_reply(truthy(&request["fault"]), truthy(&request["invalid_json"])) {
-                super::MockReply::ApiFault => {
-                    writeln!(stdout, "{PRIVATE}")?;
-                    writeln!(stderr, "{PRIVATE}")?;
-                    1
-                }
-                super::MockReply::InvalidJson => {
-                    writeln!(stdout, "{PRIVATE}")?;
-                    0
-                }
-                super::MockReply::Body => {
-                    required_member(request, "body")?;
-                    let (ordered, _) = JsonValue::parse_slice(&tape)?;
-                    let body = ordered
-                        .as_array()
-                        .and_then(|a| a.get(index))
-                        .and_then(JsonValue::as_object)
-                        .and_then(|o| {
-                            o.entries()
-                                .iter()
-                                .rev()
-                                .find(|(k, _)| k.as_str() == "body")
-                                .map(|(_, v)| v)
-                        })
-                        .ok_or("missing body")?;
-                    writeln!(stdout, "{}", ordered_json(body))?;
-                    0
-                }
-            };
-        stdout.flush()?;
-        stderr.flush()?;
-        append_line(
-            "delivered.jsonl",
-            &format!("{{\"index\": {index}, \"exit\": {exit}}}"),
+        super::validate_request(
+            false,
+            input.is_empty(),
+            || validate_url(args, request),
+            || assertion(json!(input), false),
         )?;
-        Ok(exit)
+        super::deliver(
+            truthy(&request["fault"]),
+            truthy(&request["invalid_json"]),
+            |reply| {
+                // Like the CLI publisher, use File so a bad descriptor is
+                // reported before a delivery can be recorded.
+                use std::os::fd::AsFd;
+                let mut stdout = fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+                match reply {
+                    super::MockReply::ApiFault => {
+                        writeln!(stdout, "{PRIVATE}")?;
+                        let mut stderr =
+                            fs::File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
+                        writeln!(stderr, "{PRIVATE}")?;
+                        stderr.flush()?;
+                    }
+                    super::MockReply::InvalidJson => {
+                        writeln!(stdout, "{PRIVATE}")?;
+                    }
+                    super::MockReply::Body => {
+                        required_member(request, "body")?;
+                        let (ordered, _) = JsonValue::parse_slice(&tape)?;
+                        let body = ordered
+                            .as_array()
+                            .and_then(|a| a.get(index))
+                            .and_then(JsonValue::as_object)
+                            .and_then(|o| {
+                                o.entries()
+                                    .iter()
+                                    .rev()
+                                    .find(|(k, _)| k.as_str() == "body")
+                                    .map(|(_, v)| v)
+                            })
+                            .ok_or("missing body")?;
+                        writeln!(stdout, "{}", ordered_json(body))?;
+                    }
+                }
+                stdout.flush()?;
+                Ok(())
+            },
+            |exit| {
+                append_line(
+                    "delivered.jsonl",
+                    &format!("{{\"index\": {index}, \"exit\": {exit}}}"),
+                )?;
+                Ok(())
+            },
+        )
     }
 
-    // verus-boundary 2386595b3527a5722fca9d27ef453b45204274334e770a381f696af6373691d8 Decode stdin and URL fields from recorded command JSON.
+    // verus-boundary ca8c87d6fb2f34c1bd73b319866873e3c24860db9bf117c5f8eb316e41f0213c Decode stdin and URL fields from recorded command JSON.
     fn validate_call(call: &Value, request: &Value) -> Result<String> {
         let args: Vec<String> = serde_json::from_value(call["args"].clone())?;
-        if call["stdin"] != "" {
-            return Err(assertion(call.clone(), false));
-        }
-        validate_url(&args, request)
+        super::validate_request(
+            true,
+            call["stdin"] == "",
+            || validate_url(&args, request),
+            || assertion(call.clone(), false),
+        )
     }
 
     // verus-boundary 6b04be8cd79f96e10ab8e0f646ace896f88dd7d053da1e39429d2ba2051984e5 Execute the isolated fixture and compare process_observation against its receipts.
@@ -849,30 +1057,34 @@ mod offline {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a8f2aa4d06a9de5e8d2d774ec682e639e5cd5b7c92a0397e76058e914962f0dc Inspect process arguments for the fixture invocation.
+// verus-boundary 300a14673edb9f85373a3672b548daffeb092653f82f115d0bcbb7a0fa90169b Inspect process arguments for the fixture invocation.
 fn is_fixture(program: &std::ffi::OsStr) -> bool {
     let program = std::path::Path::new(program);
-    program.file_name() == Some("gh".as_ref())
-        && std::fs::read(".chrono-pr-offline-replay").is_ok_and(|s| s == b"chrono-pr/v1")
-        && std::fs::read_link("gh")
-            .and_then(std::fs::canonicalize)
-            .ok()
-            .zip(std::env::current_exe().and_then(std::fs::canonicalize).ok())
-            .is_some_and(|(link, exe)| link == exe)
+    fixture_enabled(
+        program.file_name() == Some("gh".as_ref()),
+        || std::fs::read(".chrono-pr-offline-replay").is_ok_and(|s| s == b"chrono-pr/v1"),
+        || {
+            std::fs::read_link("gh")
+                .and_then(std::fs::canonicalize)
+                .ok()
+                .zip(std::env::current_exe().and_then(std::fs::canonicalize).ok())
+                .is_some_and(|(link, exe)| link == exe)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f0477469f4c27ca4d6abaa2fafa21966ed6a1b24b8733313833d7f33b8961c13 Dispatch the fixture process and report its diagnostics.
+// verus-boundary 2207c0ffffab937a5033af474601bffa9d0606aef861a248a8a90d4e10a5abc2 Dispatch the fixture process and report its diagnostics.
 pub fn dispatch_fixture(program: &std::ffi::OsStr) {
-    if !is_fixture(program) {
-        return;
+    if let Some((exit, diagnostic)) = fixture_exit(is_fixture(program), || {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        offline::consume_mock_request(&args)
+    }) {
+        if let Some(error) = diagnostic {
+            eprintln!("{error}");
+        }
+        std::process::exit(exit);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let exit = offline::consume_mock_request(&args).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        1
-    });
-    std::process::exit(exit);
 }
 
 /// Run the offline suite against the binary selected by the caller.
