@@ -359,7 +359,7 @@ fn process_receipt(executable: &Path, argv: &[String], process: &gh_process::Cal
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e3f9feac74684430c86e262122de3908f62fb674f866a90289a9c23d547bef00 Decode the single worktree JSON record and bind its requested branch.
+// verus-boundary 47b6254907ee2cc78bce8443feed0cd8b0d06e372841fc23c27a7f7c730bf57e Decode UTF-8 and the JSON slice selected by origin_payload, then bind_origin to the requested branch.
 fn worktree_origin_line<'a>(bytes: &'a [u8], branch: &str) -> Result<&'a str, String> {
     #[derive(Deserialize)]
     struct OriginBranch {
@@ -368,24 +368,20 @@ fn worktree_origin_line<'a>(bytes: &'a [u8], branch: &str) -> Result<&'a str, St
 
     let invalid = "invalid worktree origin header; see original receipt";
     let text = std::str::from_utf8(bytes).map_err(|_| invalid)?;
-    let mut lines = text.lines();
-    let line = lines.next().ok_or(invalid)?;
-    if lines.next().is_some() {
-        return Err(invalid.into());
-    }
-    let payload = line
-        .strip_prefix("<!-- chrono-ci-worktree-origin/v1 ")
-        .and_then(|value| value.strip_suffix(" -->"))
-        .filter(|value| value.starts_with('{') && !value.contains(['<', '>', '\r']))
-        .ok_or(invalid)?;
+    let (start, stop, end) = verified_snapshot::origin_payload(bytes).ok_or(invalid)?;
+    let payload = text.get(start..stop).ok_or(invalid)?;
     let origin: OriginBranch = serde_json::from_str(payload).map_err(|_| invalid)?;
-    if origin.branch_ref != branch {
-        return Err(format!(
-            "worktree origin branch {:?} does not match requested branch {branch:?}",
-            origin.branch_ref
-        ));
-    }
-    Ok(line)
+    verified_snapshot::bind_origin(
+        text.get(..end).ok_or(invalid)?,
+        &origin.branch_ref,
+        branch,
+        || {
+            format!(
+                "worktree origin branch {:?} does not match requested branch {branch:?}",
+                origin.branch_ref
+            )
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1185,77 +1181,66 @@ impl<'a> Client<'a> {
         Ok((title, body))
     }
 
-    // verus-boundary 5da67c1f4bfa44d9ecdcb2a238263aab60a1f41c9753b58a2c2d60de086e378f Fetch the registered worktree origin record and render the PR body.
+    // verus-boundary c5e7047dd8db57cd0f3634cc7801eaf6ed0b8da983fa91286366e8b7329da139 Resolve and run origin_command in origin_window, retain the receipt, and supply origin_status and with_origin.
     fn creation_body(&mut self, branch: &str, body: String) -> Result<String, String> {
-        let Some(config) = &self.config.worktree_origin else {
-            return Ok(body);
+        use verified_snapshot::{
+            OriginFailure, origin_command, origin_status, origin_window, with_origin,
         };
-        if [&config.program, &config.context]
-            .iter()
-            .any(|value| value.trim().is_empty() || value.contains('\0'))
-        {
-            return Err("worktree_origin requires a program and a context path".into());
-        }
-        let path = self.env.get("PATH");
-        let executable = which::which_in(&config.program, path, &self.root).map_err(|err| {
-            format!(
-                "cannot resolve worktree origin program {}: {err}",
-                config.program
+
+        with_origin(self.config.worktree_origin.as_ref(), body, |config| {
+            let path = self.env.get("PATH");
+            let command = origin_command(
+                &config.program,
+                &config.context,
+                path.map(String::as_str),
+                config.program.trim().is_empty(),
+                config.program.contains('\0'),
+                config.context.trim().is_empty(),
+                config.context.contains('\0'),
+            )?;
+            let executable = which::which_in(command.program, path, &self.root).map_err(|err| {
+                format!(
+                    "cannot resolve worktree origin program {}: {err}",
+                    command.program
+                )
+            })?;
+            let env = command
+                .env
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect();
+            let (timeout, limit) = origin_window(
+                &command.argv,
+                self.budget
+                    .saturating_sub(self.started.elapsed())
+                    .as_nanos(),
+                Duration::from_secs(self.config.api_timeout_seconds).as_nanos(),
+                self.config.output_limit_bytes,
+            )?;
+            let process = gh_process::run(
+                &self.root,
+                &executable,
+                &command.argv,
+                &env,
+                &[],
+                Duration::from_nanos(timeout),
+                limit,
             )
-        })?;
-        let argv = vec![
-            "worktree-origin".into(),
-            "--context".into(),
-            config.context.clone(),
-        ];
-        let env = path
-            .map(|value| ("PATH".to_owned(), value.clone()))
-            .into_iter()
-            .collect();
-        let remaining = self.budget.saturating_sub(self.started.elapsed());
-        if remaining.is_zero() {
-            return Err("operation deadline reached before worktree origin production".into());
-        }
-        let process = gh_process::run(
-            &self.root,
-            &executable,
-            &argv,
-            &env,
-            &[],
-            remaining.min(Duration::from_secs(self.config.api_timeout_seconds)),
-            self.config.output_limit_bytes,
-        )
-        .map_err(|err| format!("worktree origin process: {err}"))?;
-        self.result["receipts"]
-            .as_array_mut()
-            .unwrap()
-            .push(process_receipt(&executable, &argv, &process));
-        if let Some(failure) = process.failure {
-            return Err(format!(
-                "worktree origin process: {failure}; see original receipt"
-            ));
-        }
-        match (process.exit_code, process.signal) {
-            (Some(0), None) => {}
-            (Some(code), _) => {
-                return Err(format!(
-                    "worktree origin process exited {code}; see original receipt"
-                ));
-            }
-            (_, Some(signal)) => {
-                return Err(format!(
-                    "worktree origin process terminated by signal {signal}; see original receipt"
-                ));
-            }
-            _ => {
-                return Err(
-                    "worktree origin process ended without an exit status; see original receipt"
-                        .into(),
-                );
-            }
-        }
-        let line = worktree_origin_line(&process.stdout, branch)?;
-        Ok(format!("{line}\n\n{body}"))
+            .map_err(|err| format!("worktree origin process: {err}"))?;
+            self.result["receipts"]
+                .as_array_mut()
+                .unwrap()
+                .push(process_receipt(&executable, &command.argv, &process));
+            origin_status(process.failure, process.exit_code, process.signal).map_err(|why| {
+                match why {
+                    OriginFailure::Process(e) => format!("worktree origin process: {e}; see original receipt"),
+                    OriginFailure::Exit(code) => format!("worktree origin process exited {code}; see original receipt"),
+                    OriginFailure::Signal(signal) => format!("worktree origin process terminated by signal {signal}; see original receipt"),
+                    OriginFailure::Missing => "worktree origin process ended without an exit status; see original receipt".to_owned(),
+                }
+            })?;
+            worktree_origin_line(&process.stdout, branch).map(str::to_owned)
+        })
     }
 
     // verus-boundary 4fe6a4262005971e463b87a975132aae5dd667d50032480df699a96a8fa26371 Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Execute open_auto_merge under covers_checks.

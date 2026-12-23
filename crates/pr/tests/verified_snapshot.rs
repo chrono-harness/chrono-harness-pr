@@ -152,6 +152,42 @@ mod publication;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn origin_only_decorates_creation_and_preserves_the_complete_body() {
+    use policy::{OriginFailure, origin_command, origin_status, origin_window, with_origin};
+    let bad = origin_command("producer", " ", None, false, false, true, false);
+    assert(bad.is_err());
+    let command = origin_command("producer", "a b", Some("/fixture"), false, false, false, false);
+    assert(command.is_ok());
+    let c = command.unwrap();
+    assert(c.env == Some(("PATH", "/fixture")));
+    assert(c.argv@[2]@ == "a b"@);
+    let expired = origin_window(&c.argv, 0, 50, 4096);
+    assert(expired.is_err());
+    let capped = origin_window(&c.argv, 51, 50, 4096);
+    assert(capped == Ok::<(u64,usize),&str>((50u64,4096usize)));
+    let residual = origin_window(&c.argv, 49, 50, 4096);
+    assert(residual == Ok::<(u64,usize),&str>((49u64,4096usize)));
+    let partial = origin_status(Some(7u8), Some(0), None);
+    assert(partial == Err::<(),OriginFailure<u8>>(OriginFailure::Process(7)));
+    let stopped = origin_status::<u8>(None, None, Some(15));
+    assert(stopped == Err::<(),OriginFailure<u8>>(OriginFailure::Signal(15)));
+    let missing = origin_status::<u8>(None, None, None);
+    assert(missing == Err::<(),OriginFailure<u8>>(OriginFailure::Missing));
+    let wrong = || -> (e:u8) ensures e == 2, { 2 };
+    let rejected = policy::bind_origin("header", "Dev", "dev", wrong);
+    assert(rejected == Err::<&str,u8>(2));
+    let produce = |_:u8| -> (r:Result<String,u8>)
+        ensures r matches Ok(s) && s@ == "header"@, { Ok("header".to_string()) };
+    let original = with_origin(None, "\nrecord\r\n".to_string(), produce);
+    assert(original matches Ok(text) && text@ == "\nrecord\r\n"@);
+    let created = with_origin(Some(1), "\nrecord\r\n".to_string(), produce);
+    assert(created matches Ok(text) && text@ == "header"@ + "\n\n"@ + "\nrecord\r\n"@);
+    let fail = |_:u8| -> (r:Result<String,u8>) ensures r == Err::<String,u8>(3), { Err(3) };
+    let refused = with_origin(Some(1), "body".to_string(), fail);
+    assert(refused == Err::<String,u8>(3));
+}
+
+#[cfg(verus_keep_ghost)]
 fn policy_binding_requires_an_authoritative_branch() {
     let repo = policy::git_origin(Some("ssh"), true, "acme/project", true);
     assert(repo == Some("acme/project"));
