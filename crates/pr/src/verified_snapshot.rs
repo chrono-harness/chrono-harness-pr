@@ -43,6 +43,8 @@ pub use client::{record_pr_observation, snapshot::pull_request_merged};
 #[cfg(verus_keep_ghost)]
 #[path = "gh_process.rs"]
 pub(crate) mod gh_process;
+#[cfg(not(verus_keep_ghost))]
+use crate::gh_process;
 #[cfg(verus_keep_ghost)]
 #[path = "notification.rs"]
 mod watch_timer;
@@ -1534,6 +1536,175 @@ pub fn creation_number(url: Option<&[u8]>, repository: &[u8])
         Some(number) => Ok(number),
         None => Err(invalid),
     }
+}
+
+/// Rust lines() accepts a final LF or CRLF. Keep all other bytes for
+/// validation, including any earlier line ending or an isolated CR.
+pub open spec fn origin_end(bytes: Seq<u8>) -> int {
+    let n = bytes.len() as int;
+    if n > 0 && bytes[n - 1] == 10 {
+        if n >= 2 && bytes[n - 2] == 13 { n - 2 } else { n - 1 }
+    } else { n }
+}
+
+pub open spec fn origin_byte(b: u8) -> bool {
+    b != 10 && b != 13 && b != 60 && b != 62
+}
+
+/// Return both the exact slice for the JSON decoder and the end of the
+/// unchanged header. No second line can be hidden in the JSON whitespace.
+pub(crate) fn origin_payload(bytes: &[u8]) -> (bounds: Option<(usize,usize,usize)>)
+    ensures ({
+        let start = "<!-- chrono-ci-worktree-origin/v1 ".spec_bytes().len() as int;
+        let end = origin_end(bytes@);
+        let stop = end - " -->".spec_bytes().len();
+        let accepted = start < stop && stop <= end <= bytes.len()
+            && prefix_at(bytes@, 0, "<!-- chrono-ci-worktree-origin/v1 ".spec_bytes())
+            && prefix_at(bytes@, stop, " -->".spec_bytes())
+            && bytes@[start] == 123
+            && forall|i:int| start <= i < stop ==> origin_byte(#[trigger] bytes@[i]);
+        bounds == if accepted { Some((start as usize, stop as usize, end as usize)) } else { None }
+    }),
+{
+    let start_marker = "<!-- chrono-ci-worktree-origin/v1 ".as_bytes();
+    let end_marker = " -->".as_bytes();
+    let start = start_marker.len();
+    let mut end = bytes.len();
+    if end > 0 && bytes[end-1] == 10 {
+        end -= 1;
+        if end > 0 && bytes[end-1] == 13 { end -= 1; }
+    }
+    assert(end as int == origin_end(bytes@));
+    if end < end_marker.len() { return None; }
+    let stop = end - end_marker.len();
+    if start >= stop || !has_prefix_at(bytes, 0, start_marker)
+        || !has_prefix_at(bytes, stop, end_marker) || bytes[start] != b'{' {
+        return None;
+    }
+    let mut i = start;
+    while i < stop
+        invariant start <= i <= stop <= bytes.len(),
+            start == "<!-- chrono-ci-worktree-origin/v1 ".spec_bytes().len(),
+            end as int == origin_end(bytes@),
+            stop as int == end - " -->".spec_bytes().len(),
+            forall|j:int| start <= j < i ==> origin_byte(#[trigger] bytes@[j]),
+        decreases stop - i,
+    {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' || b == b'<' || b == b'>' {
+            assert(!origin_byte(bytes@[i as int]));
+            assert(!(forall|j:int| start <= j < stop ==> origin_byte(#[trigger] bytes@[j])));
+            return None;
+        }
+        i += 1;
+    }
+    Some((start,stop,end))
+}
+
+/// Only a record naming this branch can supply the line used by creation.
+pub(crate) fn bind_origin<'a, E, F: FnOnce() -> E>(
+    line: &'a str, reported: &str, branch: &str, mismatch: F,
+) -> (out: Result<&'a str,E>)
+    requires reported@ != branch@ ==> mismatch.requires(()),
+    ensures if reported@ == branch@ { out == Ok::<&str,E>(line) }
+        else { out matches Err(e) && mismatch.ensures((), e) },
+{
+    if same_text(reported, branch) { Ok(line) } else { Err(mismatch()) }
+}
+
+pub(crate) struct OriginCommand<'a> {
+    pub(crate) program: &'a str,
+    pub(crate) argv: [String; 3],
+    pub(crate) env: Option<(&'static str, &'a str)>,
+}
+
+/// The adapter supplies whitespace and embedded-NUL observations from
+/// the two configured fields. Never pass GitHub client settings to the producer.
+pub(crate) fn origin_command<'a>(
+    program: &'a str, context: &str, path: Option<&'a str>,
+    program_blank: bool, program_nul: bool, context_blank: bool, context_nul: bool,
+) -> (out: Result<OriginCommand<'a>, &'static str>)
+    ensures if program_blank || program_nul || context_blank || context_nul {
+        out == Err::<OriginCommand, &str>("worktree_origin requires a program and a context path")
+    } else {
+        out matches Ok(c) && c.program == program && c.argv@[0]@ == "worktree-origin"@
+            && c.argv@[1]@ == "--context"@ && c.argv@[2]@ == context@
+            && c.env == match path { None => None, Some(value) => Some(("PATH", value)) }
+    },
+{
+    if program_blank || program_nul || context_blank || context_nul {
+        return Err("worktree_origin requires a program and a context path");
+    }
+    Ok(OriginCommand {
+        program,
+        argv: ["worktree-origin".to_string(), "--context".to_string(), context.to_string()],
+        env: match path { Some(value) => Some(("PATH", value)), None => None },
+    })
+}
+
+pub(crate) fn origin_window(args: &[String], remaining: u128, api: u128, limit: usize)
+    -> (out: Result<(u64, usize), &'static str>)
+    requires args.len() == 3, args@[0]@ == "worktree-origin"@,
+        remaining <= u64::MAX, 0 < api <= u64::MAX,
+    ensures out == if remaining == 0 {
+        Err("operation deadline reached before worktree origin production")
+    } else {
+        Ok(((if api < remaining { api } else { remaining }) as u64, limit))
+    },
+{
+    match gh_process::command_plan(args, false, remaining, api) {
+        Ok(plan) => Ok((plan.timeout_ns, limit)),
+        Err(_) => Err("operation deadline reached before worktree origin production"),
+    }
+}
+
+mod producer_status {
+pub enum OriginFailure<E> { Process(E), Exit(u32), Signal(i32), Missing }
+}
+pub(crate) use self::producer_status::OriginFailure;
+
+/// Even a valid-looking header is unusable after a failed invocation.
+pub(crate) fn origin_status<E>(failure: Option<E>, code: Option<u32>, signal: Option<i32>)
+    -> (out: Result<(),OriginFailure<E>>)
+    ensures out == match failure {
+        Some(e) => Err(OriginFailure::Process(e)),
+        None => match (code, signal) {
+            (Some(0), None) => Ok(()),
+            (Some(c), _) => Err(OriginFailure::Exit(c)),
+            (None, Some(s)) => Err(OriginFailure::Signal(s)),
+            (None, None) => Err(OriginFailure::Missing),
+        },
+    },
+{
+    if let Some(e) = failure { return Err(OriginFailure::Process(e)); }
+    if helper_success(code, false, signal.is_some()) { return Ok(()); }
+    if let Some(c) = code { return Err(OriginFailure::Exit(c)); }
+    if let Some(s) = signal { return Err(OriginFailure::Signal(s)); }
+    Err(OriginFailure::Missing)
+}
+
+/// The producer is called only from the create arm of materialize_open.
+/// Propagate its error or prefix exactly one line and one blank line.
+pub(crate) fn with_origin<C,E,F: FnOnce(C) -> Result<String,E>>(
+    config: Option<C>, body: String, produce: F,
+) -> (out: Result<String,E>)
+    requires match config { None => true, Some(c) => produce.requires((c,)) },
+    ensures match config {
+        None => out == Ok::<String,E>(body),
+        Some(c) => exists|reply: Result<String,E>| #[trigger] produce.ensures((c,), reply)
+            && match reply {
+                Err(e) => out == Err::<String,E>(e),
+                Ok(line) => out matches Ok(text) && text@ == line@ + "\n\n"@ + body@,
+            },
+    },
+{
+    let Some(c) = config else { return Ok(body); };
+    let reply = produce(c);
+    assert(produce.ensures((c,), reply));
+    let mut text = match reply { Err(e) => return Err(e), Ok(line) => line };
+    text.push_str("\n\n");
+    text.push_str(body.as_str());
+    Ok(text)
 }
 
 pub enum OpenCandidate {

@@ -53,6 +53,25 @@ pub(crate) fn replay(args: &[String]) -> Value {
         args[0..2],
         serde_json::from_value::<Vec<String>>(step["prefix"].clone()).unwrap()
     );
+    if let Some(path) = step["origin_path"].as_str() {
+        assert!(matches_value(
+            std::env::var("PATH").ok().as_deref(),
+            Some(path)
+        ));
+        for key in [
+            "HOME",
+            "GH_HOST",
+            "GH_PROMPT_DISABLED",
+            "SSH_AUTH_SOCK",
+            "UNRELATED_MARKER",
+        ] {
+            assert!(
+                std::env::var_os(key).is_none(),
+                "unexpected origin setting {key}"
+            );
+        }
+        assert_eq!(fs::read(&args[2]).unwrap(), b"local context");
+    }
     if step["local_env"] == true {
         assert!(matches_value(
             std::env::var("SSH_AUTH_SOCK").ok().as_deref(),

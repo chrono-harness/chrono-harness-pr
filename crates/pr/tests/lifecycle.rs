@@ -7137,3 +7137,215 @@ fn bootstrap_checks_git_and_generated_byte_limits_separately() {
     fs::write(policy, prefix).unwrap();
     bootstrap_failure(&generated, "generated PR config exceeds byte limit", 2);
 }
+
+#[cfg(not(verus_keep_ghost))]
+fn run_origin(h: &Host) -> (i32, Value) {
+    let args = open_args();
+    let root = h.root.path();
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", root)
+        .env("HOME", "synthetic-home")
+        .env("GH_TOKEN", "synthetic-helper-token")
+        .env("GITHUB_TOKEN", "synthetic-repository-token")
+        .env("SSH_AUTH_SOCK", "synthetic-socket")
+        .env("UNRELATED_MARKER", "synthetic")
+        .args(&args)
+        .arg("--host-root")
+        .arg(root)
+        .output()
+        .unwrap();
+    Host::json_output(&args, out)
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn origin_program_receives_only_path_and_the_registered_relative_context() {
+    let line = origin_line("integration/change");
+    let body = "review\r\n\nlast line without a newline";
+    for (program, ending) in [("origin-printer", "\r\n"), ("./origin-printer", "")] {
+        let h = Host::new(vec![]);
+        let root = h.root.path();
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_chrono-pr-test-gh"),
+            root.join("origin-printer"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(ORIGIN_CONTEXT).parent().unwrap()).unwrap();
+        fs::write(root.join(ORIGIN_CONTEXT), b"local context").unwrap();
+        fs::write(root.join("body.md"), body).unwrap();
+        let stdout = format!("{line}{ending}");
+        let steps = [
+            resolve(),
+            list(json!([])),
+            json!({"prefix":["worktree-origin","--context"], "stdin":"", "stdout":stdout,
+                "stderr":"local note", "origin_path":root,"credential":"native"}),
+            json!({"prefix":["pr","create"],"stdin":format!("{line}\n\n{body}"),
+                "stdout":"https://github.com/example/host/pull/42\n"}),
+            api(snapshot()),
+        ];
+        fs::write(root.join("steps.json"), serde_json::to_vec(&steps).unwrap()).unwrap();
+        h.worktree_origin(program, ORIGIN_CONTEXT);
+        let (code, result) = run_origin(&h);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "opened");
+        let calls = h.calls();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(
+            calls[2],
+            json!({"args":["worktree-origin","--context",ORIGIN_CONTEXT],"stdin":""})
+        );
+        assert_eq!(calls[3]["stdin"], format!("{line}\n\n{body}"));
+        let receipt = &result["receipts"][2];
+        let argv = receipt["argv"].as_array().unwrap();
+        assert_eq!(
+            fs::canonicalize(argv[0].as_str().unwrap()).unwrap(),
+            fs::canonicalize(root.join("origin-printer")).unwrap()
+        );
+        assert_eq!(
+            argv[1..],
+            [
+                json!("worktree-origin"),
+                json!("--context"),
+                json!(ORIGIN_CONTEXT)
+            ]
+        );
+        assert_eq!(receipt["exit_code"], 0);
+        assert_eq!(receipt["stdout_bytes"], json!(stdout.as_bytes()));
+        assert_eq!(receipt["stderr_bytes"], json!(b"local note"));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn bad_origin_settings_stop_before_launch_but_not_reuse() {
+    for (program, context) in [
+        (" ", ORIGIN_CONTEXT),
+        ("bad\0program", ORIGIN_CONTEXT),
+        ("./absent", "  "),
+        ("./absent", "path\0tail"),
+    ] {
+        let h = Host::new(vec![resolve(), list(json!([]))]);
+        h.worktree_origin(program, context);
+        let (code, result) = run_origin(&h);
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(
+            result["error"],
+            "worktree_origin requires a program and a context path"
+        );
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(h.calls().len(), 2);
+    }
+    let reuse = Host::new(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(snapshot()),
+    ]);
+    reuse.worktree_origin(" ", "");
+    let (code, result) = run_origin(&reuse);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["outcome"], "existing");
+    assert_eq!(reuse.calls().len(), 3);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn origin_rejects_bad_envelopes_and_preserves_raw_bytes() {
+    let line = origin_line("integration/change");
+    for (text, bad_bytes) in [
+        (line.replace("/v1 ", "/v2 "), false),
+        (line.replace(" -->", "-->"), false),
+        (line.replace(" {", "  {"), false),
+        (line.replace("{", "{\r"), false),
+        (line.replace("2026", "<2026"), false),
+        (line.replace("2026", "2026>"), false),
+        (line.replace("2026", "2026\n"), false),
+        (format!("{line}\n\n"), false),
+        (line.clone(), true),
+    ] {
+        let h = Host::new(vec![
+            resolve(),
+            list(json!([])),
+            json!({"prefix":["worktree-origin","--context"],"stdout":text,"bad_bytes":bad_bytes}),
+        ]);
+        h.worktree_origin(env!("CARGO_BIN_EXE_chrono-pr-test-gh"), ORIGIN_CONTEXT);
+        let (code, result) = run_origin(&h);
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(
+            result["error"],
+            "invalid worktree origin header; see original receipt"
+        );
+        assert_eq!(h.calls().len(), 3);
+        let mut expected = Vec::new();
+        if bad_bytes {
+            expected.push(0xff);
+        }
+        expected.extend_from_slice(text.as_bytes());
+        assert_eq!(result["receipts"][2]["stdout_bytes"], json!(expected));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn origin_failure_precedes_valid_output_and_never_creates() {
+    let line = origin_line("integration/change");
+    for (settings, diagnostic) in [
+        (json!({"exit":9}), "worktree origin process exited 9"),
+        (
+            json!({"signal":"TERM"}),
+            "worktree origin process terminated by signal 15",
+        ),
+        (
+            json!({"sleep_ms":1800}),
+            "worktree origin process: process timed out",
+        ),
+        (
+            json!({"stderr":"x".repeat(4097)}),
+            "worktree origin process: gh output limit exceeded",
+        ),
+    ] {
+        let mut step = json!({"prefix":["worktree-origin","--context"], "stdout":line,"stderr":"producer note"});
+        step.as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        let h = Host::new(vec![resolve(), list(json!([])), step]);
+        let mut config: Value = serde_json::from_slice(
+            &fs::read(h.root.path().join(".chrono-harness/pr.json")).unwrap(),
+        )
+        .unwrap();
+        config["api_timeout_seconds"] = json!(1);
+        config["output_limit_bytes"] = json!(4096);
+        h.write_config(config);
+        h.worktree_origin(env!("CARGO_BIN_EXE_chrono-pr-test-gh"), ORIGIN_CONTEXT);
+        let (code, result) = run_origin(&h);
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(
+            result["error"],
+            format!("{diagnostic}; see original receipt")
+        );
+        assert!(result["pr"].is_null());
+        assert_eq!(h.calls().len(), 3);
+        let receipts = result["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 3);
+        let receipt = &receipts[2];
+        if settings.get("stderr").is_some() {
+            assert_eq!(receipt["stderr_bytes"], json!(vec![b'x'; 4096]));
+            assert_eq!(receipt["failure"], "gh output limit exceeded");
+        } else {
+            assert_eq!(receipt["stdout_bytes"], json!(line.as_bytes()));
+            assert_eq!(receipt["stderr_bytes"], json!(b"producer note"));
+            if settings.get("exit").is_some() {
+                assert_eq!(receipt["exit_code"], 9);
+            }
+            if settings.get("signal").is_some() {
+                assert_eq!(receipt["exit_signal"], 15);
+            }
+            if settings.get("sleep_ms").is_some() {
+                assert_eq!(receipt["failure"], "process timed out");
+            }
+        }
+    }
+}
