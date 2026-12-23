@@ -113,6 +113,57 @@ fn every_rule_and_source_must_match_the_protected_set() {
     assert(rules == (true, false, false));
 }
 
+#[cfg(verus_keep_ghost)]
+fn addressed_owners_and_unaddressed_list_entries_differ() {
+    use policy::client::contribution_queue::{pull_target, pull_detail, issue_route, IssueRoute};
+    let list = pull_target(true, None, None);
+    assert(list == Ok::<Option<(u64, bool)>, ()>(None));
+    let missing = pull_target(true, None, Some(7));
+    let wrong = pull_target(true, Some(8), Some(7));
+    assert(missing.is_err() && wrong.is_err());
+    let focus = pull_target(false, Some(7), Some(7));
+    let stub = pull_target(false, Some(7), None);
+    assert(focus == Ok::<_, ()>(Some((7u64, false))));
+    assert(stub == Ok::<_, ()>(Some((7u64, true))));
+    let other = pull_detail(true, Some(8), 7, false);
+    let owner = pull_detail(true, Some(7), 7, false);
+    assert(other == policy::Contribution::RejectChanged && owner == policy::Contribution::ExcludeOwner);
+    let pull = issue_route::<u8,u8>(true, Err(3), None, true);
+    assert(pull == Ok::<_,u8>(IssueRoute::<u8>::Skip));
+    let issue = issue_route(false, Ok::<_,u8>((4u8,false)), Some(11), true);
+    assert(issue == Ok::<_,u8>(IssueRoute::Triage(11,4u8)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn blocked_review_preserves_reasons_and_never_becomes_a_candidate() {
+    use policy::client::contribution_queue::{review_stage, retain_candidate, recheck_ci};
+    let mut reasons = Vec::new();
+    reasons.push(3u8);
+    let stage = review_stage(reasons, || -> (r: Result<Vec<u8>,u8>) ensures r == Err(8u8), { Err(8u8) });
+    assert(stage.is_ok());
+    let mut candidates = Vec::new();
+    let blocked = retain_candidate(7u64, 5u8, stage.unwrap(), &mut candidates);
+    assert(candidates.len() == 0 && blocked.is_some() && blocked.unwrap().1@ == seq![3u8]);
+    let clear = retain_candidate(8u64, 6u8, Vec::<u8>::new(), &mut candidates);
+    assert(clear.is_none() && candidates@ == seq![(8u64, 6u8)]);
+    let skip = recheck_ci(false, || -> (r: Result<(usize,bool),u8>) ensures r == Err(1u8), { Err(1) });
+    let failed = recheck_ci(true, || -> (r: Result<(usize,bool),u8>) ensures r == Ok((1usize,true)), { Ok((1,true)) });
+    assert(skip == Ok::<bool,u8>(false) && failed == Ok::<bool,u8>(false));
+}
+
+#[cfg(verus_keep_ghost)]
+fn inline_values_and_failed_receipts_are_bound_to_the_current_request() {
+    use policy::client::contribution_queue::{queue_argument, queue_option, queue_receipt, scan_target};
+    let inline = queue_argument(Some("--repo"), Some(""), || -> Option<&str> { Some("--pr") });
+    assert(inline == Ok::<_,&str>(("--repo", "")));
+    let value = queue_option("a/b", Some(3), "--pr", "0", Some(0));
+    assert(value == Ok::<_,&str>(("a/b", Some(0i64))));
+    let invalid = scan_target(false, true, Some(0));
+    assert(invalid == Err::<Option<u64>,_>(("invalid_repository", "Use an organization/repository name on github.com")));
+    let failed = queue_receipt(Err::<u8,u8>(5), |e: u8| -> (r: u8) ensures r == e, { e });
+    assert(failed == (2u8, 5u8));
+}
+
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
@@ -139,6 +190,7 @@ fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value,
 enum Through {
     Policy,
     Checks,
+    ChangedPolicy,
     Refresh,
 }
 
@@ -176,6 +228,8 @@ fn run_responses(
     }
     if matches!(through, Through::Refresh) {
         paths.extend([protect.as_str(), &rules, &checks, &status, &checks, &pr]);
+    } else if matches!(through, Through::ChangedPolicy) {
+        paths.extend([protect.as_str(), &rules, &pr]);
     }
     paths.extend(owner);
     let mut steps = vec![];
@@ -415,6 +469,77 @@ fn changed_owner_roster_discards_completed_classifications() {
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
+fn changed_policy_skips_ci_but_still_checks_current_rejections() {
+    let (code, report, _) = run_responses(
+        |path, ordinal, value| {
+            if path.ends_with("/protection") && ordinal == 1 {
+                value["required_status_checks"]["strict"] = json!(true);
+            }
+            if path.ends_with("/pulls/7") && ordinal == 1 {
+                // This changes the rejection set without changing pr_identity.
+                value["mergeable_state"] = json!("dirty");
+            }
+        },
+        true,
+        Through::ChangedPolicy,
+        |_| None,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(report["prs"]["ready"], json!([]));
+    assert_eq!(
+        report["prs"]["waiting"][0]["reasons"],
+        json!([{"code":"policy_changed"},{"code":"snapshot_changed"}])
+    );
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn repository_and_issue_faults_stop_at_the_first_unusable_response() {
+    for (kind, id, expected) in [
+        ("User", 1, "owner_visibility_unknown"),
+        ("Organization", 0, "owner_visibility_unknown"),
+        ("Organization", 1, "repository_changed"),
+    ] {
+        let (code, report, _) = run_responses(
+            |path, _, value| {
+                if path == ROOT {
+                    *value = json!({"id":id,"owner":{"type":kind},"full_name":"other/repo"});
+                }
+            },
+            false,
+            Through::Policy,
+            |_| Some(4),
+        );
+        assert_eq!(code, 2);
+        assert_eq!(report["error"]["code"], expected);
+    }
+    let (code, report, _) = run_responses(
+        |path, _, value| {
+            if path.ends_with("/issues") {
+                *value = json!([
+                    {"pull_request":{}},
+                    {"user":{"login":"Owner"},"number":9},
+                    {"user":{"login":"alice"},"number":11,"state":"open"},
+                    {"user":{"login":"bob"},"number":0,"state":"closed"}
+                ]);
+            }
+        },
+        false,
+        Through::Refresh,
+        |_| Some(12),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(
+        report["error"],
+        json!({"code":"invalid_api_response","message":"Invalid Issue number"})
+    );
+    assert_eq!(report["prs"], json!({"ready":[],"waiting":[]}));
+    assert_eq!(report["issues"]["triage"], json!([]));
+    assert_eq!(report["excluded_owners"], json!({"prs":0,"issues":0}));
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
 fn counted_pages_stop_at_the_first_invalid_observation() {
     let data = fixture();
     let checks = format!("{ROOT}/commits/{}/check-runs", "a".repeat(40));
@@ -639,4 +764,124 @@ fn check_status_and_changed_reread_failures_keep_their_order() {
     );
     assert_eq!(row["ci"]["checks"].as_array().unwrap().len(), 1);
     assert_eq!(row["ci"]["checks"][0]["check_run_id"], 51);
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+fn owner_detail_for_seven(focused: bool, number: u64, stop: Option<usize>) -> (i32, Value) {
+    let data = fixture();
+    let pulls = format!("{ROOT}/pulls");
+    let pr = format!("{pulls}/7");
+    let issues = format!("{ROOT}/issues");
+    let owner = [
+        "/user",
+        "/user/memberships/orgs/the-omega-institute",
+        "/orgs/the-omega-institute/members",
+    ];
+    let mut paths = owner.to_vec();
+    paths.push(ROOT);
+    if !focused {
+        paths.push(&pulls);
+    }
+    paths.push(&pr);
+    if !focused {
+        paths.push(&issues);
+    }
+    paths.extend(owner);
+    let steps = paths
+        .iter()
+        .map(|path| {
+            let mut body = data[*path].clone();
+            if *path == pr {
+                body["number"] = json!(number);
+                body["user"]["login"] = json!("Owner");
+            }
+            json!({"prefix":["api","--hostname"],"stdout":body.to_string()})
+        })
+        .collect();
+    let (code, report, _) = replay_prefix(&paths, steps, focused, stop.unwrap_or(paths.len()));
+    (code, report)
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn focused_owner_must_be_the_requested_pr() {
+    let (code, ok) = owner_detail_for_seven(true, 7, None);
+    assert_eq!(code, 0);
+    assert_eq!(ok["excluded_owners"]["prs"], 1);
+    assert_eq!(ok["snapshot"]["focused_pr"], 7);
+    let (code, error) = owner_detail_for_seven(true, 8, Some(5));
+    assert_eq!(code, 2);
+    assert_eq!(error["schema_version"], "contribution-queue.v1");
+    assert_eq!(error["snapshot"]["focused_pr"], 7);
+    assert_eq!(error["error"]["code"], "invalid_api_response");
+    assert_eq!(error["prs"], json!({"ready":[],"waiting":[]}));
+    assert_eq!(error["excluded_owners"]["prs"], 0);
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn full_scan_rejects_a_different_number_before_owner_exclusion() {
+    let (code, ok) = owner_detail_for_seven(false, 7, None);
+    assert_eq!(code, 0);
+    assert_eq!(ok["excluded_owners"]["prs"], 2);
+    assert_eq!(ok["issues"]["triage"][0]["number"], 11);
+    let (code, error) = owner_detail_for_seven(false, 8, Some(6));
+    assert_eq!(code, 2);
+    assert_eq!(error["error"]["code"], "pr_identity_changed");
+    assert_eq!(error["status"], "error");
+    assert_eq!(error["prs"], json!({"ready":[],"waiting":[]}));
+    assert_eq!(error["issues"]["triage"], json!([]));
+    assert_eq!(error["excluded_owners"], json!({"prs":0,"issues":0}));
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn argument_errors_keep_only_previously_accepted_fields() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempdir().unwrap();
+    let bad = OsStr::from_bytes(&[0xff]);
+    for (more, code, message) in [
+        (
+            vec![bad],
+            "invalid_arguments",
+            "Options must be valid UTF-8",
+        ),
+        (
+            vec![OsStr::new("--pr"), bad],
+            "invalid_arguments",
+            "A repository or PR argument is missing",
+        ),
+        (
+            vec![OsStr::new("--unknown")],
+            "invalid_arguments",
+            "A repository or PR argument is missing",
+        ),
+        (
+            vec![OsStr::new("--unknown=v")],
+            "invalid_arguments",
+            "Unknown contribution queue option",
+        ),
+        (
+            vec![OsStr::new("--pr=9223372036854775808")],
+            "invalid_arguments",
+            "PR number must be an integer",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .current_dir(tmp.path())
+            .env("PATH", tmp.path())
+            .args(["contribution-queue", "--repo=example/repo", "--pr", "7"])
+            .args(more)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["repo"], "example/repo");
+        assert_eq!(report["snapshot"]["focused_pr"], 7);
+        assert_eq!(report["error"], json!({"code":code,"message":message}));
+        assert_eq!(report["prs"], json!({"ready":[],"waiting":[]}));
+    }
 }
