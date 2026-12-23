@@ -1477,6 +1477,57 @@ fn paginated_required_failure_and_suite_members_are_read_from_the_fixed_commit()
     let suite = json!({"data":{"repository":{"nameWithOwner":"example/host"},"node":{"id":"suite-200","databaseId":200,
         "commit":{"oid":HEAD,"repository":{"nameWithOwner":"example/host"}},
         "checkRuns":{"totalCount":2,"pageInfo":{"hasNextPage":false},"nodes":[{"databaseId":101}]}}}});
+    // Only the complete observation's opaque ID differs within each pair.
+    let mut observed = Vec::new();
+    for complete_first in [false, true] {
+        for id in ["suite-200", "other-suite"] {
+            let mut a = first.clone();
+            let mut b = last.clone();
+            b.pointer_mut(path).unwrap()["nodes"][0]["conclusion"] = json!("SUCCESS");
+            let complete = if complete_first { &mut a } else { &mut b };
+            let info = &mut complete.pointer_mut(path).unwrap()["nodes"][0]["checkSuite"];
+            info["id"] = json!(id);
+            info["checkRuns"] = json!({
+                "totalCount":2, "pageInfo":{"hasNextPage":false,"endCursor":null},
+                "nodes":[{"databaseId":100},{"databaseId":101}]
+            });
+            let host = Host::new(vec![api(a), api(b), api(suite.clone())]);
+            let (code, result) = host.status();
+            let calls = host.calls();
+            assert_eq!(result["receipts"].as_array().unwrap().len(), calls.len());
+            assert!(calls.iter().all(|call| call["stdin"] == ""));
+            if let Some(call) = calls.get(2) {
+                let args = call["args"].as_array().unwrap();
+                for field in ["suite=suite-200", "cursor=s1"] {
+                    assert!(args.windows(2).any(|w| w == [json!("-f"), json!(field)]));
+                }
+            }
+            if id == "other-suite" {
+                assert_eq!(result["error"], "check suite identity mismatch");
+            }
+            observed.push((code, result["outcome"].clone(), calls.len()));
+        }
+    }
+    assert_eq!(
+        observed,
+        [
+            (0, json!("passed"), 3),
+            (2, json!("unknown"), 3),
+            (0, json!("passed"), 3),
+            (2, json!("unknown"), 2),
+        ]
+    );
+
+    // A second paged view may reuse the continuation only for the same first page.
+    let mut changed = last.clone();
+    changed.pointer_mut(path).unwrap()["nodes"][0]["checkSuite"]["checkRuns"]["pageInfo"]["endCursor"] =
+        json!("other-cursor");
+    let host = Host::new(vec![api(first.clone()), api(changed), api(suite.clone())]);
+    let (code, result) = host.status();
+    assert_eq!(code, 2);
+    assert_eq!(result["error"], "inconsistent first check suite page");
+    assert_eq!(host.calls().len(), 3);
+
     let host = Host::new(vec![
         api(first.clone()),
         api(last.clone()),

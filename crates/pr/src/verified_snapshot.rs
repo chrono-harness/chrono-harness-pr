@@ -186,6 +186,42 @@ pub(crate) fn context_page(
     }
 }
 
+/// Compare opaque node IDs within this snapshot, including a complete view
+/// of a previously paged suite. Some(None) is a prior view without an ID.
+/// Only two paged views must also agree on the first page before cache reuse.
+pub(crate) fn suite_page_key<'a>(
+    previous: Option<Option<&str>>, observed: Option<&'a str>,
+    more: Option<bool>, cached_first_matches: Option<bool>,
+) -> (result: Result<Option<&'a str>, &'static str>)
+    ensures result == if more == Some(true) && observed.is_none() {
+        Err("invalid remote field /id")
+    } else if previous.is_some() && (previous.unwrap().is_some() != observed.is_some()
+        || (observed.is_some() && previous.unwrap().is_some()
+            && previous.unwrap().unwrap()@ != observed.unwrap()@)) {
+        Err("check suite identity mismatch")
+    } else if more != Some(true) {
+        Ok(None)
+    } else if cached_first_matches == Some(false) {
+        Err("inconsistent first check suite page")
+    } else {
+        Ok(observed)
+    },
+{
+    let paged = more == Some(true);
+    if paged && observed.is_none() { return Err("invalid remote field /id"); }
+    if let Some(first) = previous {
+        let agrees = match (first, observed) {
+            (Some(a), Some(b)) => same_text(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !agrees { return Err("check suite identity mismatch"); }
+    }
+    if !paged { return Ok(None); }
+    if cached_first_matches == Some(false) { return Err("inconsistent first check suite page"); }
+    Ok(observed)
+}
+
 pub(crate) fn suite_page(
     node: &str, key: &str, id: Option<u64>, suite: u64,
     commit: Option<&str>, head: &str, repository: Option<&str>, repo: &str,
