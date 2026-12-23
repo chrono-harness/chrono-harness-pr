@@ -334,13 +334,10 @@ impl Args {
             .map(String::as_str)
             .ok_or_else(|| format!("missing {key}"))
     }
-    // verus-boundary f73657b9ac00d6d2f7c9b7f6041095752b682ed1270f4f6192009ee00c754c64 Decode a decimal CLI value for positive_id.
+    // verus-boundary 08b35f75069833394a7389c834f4e63ca36ffd5a4eb31e723b6c6b8c47f72119 Pass CLI bytes and Rust's bounded u64 conversion to run_number.
     fn run_id(&self) -> Result<u64, String> {
         let raw = self.get("--run")?;
-        if !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("invalid run ID".into());
-        }
-        verified_snapshot::positive_id(raw.parse::<u64>().ok())
+        run_watch::run_number(raw.as_bytes(), raw.parse::<u64>().ok())
             .ok_or_else(|| "invalid run ID".into())
     }
     // verus-boundary 95dbeef6685be74e2ef59e4cb8cf9ad9c8cafc1aa13d916f8e2e05de72f66a49 Decode the PR argument for parse_pr_number.

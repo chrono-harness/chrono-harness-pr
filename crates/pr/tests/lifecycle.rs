@@ -3892,6 +3892,21 @@ fn pr_wait_uses_one_run_then_rechecks_the_original_pr() {
         assert_eq!(result["observed_head"], HEAD);
         assert_eq!(result["run"], wrong);
         assert_eq!(host.calls().len(), 2);
+
+        let mut drift = done.clone();
+        drift[key] = json!(value);
+        let host = Host::new(vec![
+            api(pending()),
+            run_view(&run),
+            json!({"prefix":["run","watch"]}),
+            run_view(&drift),
+        ]);
+        let (code, result) = host.run(&args);
+        assert_eq!(code, 2);
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(result["observed_head"], HEAD);
+        assert_eq!(result["run"], drift);
+        assert_eq!(host.calls().len(), 4);
     }
     let host = Host::new(vec![
         api(pending()),
@@ -3927,6 +3942,66 @@ fn pr_wait_uses_one_run_then_rechecks_the_original_pr() {
     let host = Host::new(vec![api(snapshot())]);
     assert_eq!(host.run(&args).0, 0);
     assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn run_arguments_reject_signs_zero_overflow_and_non_ascii_before_gh() {
+    let host = Host::new(vec![]);
+    for id in ["+857", "0", "18446744073709551616", "８５７"] {
+        for args in [
+            &["run-watch", "--run", id][..],
+            &["pr-watch", "--pr", "42", "--head-sha", HEAD, "--run", id][..],
+        ] {
+            let (exit, result) = host.run(args);
+            assert_eq!(exit, 2, "{result}");
+            assert_eq!(result["error"], "invalid run ID");
+        }
+    }
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn readback_pins_the_observed_attempt_and_head_and_keeps_the_first_error() {
+    let mut first = push_run();
+    first["attempt"] = json!(7);
+    let mut last = first.clone();
+    last["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/7");
+    last["status"] = json!("completed");
+    last["conclusion"] = json!("success");
+    last["headSha"] = json!(OTHER);
+    for changed_attempt in [false, true] {
+        if changed_attempt {
+            last["attempt"] = json!(8);
+            last["jobs"][0]["databaseId"] = json!(0);
+        }
+        let host = Host::new(vec![
+            run_view(&first),
+            json!({"prefix":["run","watch"]}),
+            run_view(&last),
+        ]);
+        let (exit, result) = host.run(&["run-watch", "--run", "0857"]);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3);
+        let args = calls[2]["args"].as_array().unwrap();
+        assert_eq!(args[2], "857");
+        assert_eq!(&args[args.len() - 2..], &[json!("--attempt"), json!("7")]);
+        assert_eq!(result["expected_head"], first["headSha"]);
+        if changed_attempt {
+            assert_eq!(exit, 2, "{result}");
+            assert_eq!(
+                result["error"],
+                "GitHub returned a different or invalid workflow run"
+            );
+            assert_eq!(result["run"], first);
+        } else {
+            assert_eq!(exit, 4, "{result}");
+            assert_eq!(result["outcome"], "stale");
+            assert_eq!(result["observed_head"], OTHER);
+            assert_eq!(result["run"], last);
+        }
+    }
 }
 
 #[test]
@@ -4000,6 +4075,18 @@ fn run_watch_failure_preserves_the_run_and_diagnostic() {
         json!(b"watch failed")
     );
     assert_eq!(host.calls().len(), 2);
+
+    let host = Host::new(vec![
+        run_view(&run),
+        json!({"prefix":["run","watch"]}),
+        json!({"prefix":["run","view"],"stderr":"read failed","exit":1}),
+    ]);
+    let (exit, result) = host.run(&["run-watch", "--run", "857"]);
+    assert_eq!(exit, 2);
+    assert_eq!(result["outcome"], "unknown");
+    assert_eq!(result["run"], run);
+    assert_eq!(result["receipts"][2]["stderr_bytes"], json!(b"read failed"));
+    assert_eq!(host.calls().len(), 3);
 }
 
 #[test]

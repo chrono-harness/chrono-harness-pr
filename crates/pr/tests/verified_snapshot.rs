@@ -421,6 +421,15 @@ fn gh_output_keeps_previous_bytes_and_only_the_accepted_prefix() {
 
 
 #[cfg(verus_keep_ghost)]
+fn run_ids_disallow_a_sign_even_when_rust_decodes_the_value() {
+    use policy::client::run_watch::run_number;
+    let plus = run_number(&[b'+', b'7'], Some(7));
+    let zero = run_number(&[b'0'], Some(0));
+    let valid = run_number(&[b'0', b'7'], Some(7));
+    assert(plus.is_none() && zero.is_none() && valid == Some(7u64));
+}
+
+#[cfg(verus_keep_ghost)]
 fn run_header_requires_a_trigger(url: &str, head: &str, trigger: &str)
     requires policy::sha_format(head.spec_bytes()), trigger@.len() > 0,
 {
