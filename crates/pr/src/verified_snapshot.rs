@@ -101,6 +101,40 @@ pub(crate) fn graphql_field(key: &str) -> (flag: &'static str)
     if same_text(key, "number") { "-F" } else { "-f" }
 }
 
+/// Decode with serde's depth and number bounds first. Only publish that value
+/// after inspecting the same bytes for ambiguous object members.
+pub(crate) fn checked_response<'a, T, D, I>(bytes: &'a [u8], decode: D, inspect: I)
+    -> (result: Result<T, String>)
+    where D: FnOnce(&'a [u8]) -> Result<T, String>,
+          I: FnOnce(&'a [u8]) -> Result<Option<String>, String>,
+    requires decode.requires((bytes,)), inspect.requires((bytes,)),
+    ensures exists|parsed: Result<T, String>| #[trigger] decode.ensures((bytes,), parsed)
+        && match parsed {
+            Err(error) => result == Err::<T, String>(error),
+            Ok(value) => exists|members: Result<Option<String>, String>|
+                #[trigger] inspect.ensures((bytes,), members) && match members {
+                    Err(error) => result == Err::<T, String>(error),
+                    Ok(Some(key)) => result matches Err(e) && e@ == "duplicate JSON member "@ + key@,
+                    Ok(None) => result == Ok::<T, String>(value),
+                },
+        },
+{
+    let parsed = decode(bytes);
+    assert(decode.ensures((bytes,), parsed));
+    let value = match parsed { Err(error) => return Err(error), Ok(value) => value };
+    let members = inspect(bytes);
+    assert(inspect.ensures((bytes,), members));
+    match members {
+        Err(error) => Err(error),
+        Ok(Some(key)) => {
+            let mut message = "duplicate JSON member ".to_string();
+            message.push_str(key.as_str());
+            Err(message)
+        }
+        Ok(None) => Ok(value),
+    }
+}
+
 /// Charge the actual two-stream byte count once across root, context and suite reads.
 /// A successful last read may consume the remaining budget exactly.
 pub(crate) fn fetch_page<T, F: FnOnce(usize) -> Result<(T, usize), String>>(remaining: usize, read: F)
@@ -783,6 +817,53 @@ pub fn merge_state(state: &str, merged: bool) -> (label: Option<&'static str>)
     if !merged && same_text(state, "open") { Some("OPEN") }
     else if same_text(state, "closed") { Some(if merged { "MERGED" } else { "CLOSED" }) }
     else { None }
+}
+
+pub enum GetFailure {
+    Unavailable,
+    Nonzero(u32),
+    Signal(i32),
+    MissingStatus,
+    InvalidJson,
+}
+
+/// Only successful GETs may supply queue evidence. A failed process can still
+/// provide a diagnostic body, but that body cannot become an observation.
+pub(crate) fn queue_get<'a, T, D>(
+    timed_out: bool, failed: bool, code: Option<u32>, signal: Option<i32>,
+    stdout: &'a [u8], decode: D,
+) -> (result: Result<T, GetFailure>)
+    where D: FnOnce(&'a [u8]) -> Result<T, String>,
+    requires decode.requires((stdout,)),
+    ensures if timed_out || failed { result == Err::<T, GetFailure>(GetFailure::Unavailable) }
+        else { match code {
+            Some(0) => exists|json: Result<T, String>| #[trigger] decode.ensures((stdout,), json)
+                && match json {
+                    Ok(value) => result == Ok::<T, GetFailure>(value),
+                    Err(_) => result == Err::<T, GetFailure>(GetFailure::InvalidJson),
+                },
+            Some(n) => result == Err::<T, GetFailure>(GetFailure::Nonzero(n)),
+            None => result == Err::<T, GetFailure>(match signal {
+                Some(s) => GetFailure::Signal(s),
+                None => GetFailure::MissingStatus,
+            }),
+        } },
+{
+    let failure = if timed_out || failed { Some(()) } else { None };
+    match command_reply(failure, code, signal, false) {
+        CommandReply::TransportFailure(_) | CommandReply::CreationUrl => Err(GetFailure::Unavailable),
+        CommandReply::Signal(s) => Err(GetFailure::Signal(s)),
+        CommandReply::MissingStatus => Err(GetFailure::MissingStatus),
+        CommandReply::Nonzero(n) => Err(GetFailure::Nonzero(n)),
+        CommandReply::Json => {
+            let json = decode(stdout);
+            assert(decode.ensures((stdout,), json));
+            match json {
+                Ok(value) => Ok(value),
+                Err(_) => Err(GetFailure::InvalidJson),
+            }
+        }
+    }
 }
 
 /// Only a successfully completed gh invocation supplies bytes for an operation response.

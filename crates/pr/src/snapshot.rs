@@ -553,19 +553,24 @@ pub fn pull_request_merged(state: &str) -> (merged: bool)
 /// Keep serde_json's depth and number limits; inspect object entries before
 /// accepting a response, because selecting one of two remote facts is ambiguous.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4fc85114caefbe1dd6d2e9e6884941e479e56ada0d4331052c08625bacbfd12b Parse JSON and reject duplicate object keys before field lookup.
+// verus-boundary a5e050e096635792327bcf803c9901b7623a5a76743398c6eff5174c0efbf9a9 Supply serde decoding and json-syntax's first redundant key across all objects to checked_response.
 pub(crate) fn response(bytes: &[u8]) -> Result<Value, String> {
     use json_syntax::{JsonFragment, JsonParse, JsonValue};
-    let parsed = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    let (syntax, _) = JsonValue::parse_slice(bytes).map_err(|e| e.to_string())?;
-    for (_, fragment) in syntax.traverse() {
-        if let JsonFragment::Value(JsonValue::Object(object)) = fragment {
-            for (key, _) in object.entries() {
-                if object.redundant_index_of(key).is_some() {
-                    return Err(format!("duplicate JSON member {key}"));
+    verified_snapshot::checked_response(
+        bytes,
+        |input| serde_json::from_slice(input).map_err(|e| e.to_string()),
+        |input| {
+            let (syntax, _) = JsonValue::parse_slice(input).map_err(|e| e.to_string())?;
+            for (_, fragment) in syntax.traverse() {
+                if let JsonFragment::Value(JsonValue::Object(object)) = fragment {
+                    for (key, _) in object.entries() {
+                        if object.redundant_index_of(key).is_some() {
+                            return Ok(Some(key.to_string()));
+                        }
+                    }
                 }
             }
-        }
-    }
-    Ok(parsed)
+            Ok(None)
+        },
+    )
 }

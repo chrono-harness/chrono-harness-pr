@@ -225,7 +225,7 @@ impl GitHub {
             .collect();
         Ok(Self { root, environment })
     }
-    // verus-boundary d53cd92ba76cc394d87ed80fa4b5a53d026467b6968ad4ea0ab1dd7f1ea09ddf Invoke gh and decode its JSON response or process error.
+    // verus-boundary 52bdc347e70943c15b5d19c4149141e34592554dcd9fc6f3dbbec5381eee8d19 Invoke gh and map queue_get's verified result to a queue diagnostic.
     pub fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
         let mut query = params
             .iter()
@@ -267,30 +267,37 @@ impl GitHub {
             usize::MAX,
         )
         .map_err(|_| unavailable())?;
-        if call.timed_out || call.failure.is_some() {
-            return Err(unavailable());
-        }
-        if call.exit_code != Some(0) {
-            let mut error = format!("GitHub GET failed: {path}.");
-            if let Some(code) = call.exit_code {
-                let body = crate::snapshot::response(&call.stdout).ok();
-                if let Some(hint) = crate::github_guidance(code, &call.stderr, body.as_ref()) {
-                    error.push_str(&format!(" gh exited {code}. {hint}"));
-                } else {
-                    error = format!(
-                        "GitHub GET failed: {path}; check repository, Members/read:org, Actions, Checks and Administration read rights"
-                    );
-                }
-            } else if let Some(signal) = call.signal {
-                error.push_str(&format!(" gh terminated by signal {signal}."));
-            }
-            return Err(Error::new("api_error", error));
-        }
-        serde_json::from_slice(&call.stdout).map_err(|_| {
-            Error::new(
+        use crate::verified_snapshot::{GetFailure, queue_get};
+        queue_get(
+            call.timed_out,
+            call.failure.is_some(),
+            call.exit_code,
+            call.signal,
+            &call.stdout,
+            crate::snapshot::response,
+        )
+        .map_err(|failure| match failure {
+            GetFailure::Unavailable => unavailable(),
+            GetFailure::InvalidJson => Error::new(
                 "invalid_api_response",
                 format!("GitHub GET returned invalid JSON: {path}"),
-            )
+            ),
+            GetFailure::Nonzero(code) => {
+                let body = crate::snapshot::response(&call.stdout).ok();
+                let error = if let Some(hint) = crate::github_guidance(code, &call.stderr, body.as_ref()) {
+                    format!("GitHub GET failed: {path}. gh exited {code}. {hint}")
+                } else {
+                    format!(
+                        "GitHub GET failed: {path}; check repository, Members/read:org, Actions, Checks and Administration read rights"
+                    )
+                };
+                Error::new("api_error", error)
+            }
+            GetFailure::Signal(signal) => Error::new(
+                "api_error",
+                format!("GitHub GET failed: {path}. gh terminated by signal {signal}."),
+            ),
+            GetFailure::MissingStatus => Error::new("api_error", format!("GitHub GET failed: {path}.")),
         })
     }
     // verus-boundary b3dacc5ebe0a7ded96bbc2c9f00672a05d8b2ef4d234d41e76c441fb748b4d83 Decode GitHub lists and project JSON keys for page_total, page_keys and queue_page_state.

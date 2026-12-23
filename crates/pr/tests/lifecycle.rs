@@ -3709,6 +3709,45 @@ fn merge_text_does_not_override_a_nonzero_exit() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn library_open_prefixes_the_number_before_the_terminal_receipt() {
+    for red in [false, true] {
+        let mut observed = snapshot();
+        if red {
+            observed.pointer_mut(CONTEXT_NODES).unwrap()[0]["conclusion"] = json!("FAILURE");
+        }
+        let mut steps = vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(snapshot()),
+            branch_protection(&["chrono / collection"]),
+            api(observed),
+        ];
+        if !red {
+            steps.push(branch_protection(&["chrono / collection"]));
+        }
+        let host = Host::new(steps);
+        let mut args: Vec<std::ffi::OsString> = open_args().into_iter().map(Into::into).collect();
+        args.push("--watch-receipt".into());
+        args.push("--host-root".into());
+        args.push(host.root.path().into());
+        let output = chrono_pr::run(&args);
+        assert!(output.stderr.is_empty(), "{}", output.stderr);
+        let outcome = if red {
+            "red check=chrono / collection state=FAILURE"
+        } else {
+            "green"
+        };
+        assert_eq!(
+            output.stdout,
+            format!("42\nPR_WATCH_RESULT pr=42 outcome={outcome} head_sha={HEAD}\n")
+        );
+        assert_eq!(output.exit_code, if red { 1 } else { 0 });
+        assert_eq!(host.calls().len(), if red { 5 } else { 6 });
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn opening_publishes_the_number_before_waiting_for_bound_checks() {
     let name = "chrono / collection";
     for draft in [false, true] {
@@ -4421,6 +4460,11 @@ fn ordinary_queries_make_no_state_and_duplicate_remote_json_never_passes() {
         (r#""number":42"#, r#""number":1,"number":42"#, "number"),
         (r#""number":42"#, r#""nu\u006dber":1,"number":42"#, "number"),
         (r#""data":"#, r#""data":null,"data":"#, "data"),
+        (
+            r#""conclusion":"SUCCESS""#,
+            r#""conclusion":"FAILURE","concl\u0075sion":"SUCCESS""#,
+            "conclusion",
+        ),
     ];
     let mut replies = vec![good.clone()];
     for (key, repeated, _) in cases {
@@ -4434,6 +4478,7 @@ fn ordinary_queries_make_no_state_and_duplicate_remote_json_never_passes() {
     for (_, _, key) in cases {
         let (code, report) = h.status();
         assert_eq!(code, 2);
+        assert_eq!(report["outcome"], "unknown");
         assert!(
             report
                 .to_string()
