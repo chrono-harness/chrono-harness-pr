@@ -137,24 +137,15 @@ struct Args {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
-    // verus-boundary 56e02eabeae3e3301e77db8b5e01f0e3273416e22037faa533489bdad6e2e738 Decode OS arguments for valid_watch_interval, watch_run_options, head_options and message_options.
+    // verus-boundary 25d4e05709d9dcb2bde5acbb26d56abd74a568721c098e0b3005b24703bef4b0 Decode OS strings and spellings for parse_action, check_switch, check_value, cli_interval, initial_id, watch_run_options, cli_head and message_options.
     fn parse(raw: &[OsString]) -> Result<Self, String> {
         let raw = raw
             .iter()
             .map(|s| s.to_str().ok_or("arguments must be UTF-8"))
             .collect::<Result<Vec<_>, _>>()?;
         let command = *raw.first().ok_or("missing command; use --help")?;
-        if ![
-            "pr-open",
-            "pr-status",
-            "pr-watch",
-            "pr-merge-watch",
-            "run-watch",
-        ]
-        .contains(&command)
-        {
-            return Err("unknown command; use --help".into());
-        }
+        use verified_snapshot::{ClientAction, InitialId, OptionError, Switch, ValueKey};
+        let action = verified_snapshot::parse_action(command)?;
         let mut result = Self {
             command: command.into(),
             values: BTreeMap::new(),
@@ -172,158 +163,110 @@ impl Args {
         let mut index = 1;
         while index < raw.len() {
             let flag = raw[index];
-            if flag == "--allow-conflict" && matches!(command, "pr-open" | "pr-status" | "pr-watch")
-            {
-                if result.allow_conflict {
-                    return Err("duplicate --allow-conflict".into());
+            let switch = match flag {
+                "--allow-conflict" => Some((Switch::Conflict, &mut result.allow_conflict)),
+                "--resolve-head" => Some((Switch::Open, &mut result.resolve_head)),
+                "--draft" => Some((Switch::Open, &mut result.draft)),
+                "--auto-merge" => Some((Switch::Open, &mut result.auto_merge)),
+                "--watch-receipt" => Some((Switch::Open, &mut result.watch_receipt)),
+                "--protected-receipt" | "--legacy-receipt" => {
+                    Some((Switch::Receipt, &mut result.protected_receipt))
                 }
-                result.allow_conflict = true;
-                index += 1;
-                continue;
-            }
-            if flag == "--resolve-head" && command == "pr-open" {
-                if result.resolve_head {
-                    return Err("duplicate --resolve-head".into());
-                }
-                result.resolve_head = true;
-                index += 1;
-                continue;
-            }
-            if matches!(flag, "--protected-receipt" | "--legacy-receipt") && command == "pr-watch" {
-                if result.protected_receipt {
-                    return Err("select exactly one receipt mode".into());
-                }
-                result.protected_receipt = true;
-                result.legacy_receipt = flag == "--legacy-receipt";
-                index += 1;
-                continue;
-            }
-            if flag == "--no-deadline" && command == "pr-merge-watch" {
-                if result.no_deadline {
-                    return Err("duplicate --no-deadline".into());
-                }
-                result.no_deadline = true;
-                index += 1;
-                continue;
-            }
-            if flag == "--until-terminal" && command == "pr-watch" {
-                if result.until_terminal {
-                    return Err("duplicate --until-terminal".into());
-                }
-                result.until_terminal = true;
-                index += 1;
-                continue;
-            }
-            if command == "pr-open"
-                && matches!(flag, "--draft" | "--auto-merge" | "--watch-receipt")
-            {
-                let option = match flag {
-                    "--draft" => &mut result.draft,
-                    "--auto-merge" => &mut result.auto_merge,
-                    _ => &mut result.watch_receipt,
-                };
-                if *option {
-                    return Err(format!("duplicate {flag}"));
-                }
-                *option = true;
-                index += 1;
-                continue;
-            }
-            let common = ["--host-root", "--config", "--head-sha"];
-            let specific = if command == "run-watch" {
-                &["--run"][..]
-            } else if command == "pr-merge-watch" {
-                &["--pr", "--repository", "--timeout-seconds"][..]
-            } else if command == "pr-status" {
-                &["--pr", "--base"][..]
-            } else if command == "pr-open" {
-                &[
-                    "--head",
-                    "--title",
-                    "--body-file",
-                    "--message-file",
-                    "--base",
-                    "--repository",
-                    "--timeout-seconds",
-                    "--api-timeout-seconds",
-                    "--interval-seconds",
-                ][..]
-            } else {
-                &[
-                    "--pr",
-                    "--run",
-                    "--base",
-                    "--repository",
-                    "--timeout-seconds",
-                    "--api-timeout-seconds",
-                    "--interval-seconds",
-                ][..]
+                "--until-terminal" => Some((Switch::Terminal, &mut result.until_terminal)),
+                "--no-deadline" => Some((Switch::NoDeadline, &mut result.no_deadline)),
+                _ => None,
             };
-            if !common.contains(&flag) && !specific.contains(&flag) {
-                return Err(format!("unknown option {flag}"));
+            let diagnostic = |error| match error {
+                OptionError::Unknown => format!("unknown option {flag}"),
+                OptionError::Duplicate => format!("duplicate {flag}"),
+                OptionError::Receipt => "select exactly one receipt mode".into(),
+                OptionError::Missing => format!("missing value for {flag}"),
+                OptionError::Invalid => format!("invalid or repeated option {flag}"),
+            };
+            if let Some((key, field)) = switch {
+                verified_snapshot::check_switch(&action, key, *field).map_err(diagnostic)?;
+                *field = true;
+                if flag == "--legacy-receipt" {
+                    result.legacy_receipt = true;
+                }
+                index += 1;
+                continue;
             }
-            let value = *raw
-                .get(index + 1)
-                .ok_or_else(|| format!("missing value for {flag}"))?;
-            if value.is_empty()
-                || value.contains('\0')
-                || value.starts_with("--")
-                || result.values.insert(flag.into(), value.into()).is_some()
-            {
-                return Err(format!("invalid or repeated option {flag}"));
-            }
+            let key = match flag {
+                "--host-root" | "--config" | "--head-sha" => ValueKey::Common,
+                "--head" | "--title" | "--body-file" | "--message-file" => ValueKey::Open,
+                "--pr" => ValueKey::Pr,
+                "--run" => ValueKey::Run,
+                "--base" => ValueKey::Base,
+                "--repository" => ValueKey::Repository,
+                "--timeout-seconds" => ValueKey::Timeout,
+                "--api-timeout-seconds" => ValueKey::ApiTimeout,
+                "--interval-seconds" => ValueKey::Interval,
+                _ => ValueKey::Unknown,
+            };
+            let next = raw.get(index + 1).copied();
+            let value = verified_snapshot::check_value(
+                &action,
+                key,
+                result.values.contains_key(flag),
+                next,
+                next.is_some_and(|value| value.contains('\0')),
+            )
+            .map_err(diagnostic)?;
+            result.values.insert(flag.into(), value.into());
             index += 2;
         }
         if let Some(interval) = result.values.get("--interval-seconds") {
-            let seconds = interval.parse::<u64>().ok();
-            if !matches!(interval.as_bytes().first(), Some(b'1'..=b'9'))
-                || !seconds.is_some_and(verified_snapshot::valid_watch_interval)
-            {
-                return Err("--interval-seconds requires an integer from 60 to 3600".into());
-            }
-            result.interval_seconds = seconds;
+            let seconds =
+                verified_snapshot::cli_interval(interval.as_bytes(), interval.parse().ok())
+                    .ok_or("--interval-seconds requires an integer from 60 to 3600")?;
+            result.interval_seconds = Some(seconds);
         }
-        if command == "pr-watch" && result.values.contains_key("--run") {
-            result.run_id()?;
-            if !verified_snapshot::watch_run_options(
-                result.protected_receipt,
-                result.until_terminal,
-                result.interval_seconds.is_some(),
-            ) {
-                return Err("--run selects one run using the configured interval; incompatible with receipt modes, --until-terminal and --interval-seconds".into());
+        match verified_snapshot::initial_id(
+            &action,
+            result.values.contains_key("--run"),
+            result.no_deadline,
+            result.values.contains_key("--timeout-seconds"),
+        )? {
+            InitialId::SelectedRun => {
+                result.run_id()?;
+                if !verified_snapshot::watch_run_options(
+                    result.protected_receipt,
+                    result.until_terminal,
+                    result.interval_seconds.is_some(),
+                ) {
+                    return Err("--run selects one run using the configured interval; incompatible with receipt modes, --until-terminal and --interval-seconds".into());
+                }
             }
+            InitialId::Run => {
+                result.run_id()?;
+            }
+            InitialId::Merge => {
+                result.number()?;
+            }
+            InitialId::None => {}
         }
-        if command == "run-watch" {
-            result.run_id()?;
-            if !result.values.contains_key("--head-sha") {
-                return Ok(result);
-            }
-        }
-        if command == "pr-merge-watch" {
-            if result.no_deadline && result.values.contains_key("--timeout-seconds") {
-                return Err("choose either --no-deadline or --timeout-seconds".into());
-            }
-            result.number()?;
-            if !result.values.contains_key("--head-sha") {
-                return Ok(result);
-            }
-        }
-        if verified_snapshot::head_options(
+        if verified_snapshot::cli_head(
+            &action,
             result.resolve_head,
             result.values.contains_key("--head-sha"),
         )? && !snapshot::sha(result.get("--head-sha")?)
         {
             return Err("--head-sha must be 40 lowercase hex digits".into());
         }
-        if command == "pr-open" {
-            open_head(result.get("--head")?)?;
-            verified_snapshot::message_options(
-                result.values.contains_key("--message-file"),
-                result.values.contains_key("--title"),
-                result.values.contains_key("--body-file"),
-            )?;
-        } else if command != "run-watch" {
-            result.number()?;
+        match action {
+            ClientAction::Open => {
+                open_head(result.get("--head")?)?;
+                verified_snapshot::message_options(
+                    result.values.contains_key("--message-file"),
+                    result.values.contains_key("--title"),
+                    result.values.contains_key("--body-file"),
+                )?;
+            }
+            ClientAction::Snapshot(_) => {
+                result.number()?;
+            }
+            ClientAction::RunWatch | ClientAction::MergeWatch => {}
         }
         Ok(result)
     }
@@ -348,10 +291,10 @@ impl Args {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d8a5da3b7c351091c6dd1c3672074bb7d20b13eda96773e392dc34bdf937a4c3 Split the GitHub path into owner and project strings.
+// verus-boundary 77a6f032b3c0580c9bf23313266c374214cc6e5ae4b9bc02cf3090dd0025290f Split the GitHub path for repository_path and github_name.
 fn valid_repository(value: &str) -> bool {
     value.split_once('/').is_some_and(|(owner, name)| {
-        repository_part(owner) && (name == ".github" || repository_part(name))
+        verified_snapshot::repository_path(repository_part(owner), name, repository_part(name))
     })
 }
 
@@ -362,33 +305,22 @@ fn repository_part(part: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5f2b51d03d5e231ac54378ae77e6ff720b54e078d607b7cbcdc1386ea5ea0c17 Split an optional owner from the CLI branch reference.
+// verus-boundary 42c81b4c4f7f9e12ef7f62b2d0f7ada973465bc9d02fd19c431d720755ffd2a5 Decode the optional owner and pass both components to head_syntax.
 fn open_head(value: &str) -> Result<(Option<&str>, &str), String> {
     let (owner, name) = match value.split_once(':') {
-        Some((owner, name)) if repository_part(owner) => (Some(owner), name),
-        Some(_) => return Err("invalid head owner".into()),
+        Some((owner, name)) => (Some(owner), name),
         None => (None, value),
     };
-    if !branch(name) {
-        return Err("invalid head branch".into());
-    }
+    verified_snapshot::head_syntax(owner.map(repository_part), branch(name))?;
     Ok((owner, name))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b5262843813fa1b78d8a49115eea6e071f92fee37357073f64cfa583787c244e Extract Git reference syntax facts for valid_branch.
+// verus-boundary b34dbae2d8a1a3f2dba6504ecf4874a95228be06702b7e83471e91d42b9ccf12 Supply UTF-8 bytes and Unicode control and whitespace observations to valid_branch.
 fn branch(value: &str) -> bool {
     verified_snapshot::valid_branch(
-        !value.is_empty(),
-        value == "@",
-        value.starts_with(['-', '/']) || value.ends_with('/'),
-        value.contains("..") || value.contains("@{") || value.contains("//"),
-        value
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c)),
-        value
-            .split('/')
-            .any(|p| p.starts_with('.') || p.ends_with('.') || p.ends_with(".lock")),
+        value.as_bytes(),
+        value.chars().any(|c| c.is_control() || c.is_whitespace()),
     )
 }
 
@@ -1299,7 +1231,7 @@ impl<'a> Client<'a> {
         Ok(format!("{line}\n\n{body}"))
     }
 
-    // verus-boundary 1e9140d98965184fe0fbbf3d2630a365ee61866cf1c351f4a22e3781547a46a1 Execute open_candidate, accept_open_readback and open_auto_merge with covers_checks before queuing.
+    // verus-boundary 4fe6a4262005971e463b87a975132aae5dd667d50032480df699a96a8fa26371 Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Execute open_auto_merge under covers_checks.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1319,7 +1251,7 @@ impl<'a> Client<'a> {
         );
         self.result["expected_head"] = json!(head);
         self.result["observed_head"] = json!(observed);
-        if !verified_snapshot::same_text(observed, head) {
+        if verified_snapshot::observed_head_is_stale(observed, head) {
             self.result["outcome"] = json!("stale");
             return Ok(());
         }
@@ -1345,7 +1277,8 @@ impl<'a> Client<'a> {
             ],
             &[],
         )?;
-        let mut items = Vec::new();
+        let mut count = 0;
+        let mut only_number = None;
         for item in list.as_array().ok_or("invalid PR list")? {
             if let Some(requested_owner) = owner {
                 let actual_owner = snapshot::field(item, "/headRepositoryOwner/login")?;
@@ -1359,12 +1292,15 @@ impl<'a> Client<'a> {
                     continue;
                 }
             }
-            items.push(item);
+            // Keep validating all rows. Only a singleton uses its number.
+            count += 1;
+            only_number = item["number"].as_u64();
         }
-        let first_number = items.first().and_then(|item| item["number"].as_u64());
-        let (number, outcome) = match verified_snapshot::open_candidate(items.len(), first_number)?
-        {
-            verified_snapshot::OpenCandidate::Create => {
+        let candidate = verified_snapshot::open_candidate(count, only_number)?;
+        let (number, outcome) = verified_snapshot::materialize_open(
+            candidate,
+            head_repository.eq_ignore_ascii_case(&self.config.repository),
+            |no_maintainer_edit| -> Result<u64, String> {
                 let body = self.creation_body(branch, body)?;
                 let mut argv = vec![
                     "pr".into(),
@@ -1380,7 +1316,7 @@ impl<'a> Client<'a> {
                     "--body-file".into(),
                     "-".into(),
                 ];
-                if !head_repository.eq_ignore_ascii_case(&self.config.repository) {
+                if no_maintainer_edit {
                     argv.push("--no-maintainer-edit".into());
                 }
                 if args.draft {
@@ -1389,13 +1325,12 @@ impl<'a> Client<'a> {
                 let created = self.call(argv, body.as_bytes())?;
                 let number = created.as_u64().ok_or("invalid create response")?;
                 self.update_reminder(number, Some(head));
-                (number, "opened")
-            }
-            verified_snapshot::OpenCandidate::Reuse(number) => (number, "existing"),
-        };
+                Ok(number)
+            },
+        )?;
         self.result["pr"] = json!(number);
         let parsed = self.snapshot(number, head, args)?;
-        if verified_snapshot::accept_open_readback(
+        let accepted = verified_snapshot::accept_open_readback(
             &parsed.branch,
             branch,
             &parsed.head_repository,
@@ -1404,16 +1339,18 @@ impl<'a> Client<'a> {
             &parsed.state,
             args.draft,
             parsed.draft,
-        )? {
-            if args.watch_receipt && !parsed.draft {
-                // The protected watcher reads live requirements before deciding checks or merging.
-                self.result["outcome"] = json!(outcome);
-                return Ok(());
-            }
-            if parsed.mergeable == "CONFLICTING" && parsed.outcome == "failed" {
-                return Ok(());
-            }
-            match verified_snapshot::open_auto_merge(
+        )?;
+        use verified_snapshot::OpenReadback;
+        match verified_snapshot::open_readback(
+            accepted,
+            args.watch_receipt,
+            parsed.draft,
+            &parsed.mergeable,
+            parsed.outcome,
+        ) {
+            OpenReadback::Preserve => return Ok(()),
+            OpenReadback::Publish => {}
+            OpenReadback::EvaluateMerge => match verified_snapshot::open_auto_merge(
                 args.auto_merge,
                 args.draft,
                 parsed.draft,
@@ -1438,9 +1375,9 @@ impl<'a> Client<'a> {
                 verified_snapshot::AutoMerge::Request => {
                     self.request_auto_merge(number, head)?;
                 }
-            }
-            self.result["outcome"] = json!(outcome);
+            },
         }
+        self.result["outcome"] = json!(outcome);
         Ok(())
     }
 
