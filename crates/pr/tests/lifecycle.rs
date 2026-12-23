@@ -770,18 +770,8 @@ fn protected_watch_rejects_identity_changes_on_snapshot_and_continuation() {
         );
     }
 
-    let path = "/data/repository/object/statusCheckRollup/contexts";
-    let mut first = snapshot();
-    first.pointer_mut(path).unwrap()["totalCount"] = json!(2);
-    first.pointer_mut(path).unwrap()["pageInfo"] = json!({"hasNextPage":true,"endCursor":"c1"});
-    let mut next = first.clone();
+    let (first, mut next) = context_pages();
     next["data"]["repository"]["pullRequest"]["headRef"]["target"]["oid"] = json!(OTHER);
-    *next.pointer_mut(path).unwrap() = json!({
-        "totalCount":2, "pageInfo":{"hasNextPage":false}, "nodes":[{
-            "__typename":"StatusContext", "context":"optional", "state":"SUCCESS",
-            "commit":{"oid":HEAD}
-        }]
-    });
     assert_eq!(
         receipt_case(
             "--protected-receipt",
@@ -1381,6 +1371,92 @@ fn rejects_incomplete_or_ambiguous_remote_facts() {
     assert_eq!(Host::new(vec![api(s)]).status().0, 2);
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn context_pages() -> (Value, Value) {
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    let mut first = snapshot();
+    first.pointer_mut(path).unwrap()["totalCount"] = json!(2);
+    first.pointer_mut(path).unwrap()["pageInfo"] = json!({"hasNextPage":true,"endCursor":"c1"});
+    let mut last = first.clone();
+    *last.pointer_mut(path).unwrap() = json!({
+        "totalCount":2, "pageInfo":{"hasNextPage":false}, "nodes":[{
+            "__typename":"StatusContext", "context":"optional", "state":"SUCCESS",
+            "commit":{"oid":HEAD}
+        }]
+    });
+    (first, last)
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn status_binds_the_requested_base_on_every_context_page() {
+    let (first, mut last) = context_pages();
+    for (base, exit, outcome) in [("dev", 0, "passed"), ("other", 2, "unknown")] {
+        last["data"]["repository"]["pullRequest"]["baseRefName"] = json!(base);
+        let host = Host::new(vec![api(first.clone()), api(last.clone())]);
+        let (code, result) = host.run(&[
+            "pr-status",
+            "--pr",
+            "42",
+            "--head-sha",
+            HEAD,
+            "--base",
+            "dev",
+        ]);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 2);
+        let args = calls[1]["args"].as_array().unwrap();
+        for (kind, field) in [("-F", "number=42"), ("-f", "cursor=c1")] {
+            assert!(args.windows(2).any(|w| w == [json!(kind), json!(field)]));
+        }
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            (code, result["outcome"].as_str()),
+            (exit, Some(outcome)),
+            "{result}"
+        );
+        if exit != 0 {
+            assert_eq!(result["error"], "check continuation identity mismatch");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn context_pages_share_the_byte_limit_across_requests_and_streams() {
+    let (first, last) = context_pages();
+    let limit = 4096;
+    let remaining = limit - first.to_string().len();
+    let padding = remaining - last.to_string().len();
+    // Exactly full after both reads, one byte over, or no budget for the second call.
+    for (early, late, calls, exit) in [
+        (0, padding, 2, 0),
+        (0, padding + 1, 2, 2),
+        (remaining, 0, 1, 2),
+    ] {
+        let mut steps = vec![api(first.clone()), api(last.clone())];
+        steps[0]["stderr"] = json!("x".repeat(early));
+        steps[1]["stderr"] = json!("x".repeat(late));
+        let host = Host::new(steps);
+        let mut config: Value = serde_json::from_slice(
+            &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
+        )
+        .unwrap();
+        config["output_limit_bytes"] = json!(limit);
+        host.write_config(config);
+        let (code, result) = host.status();
+        assert_eq!(host.calls().len(), calls);
+        assert_eq!(code, exit, "{result}");
+        if exit != 0 {
+            assert_eq!(result["outcome"], "unknown");
+            assert_eq!(
+                result["error"],
+                "check pages exceed the configured output limit"
+            );
+        }
+    }
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn paginated_required_failure_and_suite_members_are_read_from_the_fixed_commit() {
@@ -1413,6 +1489,7 @@ fn paginated_required_failure_and_suite_members_are_read_from_the_fixed_commit()
     for (pointer, bad) in [
         ("/data/node/commit/oid", json!("b".repeat(40))),
         ("/data/node/id", json!("other-suite")),
+        ("/data/node/databaseId", json!(201)),
         ("/data/node/checkRuns/totalCount", json!(3)),
         ("/data/node/checkRuns/nodes", json!([])),
     ] {

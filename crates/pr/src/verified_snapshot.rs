@@ -94,6 +94,182 @@ verus! {
 
 
 
+/// GitHub CLI parses typed fields with -F. Cursors, even numeric ones, are opaque strings.
+pub(crate) fn graphql_field(key: &str) -> (flag: &'static str)
+    ensures flag == (if key@ == "number"@ { "-F" } else { "-f" }),
+{
+    if same_text(key, "number") { "-F" } else { "-f" }
+}
+
+/// Charge the actual two-stream byte count once across root, context and suite reads.
+/// A successful last read may consume the remaining budget exactly.
+pub(crate) fn fetch_page<T, F: FnOnce(usize) -> Result<(T, usize), String>>(remaining: usize, read: F)
+    -> (result: Result<(T, usize), String>)
+    requires remaining > 0 ==> read.requires((remaining,)),
+    ensures if remaining == 0 {
+        result matches Err(e) && e@ == "check pages exceed the configured output limit"@
+    } else {
+        exists|reply: Result<(T, usize), String>| #[trigger] read.ensures((remaining,), reply)
+            && match reply {
+                Err(e) => result == Err::<(T, usize), String>(e),
+                Ok((page, used)) => if used > remaining {
+                    result matches Err(e) && e@ == "check pages exceed the configured output limit"@
+                } else { result == Ok::<(T, usize), String>((page, (remaining - used) as usize)) },
+            }
+    },
+{
+    let error = "check pages exceed the configured output limit";
+    if remaining == 0 { return Err(error.to_string()); }
+    let reply = read(remaining);
+    assert(read.ensures((remaining,), reply));
+    match reply {
+        Err(e) => Err(e),
+        Ok((page, used)) => match remaining.checked_sub(used) {
+            Some(left) => Ok((page, left)),
+            None => Err(error.to_string()),
+        }
+    }
+}
+
+pub(crate) fn protected_snapshot(receipt: bool, watch_open: bool, draft: bool, observed_draft: bool)
+    -> (protected: bool)
+    ensures protected == (receipt || (watch_open && !draft && !observed_draft)),
+{
+    receipt || (watch_open && !(draft || observed_draft))
+}
+
+/// Only bind a first protected source after its checks have been read successfully.
+pub(crate) fn check_source(live: &str, recorded: &str, valid_ref: bool, prior_match: Option<bool>)
+    -> (bind: Result<bool, &'static str>)
+    ensures bind == if live@ != recorded@ { Err("recorded PR head does not match live head") }
+        else if !valid_ref { Err("invalid PR head branch") }
+        else if prior_match == Some(false) { Err("PR head branch mismatch") }
+        else { Ok(prior_match.is_none()) },
+{
+    if observed_head_is_stale(live, recorded) { Err("recorded PR head does not match live head") }
+    else if !valid_ref { Err("invalid PR head branch") }
+    else {
+        match prior_match {
+            Some(false) => Err("PR head branch mismatch"),
+            Some(true) => Ok(false),
+            None => Ok(true),
+        }
+    }
+}
+
+/// A continuation must belong to the same PR even outside protected watch.
+/// Return whether the caller also needs to compare live refs and eligibility.
+pub(crate) fn context_page(
+    commit: &str, head: &str, recorded: Option<&str>, pr_head: &str,
+    observed: Option<u64>, number: u64, page_base: Option<&str>, base: &str,
+    protected: bool, auto_merge: bool,
+) -> (result: Result<bool, &'static str>)
+    ensures result == if commit@ != head@ { Err("check continuation identity mismatch") }
+        else if recorded.is_none() { Err("invalid remote field /data/repository/pullRequest/headRefOid") }
+        else if recorded.unwrap()@ != pr_head@ || observed != Some(number)
+            || page_base.is_none() || page_base.unwrap()@ != base@ {
+            Err("check continuation identity mismatch")
+        } else { Ok(protected || auto_merge) },
+{
+    let mismatch = "check continuation identity mismatch";
+    if !same_text(commit, head) { return Err(mismatch); }
+    let recorded = match recorded {
+        Some(value) => value,
+        None => return Err("invalid remote field /data/repository/pullRequest/headRefOid"),
+    };
+    if !same_text(recorded, pr_head) || !matches_pr_number(observed, number) {
+        return Err(mismatch);
+    }
+    match page_base {
+        Some(name) if same_text(name, base) => Ok(protected || auto_merge),
+        _ => Err(mismatch),
+    }
+}
+
+pub(crate) fn suite_page(
+    node: &str, key: &str, id: Option<u64>, suite: u64,
+    commit: Option<&str>, head: &str, repository: Option<&str>, repo: &str,
+) -> (result: Result<(), &'static str>)
+    ensures result == if node@ != key@ || id != Some(suite) { Err("check suite continuation identity mismatch") }
+        else if commit.is_none() { Err("invalid remote field /commit/oid") }
+        else if commit.unwrap()@ != head@ { Err("check suite continuation identity mismatch") }
+        else if repository.is_none() { Err("invalid remote field /commit/repository/nameWithOwner") }
+        else if repository.unwrap()@ != repo@ { Err("check suite continuation identity mismatch") }
+        else { Ok(()) },
+{
+    let mismatch = "check suite continuation identity mismatch";
+    if !same_text(node, key) || id != Some(suite) { return Err(mismatch); }
+    match commit {
+        None => return Err("invalid remote field /commit/oid"),
+        Some(oid) if !same_text(oid, head) => return Err(mismatch),
+        _ => (),
+    }
+    match repository {
+        None => Err("invalid remote field /commit/repository/nameWithOwner"),
+        Some(name) if !same_text(name, repo) => Err(mismatch),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn single_page_count(present: bool, advertised: Option<u64>, collected: usize)
+    -> (valid: bool)
+    ensures valid == (!present || advertised == Some(collected as u64)),
+{
+    !present || advertised == Some(collected as u64)
+}
+
+pub(crate) fn advancing_cursor(cursor: &str, fresh: bool) -> (valid: bool)
+    ensures valid == (cursor@.len() > 0 && fresh),
+{
+    !cursor.is_empty() && fresh
+}
+
+pub(crate) fn continuation_count(observed: Option<u64>, count: u64) -> (valid: bool)
+    ensures valid == (observed == Some(count)),
+{
+    observed == Some(count)
+}
+
+pub(crate) fn continuation_nodes(count: usize) -> (valid: bool)
+    ensures valid == (count > 0),
+{
+    count != 0
+}
+
+pub(crate) fn recorded_merge<'a>(state: &str, null: bool, oid: Option<&'a str>)
+    -> (result: Result<Option<&'a str>, &'static str>)
+    ensures result == if state@ != "MERGED"@ {
+        if null { Ok(None) } else { Err("unmerged PR has a merge commit") }
+    } else {
+        match oid {
+            None => Err("invalid remote field /mergeCommit/oid"),
+            Some(id) => if sha_format(id.spec_bytes()) { Ok(Some(id)) } else { Err("invalid actual merge commit") },
+        }
+    },
+{
+    if !pull_request_merged(state) {
+        return if null { Ok(None) } else { Err("unmerged PR has a merge commit") };
+    }
+    match oid {
+        None => Err("invalid remote field /mergeCommit/oid"),
+        Some(id) if valid_sha_text(id) => Ok(Some(id)),
+        Some(_) => Err("invalid actual merge commit"),
+    }
+}
+
+pub(crate) fn auto_merge_request(null: bool, trimmed_at: Option<&str>)
+    -> (result: Result<bool, &'static str>)
+    ensures result == if null { Ok(false) }
+        else if trimmed_at.is_some() && trimmed_at.unwrap()@.len() > 0 { Ok(true) }
+        else { Err("invalid auto-merge request state") },
+{
+    if null { return Ok(false); }
+    match trimmed_at {
+        Some(at) if !at.is_empty() => Ok(true),
+        _ => Err("invalid auto-merge request state"),
+    }
+}
+
 pub fn continuation(same_state: bool, same_head: bool, same_branch: bool, same_repo: bool,
     same_draft: bool, same_mergeability: bool, same_queue: bool) -> (result: Result<(), &'static str>)
     ensures
@@ -101,6 +277,8 @@ pub fn continuation(same_state: bool, same_head: bool, same_branch: bool, same_r
             && same_mergeability && same_queue),
         (!same_state || !same_head || !same_branch || !same_repo)
             ==> result == Err("check continuation PR branch mismatch"),
+        same_state && same_head && same_branch && same_repo && (!same_draft || !same_mergeability || !same_queue)
+            ==> result == Err("check continuation PR merge eligibility changed"),
 {
     if !same_state || !same_head || !same_branch || !same_repo {
         Err("check continuation PR branch mismatch")
