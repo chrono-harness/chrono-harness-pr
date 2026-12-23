@@ -53,6 +53,26 @@ pub(crate) fn replay(args: &[String]) -> Value {
         args[0..2],
         serde_json::from_value::<Vec<String>>(step["prefix"].clone()).unwrap()
     );
+    if step["local_env"] == true {
+        assert!(matches_value(
+            std::env::var("SSH_AUTH_SOCK").ok().as_deref(),
+            Some("synthetic-socket")
+        ));
+        assert!(matches_value(
+            std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+            Some("synthetic-xdg")
+        ));
+        assert_eq!(std::env::var("GIT_TERMINAL_PROMPT").as_deref(), Ok("0"));
+        assert!(std::env::var_os("UNRELATED_MARKER").is_none());
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        assert!(std::env::var_os("GITHUB_EVENT_PATH").is_none());
+    }
+    if step["config_winner"] == true {
+        fs::write(".chrono-harness/pr.json", b"{}").unwrap();
+    }
+    if step["bad_bytes"] == true {
+        std::io::stdout().write_all(&[0xff]).unwrap();
+    }
     if step["client_env"] == true {
         for (key, expected) in [
             ("GH_HOST", "github.com"),

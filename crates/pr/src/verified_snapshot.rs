@@ -434,6 +434,210 @@ pub(crate) fn host_path<E>(canonical: Result<bool,E>, redirected: E) -> (out: Re
     }
 }
 
+
+/// The adapter splits the URL and compares the host without regard to ASCII case.
+/// A missing scheme denotes the scp-style authority:path form.
+pub(crate) fn git_origin<'a>(scheme: Option<&str>, github: bool, repository: &'a str, valid: bool)
+    -> (out: Option<&'a str>)
+    ensures out == if github && valid && match scheme {
+        None => true,
+        Some(s) => s@ == "https"@ || s@ == "http"@ || s@ == "ssh"@ || s@ == "git"@,
+    } { Some(repository) } else { None },
+{
+    let supported = match scheme {
+        None => true,
+        Some(s) => same_text(s, "https") || same_text(s, "http")
+            || same_text(s, "ssh") || same_text(s, "git"),
+    };
+    if supported && github && valid { Some(repository) } else { None }
+}
+
+/// A path outside Actions must not make a local event authoritative.
+pub(crate) fn actions_event<T>(actions: Option<&str>, path: Option<T>) -> (out: Option<T>)
+    ensures out == if actions.is_some() && actions.unwrap()@ == "true"@ { path } else { None },
+{
+    match actions {
+        Some(flag) if same_text(flag, "true") => path,
+        _ => None,
+    }
+}
+
+pub(crate) fn event_target<'a>(same_repo: bool, target: Option<&'a str>, valid: bool)
+    -> (out: Option<&'a str>)
+    ensures out == if same_repo && valid { target } else { None },
+{
+    if same_repo && valid { target } else { None }
+}
+
+/// Only an absent or inapplicable event permits a second query. A failed
+/// event read cannot be repaired by substituting a remote observation.
+pub(crate) fn default_branch<T,E,F: FnOnce() -> Result<T,E>>(
+    event: Result<Option<T>,E>, remote: F,
+) -> (out: Result<T,E>)
+    requires event == Ok::<Option<T>,E>(None) ==> remote.requires(()),
+    ensures match event {
+        Err(e) => out == Err::<T,E>(e),
+        Ok(Some(target)) => out == Ok::<T,E>(target),
+        Ok(None) => remote.ensures((), out),
+    },
+{
+    match event {
+        Err(e) => Err(e),
+        Ok(Some(target)) => Ok(target),
+        Ok(None) => remote(),
+    }
+}
+
+pub(crate) fn symref(first: Option<&str>, valid: bool, more: bool)
+    -> (out: Result<&str, &'static str>)
+    ensures out == match first {
+        Some(target) if valid => if more { Err("origin advertises more than one default branch") }
+            else { Ok(target) },
+        _ => Err("origin does not advertise a valid default branch"),
+    },
+{
+    match first {
+        Some(target) if valid => {
+            if more { Err("origin advertises more than one default branch") }
+            else { Ok(target) }
+        },
+        _ => Err("origin does not advertise a valid default branch"),
+    }
+}
+
+mod git_requests {
+pub const PR_CONFIG_LIMIT: usize = 1048576;
+pub enum GitQuery<'a> { Origin, Head, Remote(&'a str) }
+}
+pub(crate) use self::git_requests::{GitQuery, PR_CONFIG_LIMIT};
+
+/// The registered worktree remote applies only to post-merge synchronization.
+pub(crate) fn git_arguments<'a>(query: GitQuery<'a>, timeout: u64) -> (plan: (Vec<&'a str>, u64, usize))
+    ensures plan.1 == timeout, plan.2 == 1048576, plan.0@ == match query {
+        GitQuery::Origin => seq!["config", "--get", "remote.origin.url"],
+        GitQuery::Head => seq!["ls-remote", "--symref", "origin", "HEAD"],
+        GitQuery::Remote(name) => seq!["remote", "get-url", "--all", name],
+    },
+{
+    let mut args = Vec::new();
+    match query {
+        GitQuery::Origin => {
+            args.push("config");
+            args.push("--get");
+            args.push("remote.origin.url");
+        },
+        GitQuery::Head => {
+            args.push("ls-remote");
+            args.push("--symref");
+            args.push("origin");
+            args.push("HEAD");
+        },
+        GitQuery::Remote(name) => {
+            args.push("remote");
+            args.push("get-url");
+            args.push("--all");
+            args.push(name);
+        },
+    }
+    (args, timeout, PR_CONFIG_LIMIT)
+}
+
+/// Local Git and worktree commands never inherit the GitHub client's environment.
+pub(crate) fn local_settings() -> (out: ([&'static str; 9], &'static str, &'static str))
+    ensures out.0@ == seq!["PATH", "HOME", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"],
+        out.1 == "GIT_TERMINAL_PROMPT", out.2 == "0",
+{
+    (["PATH", "HOME", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"],
+        "GIT_TERMINAL_PROMPT", "0")
+}
+
+pub(crate) fn git_output<T,E,U: FnOnce() -> E,D: FnOnce() -> Result<T,E>>(
+    failure: Option<E>, exit: Option<u32>, signal: Option<i32>, unsuccessful: U, decode: D,
+) -> (out: Result<T,E>)
+    requires failure.is_none() && exit == Some(0) && signal.is_none() ==> decode.requires(()), unsuccessful.requires(()),
+    ensures match failure {
+        Some(e) => out == Err::<T,E>(e),
+        None => if exit == Some(0) && signal.is_none() { decode.ensures((), out) }
+            else { out matches Err(e) && unsuccessful.ensures((),e) },
+    },
+{
+    if let Some(e) = failure { return Err(e); }
+    if !helper_success(exit, false, signal.is_some()) { return Err(unsuccessful()); }
+    decode()
+}
+
+pub(crate) fn policy_timeout(repo: bool, base: bool, seconds: Option<u64>)
+    -> (out: Result<u64, &'static str>)
+    ensures out == if repo || base {
+        Err("pr-policy.json must leave repository and base to the origin binding")
+    } else { match seconds {
+        Some(n) if 1 <= n <= 3600 => Ok(n),
+        _ => Err("invalid pr-policy.json API timeout"),
+    } },
+{
+    if repo || base {
+        return Err("pr-policy.json must leave repository and base to the origin binding");
+    }
+    match seconds {
+        Some(n) if n != 0 && n <= 3600 => Ok(n),
+        _ => Err("invalid pr-policy.json API timeout"),
+    }
+}
+
+pub(crate) fn policy_scope<F: FnOnce() -> bool>(valid: bool, insert: F) -> (ok: bool)
+    requires valid ==> insert.requires(()),
+    ensures if valid { insert.ensures((), ok) } else { !ok },
+{
+    valid && insert()
+}
+
+/// Every repository's check names must be valid. Only new names for this
+/// repository are appended to the common set.
+pub(crate) fn policy_check<F: FnOnce() -> bool>(
+    name: &str, blank: bool, control: bool, selected: bool, present: F,
+) -> (add: Option<bool>)
+    requires !blank && !control && selected ==> present.requires(()),
+    ensures if blank || control { add.is_none() }
+        else if !selected { add == Some(false) }
+        else { add matches Some(append) && present.ensures((), !append) },
+{
+    if protected_name(name, blank, control).is_err() { return None; }
+    Some(selected && !present())
+}
+
+/// Validate the exact serialized size (including the newline) before writing.
+/// An occupied path is read back and validated by the ordinary config reader.
+pub(crate) fn install_policy<E, V: FnOnce() -> Result<(),E>, P: FnOnce() -> Result<(),(bool,E)>>(
+    bytes: usize, limit: usize, oversized: E, validate: V, publish: P,
+) -> (out: Result<(),E>)
+    requires bytes <= limit ==> validate.requires(()), publish.requires(()),
+    ensures if bytes > limit { out == Err::<(),E>(oversized) }
+        else { exists|checked: Result<(),E>| #[trigger] validate.ensures((), checked)
+            && match checked {
+                Err(e) => out == Err::<(),E>(e),
+                Ok(()) => exists|written: Result<(),(bool,E)>| #[trigger] publish.ensures((), written)
+                    && out == match written {
+                        Err((false,e)) => Err(e),
+                        _ => Ok(()),
+                    },
+            }
+        },
+{
+    if bytes > limit { return Err(oversized); }
+    let checked = validate();
+    assert(validate.ensures((), checked));
+    if let Err(e) = checked { return Err(e); }
+    let written = publish();
+    assert(publish.ensures((), written));
+    match written {
+        Err((false, e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+
 pub(crate) enum ConfigSource { Reject, Initialize, Read }
 
 pub(crate) fn config_source<M: FnOnce() -> bool>(

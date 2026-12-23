@@ -389,7 +389,7 @@ fn worktree_origin_line<'a>(bytes: &'a [u8], branch: &str) -> Result<&'a str, St
 }
 
 #[cfg(not(verus_keep_ghost))]
-const PR_CONFIG_LIMIT: usize = 1048576;
+use verified_snapshot::{GitQuery, PR_CONFIG_LIMIT};
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary cca739cf668b8d705cd37ed3ac05c80feba557b958416dd52d2402a660031a12 Report filesystem canonicalization and path equality to host_path.
@@ -403,100 +403,110 @@ fn checked_host_path(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d093a6863e3e29cb3e5a899efd4a5ce8a0aeaf9a33a14d367485859088f775c5 Split Git remote URL syntax into host and repository.
+// verus-boundary 15b5598b130659150dc130b8215cde2c97ca6f740b9732dfd3dedcd73b9721b7 Split the Git URL and pass scheme, host comparison and repository syntax to git_origin.
 fn origin_repository(url: &str) -> Option<&str> {
-    let (host, path) = match url.split_once("://") {
-        Some(("https" | "http" | "ssh" | "git", rest)) => {
+    let (scheme, host, path) = match url.split_once("://") {
+        Some((scheme, rest)) => {
             let (authority, path) = rest.split_once('/')?;
             let host = authority.rsplit('@').next()?.split(':').next()?;
-            (host, path)
+            (Some(scheme), host, path)
         }
         None => {
             let (authority, path) = url.split_once(':')?;
-            (authority.rsplit('@').next()?, path)
+            (None, authority.rsplit('@').next()?, path)
         }
-        _ => return None,
     };
     let path = path.trim_end_matches('/');
     let repository = path.strip_suffix(".git").unwrap_or(path);
-    (host.eq_ignore_ascii_case("github.com") && valid_repository(repository)).then_some(repository)
+    verified_snapshot::git_origin(
+        scheme,
+        host.eq_ignore_ascii_case("github.com"),
+        repository,
+        valid_repository(repository),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 066c7abde3ee789b28376bcc9e580c1375ef7e7acd2fe6ae7474cab370ed7f18 Read the Actions event file and decode its base ref.
+// verus-boundary c18a173463bdb1746b16eef1276af5c78f8aff4131bf325727e5e57913fdf490 Read the file selected by actions_event and pass decoded observations to event_target.
 fn event_base(repository: &str) -> Result<Option<String>, String> {
-    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
-        return Ok(None);
-    }
-    let Some(path) = std::env::var_os("GITHUB_EVENT_PATH") else {
+    let Some(path) = verified_snapshot::actions_event(
+        std::env::var("GITHUB_ACTIONS").ok().as_deref(),
+        std::env::var_os("GITHUB_EVENT_PATH"),
+    ) else {
         return Ok(None);
     };
     let event: Value =
         serde_json::from_slice(&read_bounded(Path::new(&path), 16 * PR_CONFIG_LIMIT)?)
             .map_err(|e| format!("GitHub event: {e}"))?;
     let identity = &event["repository"];
-    Ok(identity["full_name"]
+    let same = identity["full_name"]
         .as_str()
-        .filter(|name| name.eq_ignore_ascii_case(repository))
-        .and_then(|_| identity["default_branch"].as_str())
-        .filter(|name| branch(name))
-        .map(str::to_owned))
+        .is_some_and(|name| name.eq_ignore_ascii_case(repository));
+    let target = identity["default_branch"].as_str();
+    Ok(
+        verified_snapshot::event_target(same, target, target.is_some_and(branch))
+            .map(str::to_owned),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c88928b9921ba3e69e95815321213b67e9fdb0516c8ff2ad24d75677f0b4cdf6 Collect allowed process environment entries.
+// verus-boundary 7dbe2522bb374629c39c80e4ee4b228f9ccf001ded89b3067bc441a54d6f6c75 Read available Unicode values for local_settings and apply its prompt override.
 fn local_env() -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = [
-        "PATH",
-        "HOME",
-        "SSH_AUTH_SOCK",
-        "XDG_CONFIG_HOME",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "NO_PROXY",
-    ]
-    .into_iter()
-    .filter_map(|key| std::env::var(key).ok().map(|value| (key.into(), value)))
-    .collect();
-    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let (keys, prompt, value) = verified_snapshot::local_settings();
+    let mut env: BTreeMap<String, String> = keys
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| (key.into(), value)))
+        .collect();
+    env.insert(prompt.into(), value.into());
     env
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4c2c8f85899798d2bba136c55e95d9947ee76fbd279d09b2b9de5cdded84b0d5 Run Git with bounded streams and decode its response.
-fn git_query(root: &Path, program: &str, timeout: u64, args: &[&str]) -> Result<String, String> {
+// verus-boundary 7649a77d63006952c5c3e09f93c8f70274398fe5432431ef2a9205cfd0bf3017 Execute git_arguments under bounded IO and decode only the output accepted by git_output.
+fn git_query(
+    root: &Path,
+    program: &str,
+    timeout: u64,
+    query: GitQuery<'_>,
+) -> Result<String, String> {
     let env = local_env();
     let git = which::which_in(program, env.get("PATH"), root)
         .map_err(|e| format!("cannot resolve git: {e}"))?;
-    let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let (args, seconds, limit) = verified_snapshot::git_arguments(query, timeout);
+    let operation = args.join(" ");
+    let argv = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
     let process = gh_process::run(
         root,
         &git,
         &argv,
         &env,
         &[],
-        Duration::from_secs(timeout),
-        PR_CONFIG_LIMIT,
+        Duration::from_secs(seconds),
+        limit,
     )
-    .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
-    let operation = args.join(" ");
-    if let Some(failure) = process.failure {
-        return Err(format!("git {operation}: {failure}"));
-    }
-    if process.exit_code != Some(0) || process.signal.is_some() {
-        // Git diagnostics and an origin URL may contain credentials.
-        return Err(format!(
-            "git {operation} failed (exit {:?}, signal {:?})",
-            process.exit_code, process.signal
-        ));
-    }
-    String::from_utf8(process.stdout).map_err(|_| format!("git {operation}: output is not UTF-8"))
+    .map_err(|e| format!("git {operation}: {e}"))?;
+    // Git diagnostics and an origin URL may contain credentials.
+    verified_snapshot::git_output(
+        process
+            .failure
+            .map(|failure| format!("git {operation}: {failure}")),
+        process.exit_code,
+        process.signal,
+        || {
+            format!(
+                "git {operation} failed (exit {:?}, signal {:?})",
+                process.exit_code, process.signal
+            )
+        },
+        || {
+            String::from_utf8(process.stdout)
+                .map_err(|_| format!("git {operation}: output is not UTF-8"))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 655ec5107a2726b9b5199f4b96c55dc8c77acbffd1dee51fe97f2c9675cadbb5 Read repo and policy JSON then install the host config without clobbering.
+// verus-boundary 299f0729b068047a65b716d8c2145ec3e0f9110d27e05fb34ea1aa4ca504d4ae Read JSON, Git and file observations for policy_timeout, default_branch, policy_scope, policy_check and install_policy.
 fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
     use std::io::{ErrorKind, Write};
 
@@ -507,35 +517,26 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
     let mut policy: serde_json::Map<String, Value> =
         serde_json::from_slice(&read_bounded(&policy_path, PR_CONFIG_LIMIT)?)
             .map_err(|e| format!("{}: {e}", policy_path.display()))?;
-    if policy.contains_key("repository") || policy.contains_key("base") {
-        return Err("pr-policy.json must leave repository and base to the origin binding".into());
-    }
-    let timeout = policy["api_timeout_seconds"]
-        .as_u64()
-        .filter(|seconds| (1..=3600).contains(seconds))
-        .ok_or("invalid pr-policy.json API timeout")?;
-    let query = |args: &[&str]| git_query(root, "git", timeout, args);
-    let url = query(&["config", "--get", "remote.origin.url"])?;
+    let timeout = verified_snapshot::policy_timeout(
+        policy.contains_key("repository"),
+        policy.contains_key("base"),
+        policy.get("api_timeout_seconds").and_then(Value::as_u64),
+    )?;
+    let query = |request| git_query(root, "git", timeout, request);
+    let url = query(GitQuery::Origin)?;
     let repository =
         origin_repository(url.trim()).ok_or("origin must identify a GitHub owner/repository")?;
-    let base = match event_base(repository)? {
-        Some(base) => base,
-        None => {
-            let refs = query(&["ls-remote", "--symref", "origin", "HEAD"])?;
-            let mut targets = refs.lines().filter_map(|line| {
-                line.strip_prefix("ref: refs/heads/")?
-                    .strip_suffix("\tHEAD")
-            });
-            let target = targets
-                .next()
-                .filter(|name| branch(name))
-                .ok_or("origin does not advertise a valid default branch")?;
-            if targets.next().is_some() {
-                return Err("origin advertises more than one default branch".into());
-            }
-            target.to_owned()
-        }
-    };
+    let base = verified_snapshot::default_branch(event_base(repository), || {
+        let refs = query(GitQuery::Head)?;
+        let mut targets = refs.lines().filter_map(|line| {
+            line.strip_prefix("ref: refs/heads/")?
+                .strip_suffix("\tHEAD")
+        });
+        let first = targets.next();
+        let target =
+            verified_snapshot::symref(first, first.is_some_and(branch), targets.next().is_some())?;
+        Ok(target.to_owned())
+    })?;
 
     if let Some(scoped) = policy.remove("additional_required_checks_by_repository") {
         let scoped: BTreeMap<String, Vec<String>> =
@@ -546,18 +547,24 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
             .ok_or("pr-policy.json: expected a required_checks array")?;
         let mut repositories = std::collections::BTreeSet::new();
         for (name, checks) in scoped {
-            if !valid_repository(&name) || !repositories.insert(name.to_ascii_lowercase()) {
+            if !verified_snapshot::policy_scope(valid_repository(&name), || {
+                repositories.insert(name.to_ascii_lowercase())
+            }) {
                 return Err(format!(
                     "pr-policy.json: invalid or duplicate repository {name}"
                 ));
             }
+            let selected = name.eq_ignore_ascii_case(repository);
             for check in checks {
-                if check.trim().is_empty() || check.chars().any(char::is_control) {
-                    return Err(format!("pr-policy.json: invalid check for {name}"));
-                }
-                if name.eq_ignore_ascii_case(repository)
-                    && !required.iter().any(|existing| existing == &check)
-                {
+                let add = verified_snapshot::policy_check(
+                    &check,
+                    check.trim().is_empty(),
+                    check.chars().any(char::is_control),
+                    selected,
+                    || required.iter().any(|existing| existing == &check),
+                )
+                .ok_or_else(|| format!("pr-policy.json: invalid check for {name}"))?;
+                if add {
                     required.push(Value::String(check));
                 }
             }
@@ -568,21 +575,27 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
     policy.insert("base".into(), json!(base));
     let mut bytes = serde_json::to_vec(&policy).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    if bytes.len() > PR_CONFIG_LIMIT {
-        return Err("generated PR config exceeds byte limit".into());
-    }
-    serde_json::from_slice::<Config>(&bytes)
-        .map_err(|e| format!("pr-policy.json: {e}"))?
-        .validate()?;
-    let publish_error = |e| format!("{}: {e}", path.display());
-    let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(publish_error)?;
-    temp.write_all(&bytes).map_err(publish_error)?;
-    match temp.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        // The ordinary read path validates a concurrent writer's file.
-        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(publish_error(e.error)),
-    }
+    verified_snapshot::install_policy(
+        bytes.len(),
+        PR_CONFIG_LIMIT,
+        "generated PR config exceeds byte limit".to_owned(),
+        || {
+            serde_json::from_slice::<Config>(&bytes)
+                .map_err(|e| format!("pr-policy.json: {e}"))?
+                .validate()
+        },
+        || {
+            let publish_error = |e| (false, format!("{}: {e}", path.display()));
+            let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(publish_error)?;
+            temp.write_all(&bytes).map_err(publish_error)?;
+            temp.persist_noclobber(path).map(|_| ()).map_err(|e| {
+                (
+                    e.error.kind() == ErrorKind::AlreadyExists,
+                    format!("{}: {}", path.display(), e.error),
+                )
+            })
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1596,7 +1609,7 @@ impl<'a> Client<'a> {
         }
     }
 
-    // verus-boundary 2acfc76abee5b0c16b1a370d001622ec52e12ad3f2f569d68204043e91a78dae Read worktree settings and invoke the registered synchronization process.
+    // verus-boundary c0307ca21d5444da2e321e6e7d0c63d1b01651a2df7d6b51e876db69af2b8e6d Read worktree settings and invoke the registered synchronization process.
     fn sync_default_branch(&mut self) -> Result<Option<Value>, String> {
         let path = self.root.join(".chrono-harness/worktree.json");
         if !path.try_exists().map_err(|e| e.to_string())? {
@@ -1620,12 +1633,7 @@ impl<'a> Client<'a> {
         }
         let git = snapshot::field(&config, "/git/program")?;
         let timeout = self.config.api_timeout_seconds;
-        let urls = git_query(
-            &self.root,
-            git,
-            timeout,
-            &["remote", "get-url", "--all", remote],
-        )?;
+        let urls = git_query(&self.root, git, timeout, GitQuery::Remote(remote))?;
         let mut lines = urls.lines();
         let repo = lines.next().and_then(origin_repository);
         if lines.next().is_some()

@@ -151,6 +151,46 @@ mod publication;
 
 verus! {
 
+#[cfg(verus_keep_ghost)]
+fn policy_binding_requires_an_authoritative_branch() {
+    let repo = policy::git_origin(Some("ssh"), true, "acme/project", true);
+    assert(repo == Some("acme/project"));
+    let spoofed = policy::git_origin(None, false, "acme/project", true);
+    assert(spoofed.is_none());
+    let ignored = policy::actions_event(Some("false"), Some(1u8));
+    assert(ignored.is_none());
+    let remote = || -> (r:Result<&'static str,&'static str>)
+        ensures r == Ok::<&str,&str>("dev"),
+        { policy::symref(Some("dev"), true, false) };
+    let event = policy::event_target(false, Some("other"), true);
+    let target = policy::default_branch(Ok(event), remote);
+    assert(target == Ok::<&str,&str>("dev"));
+    let bad = policy::symref(Some("bad..ref"), false, true);
+    assert(bad == Err::<&str,&str>("origin does not advertise a valid default branch"));
+    let pinned = policy::policy_timeout(true, false, None);
+    assert(pinned == Err::<u64,&str>("pr-policy.json must leave repository and base to the origin binding"));
+    let missing = policy::policy_timeout(false, false, None);
+    assert(missing == Err::<u64,&str>("invalid pr-policy.json API timeout"));
+    let (args, seconds, limit) = policy::git_arguments(policy::GitQuery::Remote("upstream"), 1);
+    assert(args@ == seq!["remote", "get-url", "--all", "upstream"] && seconds == 1 && limit == 1048576);
+    let status = || -> (e:u8) ensures e == 2, { 2 };
+    let decode = || -> (r:Result<u8,u8>) ensures r == Ok::<u8,u8>(3), { Ok(3) };
+    let failed = policy::git_output(Some(1u8), Some(9), Some(15), status, decode);
+    assert(failed == Err::<u8,u8>(1));
+    let signalled = policy::git_output(None, Some(0), Some(15), status, decode);
+    assert(signalled == Err::<u8,u8>(2));
+    let unrelated = policy::policy_check("a\nb", false, true, false, || false);
+    assert(unrelated.is_none());
+    let valid = || -> (r:Result<(),u8>) ensures r == Ok::<(),u8>(()), { Ok(()) };
+    let occupied = || -> (r:Result<(),(bool,u8)>)
+        ensures r == Err::<(),(bool,u8)>((true,2u8)), { Err((true,2)) };
+    let winner = policy::install_policy(4, 4, 1u8, valid, occupied);
+    assert(winner.is_ok());
+    let reject = || -> (r:Result<(),u8>) ensures r == Err::<(),u8>(2), { Err(2) };
+    let invalid = policy::install_policy(4, 4, 1u8, reject, occupied);
+    assert(invalid == Err::<(),u8>(2));
+}
+
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn request_identity_and_conflicting_inputs() {
