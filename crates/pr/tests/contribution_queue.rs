@@ -57,6 +57,62 @@ fn page_totals_and_identity_priority() {
     assert(fallback.is_none());
 }
 
+#[cfg(verus_keep_ghost)]
+fn only_the_latest_orderable_status_can_block_a_verified_check() {
+    use policy::client::contribution_queue::evidence::status_conflict;
+    let empty = status_conflict(&[]);
+    assert(empty == Ok::<Option<usize>, ()>(None));
+    let older = status_conflict(&[(2, true), (1, false)]);
+    assert(older == Ok::<Option<usize>, ()>(None));
+    let later = status_conflict(&[(2, true), (3, false), (1, true)]);
+    assert(later == Ok::<Option<usize>, ()>(Some(1)));
+    let tie = status_conflict(&[(3, true), (3, false)]);
+    assert(tie == Ok::<Option<usize>, ()>(Some(1)));
+    let unknown = status_conflict(&[(2, true), (0, false)]);
+    assert(unknown.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn changed_reread_preserves_earlier_reasons() {
+    use policy::client::contribution_queue::evidence::finish_ci;
+    let mut reasons = Vec::new();
+    reasons.push(1u8);
+    finish_ci(true, &mut reasons, || -> (r: u8) ensures r == 2, { 2 });
+    assert(reasons@ == seq![1u8]);
+    finish_ci(false, &mut reasons, || -> (r: u8) ensures r == 3, { 3 });
+    assert(reasons@ == seq![1u8, 3u8]);
+}
+
+#[cfg(verus_keep_ghost)]
+fn every_rule_and_source_must_match_the_protected_set() {
+    use policy::client::contribution_queue::evidence::{
+        all_rows, from_actions, policy_failures, protected_set, required_run,
+    };
+    let first_only = |i: usize| -> (ok: bool)
+        ensures ok == (i == 0),
+    { i == 0 };
+    let later_bad = all_rows(2, first_only);
+    assert(later_bad ==> first_only.ensures((1usize,), true));
+    assert(!later_bad);
+    let ok = all_rows(2, |i: usize| -> (ok: bool)
+        ensures ok == (i < 2),
+    { i < 2 });
+    assert(ok);
+    let unbound = from_actions(None);
+    assert(!unbound);
+    let wrong = required_run(true, Some(9), Some(15368));
+    let other = required_run(false, Some(15368), Some(15368));
+    let matched = required_run(true, Some(15368), Some(15368));
+    assert(!wrong && !other && matched);
+    let duplicate = protected_set(2, Some(1), true, true, true);
+    let good = protected_set(2, Some(2), true, true, true);
+    assert(!duplicate && good);
+    let all = policy_failures(2, duplicate, ok, None);
+    assert(all == (true, true, true));
+    let rules = policy_failures(2, good, later_bad, Some(false));
+    assert(rules == (true, false, false));
+}
+
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
@@ -76,13 +132,21 @@ fn fixture() -> Value {
 }
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value, Vec<String>) {
-    run_responses(changes, focused, |_| None)
+    run_responses(changes, focused, Through::Refresh, |_| None)
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+enum Through {
+    Policy,
+    Checks,
+    Refresh,
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 fn run_responses(
     changes: impl Fn(&str, usize, &mut Value),
     focused: bool,
+    through: Through,
     edit: impl FnOnce(&mut [Value]) -> Option<usize>,
 ) -> (i32, Value, Vec<String>) {
     let data = fixture();
@@ -103,11 +167,16 @@ fn run_responses(
     if !focused {
         paths.push(&pulls);
     }
-    paths.extend([pr.as_str(), &protect, &rules, &checks, &status, &checks]);
+    paths.extend([pr.as_str(), &protect, &rules]);
+    if !matches!(through, Through::Policy) {
+        paths.extend([checks.as_str(), &status, &checks]);
+    }
     if !focused {
         paths.push(&issues);
     }
-    paths.extend([protect.as_str(), &rules, &checks, &status, &checks, &pr]);
+    if matches!(through, Through::Refresh) {
+        paths.extend([protect.as_str(), &rules, &checks, &status, &checks, &pr]);
+    }
     paths.extend(owner);
     let mut steps = vec![];
     for (i, path) in paths.iter().enumerate() {
@@ -230,6 +299,7 @@ fn incomplete_and_ambiguous_pr_responses_stop_before_policy_reads() {
         let (code, result, _) = run_responses(
             |_, _, _| {},
             true,
+            Through::Refresh,
             |steps| {
                 assert_eq!(steps[4]["stdout"], raw);
                 steps[4]["stdout"] = json!(response);
@@ -404,4 +474,169 @@ fn counted_pages_stop_at_the_first_invalid_observation() {
         assert_eq!(report["prs"], json!({"ready":[],"waiting":[]}));
         assert_eq!(report["issues"]["triage"], json!([]));
     }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn an_unordered_required_status_cannot_be_hidden_by_a_green_one() {
+    for bad in [Value::Null, json!(0), json!("702"), json!(-1)] {
+        let (code, report, _) = run_responses(
+            |path, _, response| {
+                if path.ends_with("/status") {
+                    *response = json!({"total_count":2,"statuses":[
+                        {"context":"current","id":700,"state":"success"},
+                        {"context":"current","id":bad,"state":"failure"}
+                    ]});
+                }
+            },
+            true,
+            Through::Refresh,
+            |_| Some(9),
+        );
+        assert_eq!(code, 2);
+        assert_eq!(report["schema_version"], "contribution-queue.v1");
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["error"]["code"], "invalid_api_response");
+        assert_eq!(report["prs"], json!({"ready":[],"waiting":[]}));
+        assert_eq!(report["issues"]["triage"], json!([]));
+    }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+fn mirror_rule() -> Value {
+    json!({"type":"required_status_checks","parameters":{
+        "strict_required_status_checks_policy":false,
+        "required_status_checks":[
+            {"context":"tests-fixture","integration_id":15368},
+            {"context":"current","integration_id":15368}
+        ]
+    }})
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn all_protection_entries_and_rules_participate_before_ci() {
+    let mut invalid = mirror_rule();
+    invalid["parameters"]["required_status_checks"][1]["integration_id"] = json!(7);
+    for (context, app, strict, rules, expected) in [
+        (
+            json!(""),
+            15368,
+            json!(false),
+            json!([]),
+            json!([{"code":"unsupported_required_checks"}]),
+        ),
+        (
+            json!("current"),
+            15368,
+            json!(false),
+            json!([]),
+            json!([{"code":"unsupported_required_checks"}]),
+        ),
+        (
+            json!("tests-fixture"),
+            15368,
+            json!(false),
+            json!([mirror_rule(), invalid]),
+            json!([{"code":"unsupported_rulesets"}]),
+        ),
+        (
+            json!("tests-fixture"),
+            9,
+            Value::Null,
+            json!([mirror_rule()]),
+            json!([{"code":"unsupported_rulesets"},{"code":"unsupported_strict_policy"},
+                {"code":"unsupported_required_checks"}]),
+        ),
+    ] {
+        let (code, report, _) = run_responses(
+            |path, _, body| {
+                if path.ends_with("/protection") {
+                    let required = &mut body["required_status_checks"];
+                    required["contexts"][1] = context.clone();
+                    required["checks"][1] = json!({"context":context,"app_id":app});
+                    required["strict"] = strict.clone();
+                } else if path.ends_with("/rules/branches/dev") {
+                    *body = rules.clone();
+                }
+            },
+            true,
+            Through::Policy,
+            |_| None,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(report["prs"]["ready"], json!([]));
+        let row = &report["prs"]["waiting"][0];
+        assert_eq!(row["number"], 7);
+        assert_eq!(row["reasons"], expected);
+        assert_eq!(row["policy"]["reasons"], expected);
+        assert_eq!(row["ci"], Value::Null);
+    }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn bound_check_ignores_other_apps_and_older_or_unrelated_statuses() {
+    let (code, report, _) = run(
+        |path, _, body| {
+            if path.ends_with("/rules/branches/dev") {
+                *body = json!([mirror_rule()]);
+            } else if path.ends_with("/check-runs") {
+                body["check_runs"].as_array_mut().unwrap().push(json!({
+                    "name":"current","id":60,"app":{"id":9},
+                    "head_sha":"another","status":"completed","conclusion":"failure"
+                }));
+                body["total_count"] = json!(3);
+            } else if path.ends_with("/status") {
+                *body = json!({"total_count":3,"statuses":[
+                    {"context":"current","id":702,"state":"success"},
+                    {"context":"current","id":701,"state":"failure"},
+                    {"context":"optional","id":null,"state":"error"}
+                ]});
+            }
+        },
+        true,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(report["prs"]["waiting"], json!([]));
+    let row = &report["prs"]["ready"][0];
+    assert_eq!(row["number"], 7);
+    assert_eq!(row["policy"]["active_rules_count"], 1);
+    assert_eq!(row["ci"]["checks"][0]["check_run_id"], 50);
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn check_status_and_changed_reread_failures_keep_their_order() {
+    let (code, report, _) = run_responses(
+        |path, ordinal, body| {
+            if path.ends_with("/check-runs") {
+                body["check_runs"][0]["head_sha"] = json!("b".repeat(40));
+                if ordinal == 1 {
+                    body["check_runs"][1]["id"] = json!(80);
+                }
+            } else if path.ends_with("/status") {
+                *body = json!({"total_count":2,"statuses":[
+                    {"context":"current","id":704,"state":"pending"},
+                    {"context":"current","id":703,"state":"success"}
+                ]});
+            }
+        },
+        true,
+        Through::Checks,
+        |_| None,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(report["prs"]["ready"], json!([]));
+    let row = &report["prs"]["waiting"][0];
+    assert_eq!(
+        row["reasons"],
+        json!([
+            {"code":"required_check_source_mismatch","context":"current"},
+            {"code":"required_status_not_successful","context":"current","status_id":704,"state":"pending"},
+            {"code":"ci_changed"}
+        ])
+    );
+    assert_eq!(row["ci"]["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(row["ci"]["checks"][0]["check_run_id"], 51);
 }
