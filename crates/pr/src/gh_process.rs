@@ -83,6 +83,63 @@ pub(crate) fn is_run_watch(args: &[String]) -> (watch: bool)
 {
     args.len() >= 2 && args[0] == "run".to_string() && args[1] == "watch".to_string()
 }
+
+/// The configured API and watch limits fit in nanoseconds (at most one day).
+/// A run watch owns the remaining operation budget. Other calls are API capped.
+pub(crate) struct CommandPlan {
+    pub timeout_ns: u64,
+    pub watching: bool,
+    pub creating: bool,
+    pub ignore_body: bool,
+    pub graphql: bool,
+}
+
+pub(crate) fn command_plan(args: &[String], no_deadline: bool, remaining: u128, api: u128)
+    -> (plan: Result<CommandPlan, &'static str>)
+    requires remaining <= u64::MAX, 0 < api <= u64::MAX,
+    ensures
+        plan.is_err() == (!no_deadline && remaining == 0),
+        match plan {
+            Err(e) => e@ == "operation deadline reached; remote result remains unverified"@,
+            Ok(p) => {
+                let watch = args.len() >= 2 && args@[0]@ == "run"@ && args@[1]@ == "watch"@;
+                let pr = args.len() >= 2 && args@[0]@ == "pr"@;
+                &&& p.watching == watch
+                &&& p.creating == (pr && args@[1]@ == "create"@)
+                &&& p.ignore_body == (watch || (pr && args@[1]@ == "merge"@))
+                &&& p.graphql == (args.len() >= 2 && args@[1]@ == "graphql"@)
+                &&& p.timeout_ns > 0
+                &&& p.timeout_ns as int == (if no_deadline || (!watch && api < remaining) {
+                    api as int
+                } else { remaining as int })
+            },
+        },
+{
+    let available = if no_deadline { api } else { remaining };
+    if available == 0 {
+        return Err("operation deadline reached; remote result remains unverified");
+    }
+    let watching = is_run_watch(args);
+    let pr = args.len() >= 2 && args[0] == "pr".to_string();
+    let timeout = if !watching && available > api { api } else { available };
+    Ok(CommandPlan {
+        timeout_ns: timeout as u64,
+        watching,
+        creating: pr && args[1] == "create".to_string(),
+        ignore_body: watching || (pr && args[1] == "merge".to_string()),
+        graphql: args.len() >= 2 && args[1] == "graphql".to_string(),
+    })
+}
+
+/// Credential lookup consumes the same deadline as the command.
+pub(crate) fn launch_window(remaining: u128) -> (result: Result<u64, &'static str>)
+    requires remaining <= u64::MAX,
+    ensures result == if remaining == 0 { Err("GitHub command deadline reached") }
+        else { Ok(remaining as u64) },
+{
+    if remaining == 0 { Err("GitHub command deadline reached") }
+    else { Ok(remaining as u64) }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -956,52 +956,43 @@ impl<'a> Client<'a> {
             .map(|(value, _)| value)
     }
 
-    // verus-boundary 14ccabe4ffb040146787cabca94d0a0f11e4cded4cc9b638fb9721804faeaaa0 Run gh with a monotonic budget and decode command_reply into JSON.
+    // verus-boundary 1e60aff684eff93ba96c0a9f924e0a0b1ed542ca3543c020f77a9589af348085 Apply command_plan and launch_window to the OS clock, record streams and decode command_reply.
     fn call_bounded(
         &mut self,
         argv: Vec<String>,
         input: &[u8],
         limit: usize,
     ) -> Result<(Value, usize), String> {
-        let remaining = if self.no_deadline {
-            Duration::from_secs(self.config.api_timeout_seconds)
-        } else {
-            self.budget.saturating_sub(self.started.elapsed())
-        };
-        if remaining.is_zero() {
-            return Err("operation deadline reached; remote result remains unverified".into());
-        }
-        let watching_run = gh_process::is_run_watch(&argv);
-        let timeout = if watching_run {
-            remaining
-        } else {
-            remaining.min(Duration::from_secs(self.config.api_timeout_seconds))
-        };
-        let creating =
-            argv.first().is_some_and(|s| s == "pr") && argv.get(1).is_some_and(|s| s == "create");
-        let deadline = Instant::now() + timeout;
-        let env = self.command_env(creating, deadline);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("GitHub command deadline reached".into());
-        }
+        let plan = gh_process::command_plan(
+            &argv,
+            self.no_deadline,
+            self.budget
+                .saturating_sub(self.started.elapsed())
+                .as_nanos(),
+            Duration::from_secs(self.config.api_timeout_seconds).as_nanos(),
+        )?;
+        let deadline = Instant::now() + Duration::from_nanos(plan.timeout_ns);
+        let env = self.command_env(plan.creating, deadline);
+        let remaining = gh_process::launch_window(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_nanos(),
+        )?;
         let mut process = gh_process::run(
             &self.root,
             Path::new(&self.executable),
             &argv,
             &env,
             input,
-            remaining,
+            Duration::from_nanos(remaining),
             limit,
         )
         .map_err(|err| format!("gh process: {err}"))?;
         let bytes = process.stdout.len().saturating_add(process.stderr.len());
         redact_credentials(&mut process.stderr, &env);
         redact_credentials(&mut process.stdout, &env);
-        let merge = argv.first().map(String::as_str) == Some("pr")
-            && argv.get(1).map(String::as_str) == Some("merge");
         let mut receipt = process_receipt(Path::new(&self.executable), &argv, &process);
-        if watching_run {
+        if plan.watching {
             receipt["stdout_discarded"] = json!(true);
         }
         self.result["receipts"]
@@ -1013,7 +1004,7 @@ impl<'a> Client<'a> {
             process.failure,
             process.exit_code,
             process.signal,
-            creating,
+            plan.creating,
         ) {
             CommandReply::TransportFailure(failure) => Err(failure),
             CommandReply::Signal(signal) => Err(format!(
@@ -1038,10 +1029,10 @@ impl<'a> Client<'a> {
                 )?;
                 Ok(json!(number))
             }
-            CommandReply::Json if merge || watching_run => Ok(Value::Null),
+            CommandReply::Json if plan.ignore_body => Ok(Value::Null),
             CommandReply::Json => {
                 let body = snapshot::response(&process.stdout)?;
-                if argv.get(1).is_some_and(|arg| arg == "graphql")
+                if plan.graphql
                     && body["errors"]
                         .as_array()
                         .is_some_and(|errors| !errors.is_empty())
@@ -1554,7 +1545,7 @@ impl<'a> Client<'a> {
         Ok(names.into_iter().collect())
     }
 
-    // verus-boundary 37affbd8509c10bbf9ec42f77d94b1e006a4bc73b0dbef370376b86e22519f22 Read live protection, render receipt_detail and send the selected mutation.
+    // verus-boundary 4faa4245c7e2819ec8e3af55fabdb29c5f62863573b981b9386435a432b883f6 Read live protection, render receipt_detail and send the selected mutation.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
         let mut step = "required-set";
         let verdict: Result<(&str, String), String> = (|| {
@@ -1634,14 +1625,7 @@ impl<'a> Client<'a> {
                 ReceiptDetail::Closed => ("closed", String::new()),
                 ReceiptDetail::Conflict => ("red", " check=mergeability state=CONFLICTING".into()),
                 ReceiptDetail::Failure => {
-                    let i = policy_states
-                        .iter()
-                        .position(|s| {
-                            matches!(
-                                verified_snapshot::classify_check(s),
-                                verified_snapshot::CheckClass::Failed
-                            )
-                        })
+                    let i = verified_snapshot::first_failed_check(&policy_states)
                         .ok_or("no failed context")?;
                     (
                         "red",
@@ -1889,22 +1873,22 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary d47784fb362ec337597d73e422d52b668cafc85c5edd25d53396d76ae38dc4d2 Dispatch the client requests selected by queue_pending and finish_watch_mode.
+    // verus-boundary ea63b21cb91bba97872404b11c9b0a5403503ac1aa71740b398b6de57f1efd02 Supply snapshot and run callbacks to begin_wait and apply after_readback to timed observations.
     fn execute(&mut self, args: &Args) -> Result<(), String> {
-        if args.command == "pr-merge-watch" {
-            return self.watch_merge(args);
-        }
-        if args.command == "run-watch" {
-            return run_watch::watch(
-                self,
-                args.run_id()?,
-                args.values.get("--head-sha").map(String::as_str),
-                None,
-            );
-        }
-        if args.command == "pr-open" {
-            return self.open(args);
-        }
+        use verified_snapshot::{ClientAction, Readback};
+        let status_only = match verified_snapshot::client_action(&args.command) {
+            ClientAction::MergeWatch => return self.watch_merge(args),
+            ClientAction::RunWatch => {
+                return run_watch::watch(
+                    self,
+                    args.run_id()?,
+                    args.values.get("--head-sha").map(String::as_str),
+                    None,
+                );
+            }
+            ClientAction::Open => return self.open(args),
+            ClientAction::Snapshot(status) => status,
+        };
         let number = args.number()?;
         let head = args.get("--head-sha")?;
         let read_snapshot = |client: &mut Self| -> Result<snapshot::Snapshot, String> {
@@ -1932,17 +1916,24 @@ impl<'a> Client<'a> {
             Ok(observed)
         };
         let mut current = read_snapshot(self)?;
-        let wait_outcome =
-            |value| verified_snapshot::receipt_wait_outcome(value, args.legacy_receipt);
-        if args.command == "pr-status"
-            || !verified_snapshot::wait_for_pr(wait_outcome(current.outcome))
-        {
-            return Ok(());
-        }
-        if args.values.contains_key("--run") {
-            // A completed run only wakes the reader. The PR can still be pending.
-            run_watch::watch(self, args.run_id()?, Some(head), Some(&current.branch))?;
-            read_snapshot(self)?;
+        let (_, poll) = verified_snapshot::begin_wait(
+            &mut *self,
+            status_only,
+            current.outcome,
+            args.legacy_receipt,
+            args.values.contains_key("--run"),
+            |client| {
+                let result = args
+                    .run_id()
+                    .and_then(|id| run_watch::watch(client, id, Some(head), Some(&current.branch)));
+                (client, result)
+            },
+            |client| {
+                let result = read_snapshot(client).map(|_| ());
+                (client, result)
+            },
+        );
+        if !poll? {
             return Ok(());
         }
         loop {
@@ -1956,24 +1947,23 @@ impl<'a> Client<'a> {
                 &next.base_oid,
                 next.outcome,
             );
-            let progress = verified_snapshot::finish_pr_wait(
+            match verified_snapshot::after_readback(
+                args.until_terminal,
+                args.protected_receipt,
+                args.legacy_receipt,
                 next.outcome,
+                base_changed,
                 next.checks != current.checks,
                 &current.mergeable,
                 &next.mergeable,
-            );
-            if verified_snapshot::finish_watch_mode(
-                args.until_terminal || args.protected_receipt,
-                wait_outcome(next.outcome),
-                base_changed,
-                progress,
             ) {
-                if base_changed && !(args.until_terminal || args.protected_receipt) {
+                Readback::Continue => current = next,
+                Readback::Return => return Ok(()),
+                Readback::Changed => {
                     self.result["outcome"] = json!("changed");
+                    return Ok(());
                 }
-                return Ok(());
             }
-            current = next;
         }
     }
 }
@@ -2070,81 +2060,88 @@ fn run_with_callbacks(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 08588a852957a4aacb46948d0f3133c8238b5b5a2d9aeab70e2407c14d01adb1 Publish PR output and surface receipt callback failures.
+// verus-boundary d85c64e3a0186852c1900893971191a46f241a831ecdd6771de5828cb70a1c0e Supply the PR number sink to publish_opened and project the selected receipt or protected wait.
 fn execute_with_receipt(
     client: &mut Client,
     args: &mut Args,
-    mut publish: impl FnMut(u64) -> std::io::Result<()>,
+    publish: impl FnMut(u64) -> std::io::Result<()>,
 ) -> Option<CliOutput> {
+    use verified_snapshot::Published;
     if args.protected_receipt {
         return Some(client.protected_watch(args));
     }
     if let Err(error) = client.execute(args) {
         client.result["outcome"] = json!("unknown");
         client.result["error"] = json!(error);
-    } else if args.watch_receipt
-        && (matches!(
-            client.result["outcome"].as_str(),
-            Some("conflict" | "failed" | "pending")
-        ) || verified_snapshot::opened_or_existing(
-            client.result["outcome"].as_str().unwrap_or("unknown"),
-        ))
-    {
-        let number = client.result["pr"].as_u64().expect("accepted PR number");
-        if let Err(error) = publish(number) {
+        return None;
+    }
+    let outcome = client.result["outcome"].as_str().unwrap_or("unknown");
+    if !verified_snapshot::should_publish(args.watch_receipt, outcome) {
+        return None;
+    }
+    let number = client.result["pr"].as_u64().expect("accepted PR number");
+    let action = match verified_snapshot::publish_opened(
+        number,
+        outcome,
+        args.draft,
+        client.result["draft"] == true,
+        publish,
+    ) {
+        Ok(action) => action,
+        Err(error) => {
             return Some(CliOutput {
                 exit_code: 2,
                 stdout: String::new(),
                 stderr: format!("cannot publish opened PR number: {error}\n"),
             });
         }
-        let head = client.result["expected_head"]
-            .as_str()
-            .expect("accepted PR head");
-        args.values.insert("--pr".into(), number.to_string());
-        args.values.insert("--head-sha".into(), head.into());
-        if client.result["outcome"] == "conflict" {
-            return Some(protected_receipt(
-                args,
-                "red",
-                " check=mergeability state=CONFLICTING",
-            ));
-        }
-        let draft = args.draft || client.result["draft"] == true;
-        if draft && client.result["outcome"] == "failed" {
-            if let Some(row) = client.result["checks"].as_array().and_then(|checks| {
-                checks.iter().find(|row| {
-                    matches!(
-                        verified_snapshot::classify_check(row["state"].as_str().unwrap_or("")),
-                        verified_snapshot::CheckClass::Failed
-                    )
-                })
-            }) {
-                return Some(protected_receipt(
-                    args,
-                    "red",
-                    &format!(
-                        " check={} state={}",
-                        row["name"].as_str().unwrap(),
-                        row["state"].as_str().unwrap()
-                    ),
-                ));
+    };
+    let head = client.result["expected_head"]
+        .as_str()
+        .expect("accepted PR head");
+    args.values.insert("--pr".into(), number.to_string());
+    args.values.insert("--head-sha".into(), head.into());
+    match action {
+        Published::Conflict => Some(protected_receipt(
+            args,
+            "red",
+            " check=mergeability state=CONFLICTING",
+        )),
+        Published::Draft(failed) => {
+            if failed {
+                if let Some(checks) = client.result["checks"].as_array() {
+                    let states: Vec<_> = checks
+                        .iter()
+                        .map(|row| row["state"].as_str().unwrap_or(""))
+                        .collect();
+                    if let Some(i) = verified_snapshot::first_failed_check(&states) {
+                        let row = &checks[i];
+                        return Some(protected_receipt(
+                            args,
+                            "red",
+                            &format!(
+                                " check={} state={}",
+                                row["name"].as_str().unwrap(),
+                                states[i]
+                            ),
+                        ));
+                    }
+                }
             }
-        }
-        if draft {
-            return Some(CliOutput {
+            Some(CliOutput {
                 exit_code: 0,
                 stdout: String::new(),
                 stderr: String::new(),
-            });
+            })
         }
-        args.command = "pr-watch".into();
-        args.protected_receipt = true;
-        client.started = Instant::now();
-        client.budget = Duration::from_secs(client.config.watch_timeout_seconds);
-        return Some(client.protected_watch(args));
+        Published::Watch => {
+            args.command = "pr-watch".into();
+            args.protected_receipt = true;
+            client.started = Instant::now();
+            client.budget = Duration::from_secs(client.config.watch_timeout_seconds);
+            Some(client.protected_watch(args))
+        }
     }
-    None
 }
 
 #[cfg(not(verus_keep_ghost))]

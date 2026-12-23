@@ -421,6 +421,33 @@ fn gh_output_keeps_previous_bytes_and_only_the_accepted_prefix() {
 
 
 #[cfg(verus_keep_ghost)]
+fn command_limits_distinguish_api_watch_and_helper_expiration() {
+    use policy::gh_process::{command_plan, launch_window};
+    let wait = command_plan(&["run".to_string(), "watch".to_string()], false, 70, 10);
+    let api = command_plan(&["run".to_string(), "view".to_string()], false, 70, 10);
+    let short = command_plan(&[], false, 1, 10);
+    let expired = command_plan(&[], false, 0, 10);
+    let unlimited = command_plan(&[], true, 0, 10);
+    let last_tick = launch_window(1);
+    let exhausted = launch_window(0);
+    assert(wait.is_ok() && wait.unwrap().timeout_ns == 70 && wait.unwrap().ignore_body);
+    assert(api.is_ok() && api.unwrap().timeout_ns == 10 && !api.unwrap().ignore_body);
+    assert(short.is_ok() && short.unwrap().timeout_ns == 1);
+    assert(expired.is_err() && unlimited.is_ok() && unlimited.unwrap().timeout_ns == 10);
+    assert(last_tick == Ok::<u64, &'static str>(1) && exhausted.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn protected_wait_and_first_failed_context() {
+    use policy::{Readback, after_readback, first_failed_check};
+    let protected = after_readback(false, true, true, "stale", true, true, "A", "B");
+    let changed = after_readback(false, false, false, "pending", true, false, "A", "A");
+    let failed = first_failed_check(&["SUCCESS", "PENDING", "CANCELLED", "FAILURE"]);
+    assert(protected == Readback::Continue && changed == Readback::Changed);
+    assert(failed == Some(2usize));
+}
+
+#[cfg(verus_keep_ghost)]
 fn run_ids_disallow_a_sign_even_when_rust_decodes_the_value() {
     use policy::client::run_watch::run_number;
     let plus = run_number(&[b'+', b'7'], Some(7));
