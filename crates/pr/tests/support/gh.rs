@@ -74,11 +74,64 @@ pub(crate) fn main() {
     }
     // Simulate an independently installed product returning the wrong status.
     if args.first().is_some_and(|arg| arg == "contribution-queue") {
-        // The single-request fixture also reports a corrupt call. Give the
-        // verifier matching counts so its readback reaches the bad record.
-        if args.ends_with(&["--pr".to_owned(), "7".to_owned()]) {
-            fs::write("calls.jsonl", b"{\"args\":[],\"stdin\":\"unexpected\"}\n").unwrap();
-            fs::write("delivered.jsonl", b"{\"index\":0,\"exit\":0}\n").unwrap();
+        if let [_, repo, project, pr, scenario] = args.as_slice() {
+            assert_eq!(repo, "--repo");
+            assert_eq!(project, "the-omega-institute/trureturing");
+            assert_eq!(pr, "--pr");
+            assert_eq!(std::io::read_to_string(std::io::stdin()).unwrap(), "");
+            match scenario.as_str() {
+                "7" => {
+                    fs::write("calls.jsonl", b"{\"args\":[],\"stdin\":\"unexpected\"}\n").unwrap();
+                    fs::write("delivered.jsonl", b"{\"index\":0,\"exit\":0}\n").unwrap();
+                }
+                "8" => {
+                    // Count matches, but this is the wrong delivery. Both the
+                    // request and product status would also fail if reached.
+                    fs::write("calls.jsonl", b"{}\n").unwrap();
+                    fs::write("delivered.jsonl", b"{\"index\":0,\"exit\":1}\n").unwrap();
+                }
+                "9" => {
+                    // A corrupt pair of otherwise well-formed observations.
+                    let call = concat!(
+                        r#"{"args":["api","--hostname","github.com","--method","GET","#,
+                        r#""-H","Accept: application/vnd.github+json","#,
+                        r#""-H","X-GitHub-Api-Version: 2022-11-28","-H","Cache-Control: no-cache","#,
+                        r#""/user?_cq_observation=00000000000000000000000000000000"],"stdin":""}"#
+                    );
+                    fs::write("calls.jsonl", format!("{call}\n{call}\n")).unwrap();
+                    fs::write(
+                        "delivered.jsonl",
+                        b"{\"index\":0,\"exit\":0}\n{\"index\":1,\"exit\":0}\n",
+                    )
+                    .unwrap();
+                }
+                "10" => fs::write("calls.jsonl", b"{}\n!\n").unwrap(),
+                "11" => fs::create_dir("delivered.jsonl").unwrap(),
+                "12" => fs::write("delivered.jsonl", b"!\n").unwrap(),
+                "13" => fs::write("calls.jsonl", b"\xff").unwrap(),
+                _ => {
+                    let text = match scenario.as_str() {
+                        "14" => "--repo --profile",
+                        "15" => "--repository --pr",
+                        "16" => "--repo R [--pr N]",
+                        "17" => r#"{"observed_at":"0000-01-01T00:00:00Z"}"#,
+                        "18" => r#"{"observed_at":"2023-02-29T00:00:00Z"}"#,
+                        "19" => r#"{"observed_at":"2024-02-29T24:00:00Z"}"#,
+                        "20" => r#"{"observed_at":"2024-02-29T23:59:59.123456789Z"}"#,
+                        "21" => "{",
+                        "22" => "private diagnostics and response body",
+                        "23" => {
+                            eprint!("warning");
+                            "private diagnostics and response body"
+                        }
+                        "24" => "--repo",
+                        "25" => "--pr",
+                        _ => std::process::exit(17),
+                    };
+                    print!("{text}");
+                    return;
+                }
+            }
         }
         std::process::exit(17);
     }

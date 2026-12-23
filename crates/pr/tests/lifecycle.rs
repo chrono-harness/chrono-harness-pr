@@ -9,6 +9,57 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn option_names_and_negative_zero_are_not_prefix_matches() {
+    use super::policy::client::offline_contract::{help_word, numeric, Numeric};
+    let flags = help_word((false,false), "--profile");
+    let repo = help_word(flags, "--repo");
+    let both = help_word(repo, "--pr");
+    assert(!flags.0 && !flags.1 && repo.0 && !repo.1 && both.0 && both.1);
+    let zero = numeric(&[45,48]);
+    let signed = numeric(&[45,48,46,48]);
+    let exponent = numeric(&[49,69,48]);
+    assert(zero == Numeric::Zero && signed == Numeric::Decimal && exponent == Numeric::Decimal);
+}
+
+#[cfg(verus_keep_ghost)]
+fn malformed_receipts_and_nonzero_status_never_yield_help() {
+    use super::policy::client::offline_contract::{check_log, LogError, output, Output, ProcessObservation};
+    let bad = |i:usize| -> (r:Result<String,u8>) ensures r == Err(8u8), { Err(8) };
+    let mismatch = check_log(false, 1, bad);
+    assert(mismatch == Err::<(), LogError<u8>>(LogError::Delivery));
+    assert forall|p:Seq<Seq<char>>| #[trigger] super::policy::client::offline_contract::valid_calls(bad, p) implies p.len() == 0 by {
+        if p.len() > 0 {
+            assert(super::policy::client::offline_contract::observed(bad, 0, p[0]));
+            assert forall|k:String| ! #[trigger] bad.ensures((0usize,), Ok::<String,u8>(k)) by {}
+        }
+    }
+    let corrupt = check_log(true, 1, bad);
+    assert(corrupt == Err::<(), LogError<u8>>(LogError::Invalid(8u8)));
+    let missing = output(ProcessObservation::Collected, true, false, true);
+    assert(missing == Output::MissingOptions);
+    let failed = output(ProcessObservation::WrongExit, true, true, true);
+    assert(failed == Output::Failure(ProcessObservation::WrongExit));
+}
+
+#[cfg(verus_keep_ghost)]
+fn driver_requires_explicit_history_and_matching_snapshots() {
+    use super::policy::client::offline_contract::{driver, Driver, expectation, Expected, complete_case};
+    let embedded = driver(1, false, false);
+    let malformed = driver(4, false, true);
+    let historical = expectation(true, None::<u8>, Some(3u8));
+    let custom = expectation(false, None::<u8>, Some(3u8));
+    let first = expectation(false, Some(4u8), Some(3u8));
+    assert(embedded == Some(Driver::Embedded) && malformed.is_none());
+    assert(historical.is_none() && custom == Some(Expected::<u8,u8>::Focused(3)));
+    assert(first == Some(Expected::<u8,u8>::Digest(4)));
+    let wrong = || -> (e:u8) ensures e == 8, { 8 };
+    let fail = complete_case(7, false, wrong);
+    let correct = complete_case(7, true, wrong);
+    let other = complete_case(8, true, wrong);
+    assert(fail == Err::<bool,u8>(8u8) && correct == Ok::<bool,u8>(true) && other == Ok::<bool,u8>(false));
+}
+
+#[cfg(verus_keep_ghost)]
 fn replay_rejects_the_second_value_and_keeps_the_first_bad_field() {
     use super::policy::client::offline_contract::{mock_parameters, first_bad_field, mock_target, Target};
     let good = mock_parameters(2, &[(1,true), (1,true)]);
@@ -6062,4 +6113,264 @@ fn unreadable_call_log_must_not_restart_the_tape() {
     assert_eq!(fs::read(log).unwrap(), [0xff]);
     assert!(!dir.path().join("delivered.jsonl").exists());
     assert!(!dir.path().join("exception.json").exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+// The product double selects its response by focused PR number. Stop at
+// the next case's missing digest so one accepted case is observable.
+fn first_scenario(
+    focused: u8,
+    requests: &[usize],
+    help: bool,
+    digest: &str,
+) -> std::process::Output {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("history.json");
+    let mut cases = vec![Value::Null; 50];
+    cases[0] = json!({
+        "name":"first", "requests":requests, "focused":focused, "exit":0,
+        "help_output":help, "digest":digest
+    });
+    let history = json!({"cases":cases,"requests":[{"path":"/user","params":{}}]});
+    fs::write(&file, serde_json::to_vec(&history).unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .args([
+            "verify-contribution-queue",
+            "--python-errors",
+            "--historical",
+        ])
+        .arg(file)
+        .arg(env!("CARGO_BIN_EXE_chrono-pr-test-gh"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    out
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn first_failure(focused: u8, requests: &[usize], help: bool) -> Value {
+    let out = first_scenario(focused, requests, help, "wrong");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|_| panic!("{out:?}"));
+    assert_eq!(error["case"], "first [0]");
+    error
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn delivery_content_and_reused_nonce_precede_product_exit() {
+    assert_eq!(
+        first_failure(8, &[0], false),
+        json!({
+            "case":"first [0]", "exception":"AssertionError",
+            "detail":[{"index":0,"exit":1}], "tuple":false
+        })
+    );
+    assert_eq!(
+        first_failure(9, &[0, 0], false),
+        json!({
+            "case":"first [0]", "exception":"AssertionError",
+            "tuple":["reused observation nonce","00000000000000000000000000000000"]
+        })
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn unreadable_or_corrupt_logs_do_not_become_empty_logs() {
+    for (focused, error) in [
+        (10, "expected value at line 1 column 1"),
+        (11, "Is a directory"),
+        (12, "expected value at line 1 column 1"),
+        (13, "stream did not contain valid UTF-8"),
+    ] {
+        let out = first_scenario(focused, &[], false, "wrong");
+        assert!(out.stdout.is_empty());
+        let diagnostic = std::str::from_utf8(&out.stderr).unwrap();
+        assert!(
+            diagnostic.starts_with("first [0]: ") && diagnostic.contains(error),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn product_diagnostics_precede_help_or_json_parsing() {
+    for (focused, detail) in [
+        (22, "private diagnostics and response body"),
+        (23, "warning"),
+    ] {
+        assert_eq!(
+            first_failure(focused, &[], true),
+            json!({
+                "case":"first [0]", "exception":"AssertionError","tuple":false,"detail":detail
+            })
+        );
+    }
+    assert_eq!(
+        first_failure(21, &[], false),
+        json!({
+            "case":"first [0]", "exception":"JSONDecodeError","document":"{"
+        })
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn help_must_name_both_options_in_full() {
+    for (focused, text) in [(24, "--repo"), (25, "--pr")] {
+        assert_eq!(
+            first_failure(focused, &[], true),
+            json!({
+                "case":"first [0]", "exception":"AssertionError","detail":text,"tuple":false
+            })
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn only_the_expected_normalized_snapshot_can_pass() {
+    assert_eq!(
+        first_failure(20, &[], false),
+        json!({
+            "case":"first [0]", "exception":"AssertionError",
+            "tuple":["wrong", {"observed_at":"<observation-time>"}]
+        })
+    );
+    // Historical representation of null and {"observed_at": "<observation-time>"}.
+    for (focused, help, digest) in [
+        (
+            16,
+            true,
+            "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        ),
+        (
+            20,
+            false,
+            "86055ba11eb16f8e5934e02acf98be6228e1b62f0678f5cd59dab36d97438eb3",
+        ),
+    ] {
+        let out = first_scenario(focused, &[], help, digest);
+        assert_eq!(out.stdout, b"PASS first [0]\n");
+        assert_eq!(out.stderr, b"missing historical receipt digest\n");
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn timestamps_need_a_positive_year_and_a_real_date_and_time() {
+    for (focused, stamp) in [
+        (17, "0000-01-01T00:00:00Z"),
+        (18, "2023-02-29T00:00:00Z"),
+        (19, "2024-02-29T24:00:00Z"),
+    ] {
+        let out = first_scenario(focused, &[], false, "wrong");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            format!("first [0]: invalid observation timestamp observed_at: \"{stamp}\"\n")
+                .as_bytes()
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn offline_mode_is_selected_before_opening_paths() {
+    for args in [
+        vec![],
+        vec!["--python-errors", "file", "product"],
+        vec!["--foreign", "--historical", "file", "product"],
+        vec!["--python-errors", "--foreign", "file", "product"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+            .arg("verify-contribution-queue")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, b"expected one chrono-pr path\n");
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn replay_index_counts_crlf_once_and_recognizes_each_line_break() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    let prefix = "a\r\nb\nc\rd\u{b}e\u{c}f\u{1c}g\u{1d}h\u{1e}i\u{85}j\u{2028}k\u{2029}last";
+    fs::write(path.join("calls.jsonl"), prefix).unwrap();
+    let mut steps = vec![Value::Null; 12];
+    steps.push(json!({"path":"/r", "params":{}, "body":17}));
+    fs::write(path.join("tape.json"), serde_json::to_vec(&steps).unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir(path)
+        .args(["verify-contribution-queue", "--mock-gh", "exception.json"])
+        .args(mock_get(
+            "/r?_cq_observation=00000000000000000000000000000000",
+        ))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"17\n");
+    assert!(out.stderr.is_empty());
+    let delivered: Value =
+        serde_json::from_slice(&fs::read(path.join("delivered.jsonl")).unwrap()).unwrap();
+    assert_eq!(delivered, json!({"index":12,"exit":0}));
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn reject_longer_name(focused: u8, text: &str) {
+    let out = first_scenario(
+        focused,
+        &[],
+        true,
+        "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+        json!({
+            "case":"first [0]", "exception":"AssertionError","detail":text,"tuple":false
+        })
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn help_cannot_substitute_profile_for_pr() {
+    reject_longer_name(14, "--repo --profile");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn help_cannot_substitute_repository_for_repo() {
+    reject_longer_name(15, "--repository --pr");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn replay_uses_first_key_position_last_value_and_recorded_number_format() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("tape.json"),
+        r#"[{"path":"/r","params":{},"body":{"z":0,"a":[true,null,"树",{"n":-0}],"z":[-0.0,21,0.5,1E-9,1e21]}}]"#,
+    ).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chrono-pr"))
+        .current_dir(dir.path())
+        .args(["verify-contribution-queue", "--mock-gh", "exception.json"])
+        .args(mock_get(
+            "/r?_cq_observation=00000000000000000000000000000000",
+        ))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        out.stdout,
+        b"{\"z\": [-0.0, 21, 0.5, 1e-09, 1e+21], \"a\": [true, null, \"\\u6811\", {\"n\": 0}]}\n"
+    );
 }

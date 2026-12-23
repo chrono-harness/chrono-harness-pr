@@ -4,6 +4,10 @@
 #[cfg(not(verus_keep_ghost))]
 use crate::gh_process as process;
 
+#[cfg(verus_keep_ghost)]
+use super::super::same_text;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_snapshot::same_text;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -325,20 +329,285 @@ pub fn observation_time_field(key: &String) -> (yes: bool)
     *key == "started_at".to_string() || *key == "completed_at".to_string() || *key == "observed_at".to_string() || *key == "validated_at".to_string()
 }
 
+/// The ordered map retains the last value, but a replacement never
+/// moves an existing key or appends a second copy of its name.
+fn record_name<'a,T>(names: &mut Vec<&'a str>, key: &'a str, previous: Option<T>)
+    ensures final(names)@ == if previous.is_some() { old(names)@ } else { old(names)@.push(key) },
+{
+    if previous.is_none() { names.push(key); }
+}
+
+pub(crate) enum Numeric { Integer, Zero, Decimal }
+
+/// json_syntax supplies a valid number. Only a decimal point or exponent
+/// enters the floating formatter. In particular -0.0 keeps its sign.
+pub(crate) fn numeric(text: &[u8]) -> (form: Numeric)
+    ensures form == if exists|i:int| 0 <= i < text.len() &&
+            (#[trigger] text@[i] == 46 || text@[i] == 69 || text@[i] == 101) {
+        Numeric::Decimal
+    } else if text.len() == 2 && text@[0] == 45 && text@[1] == 48 {
+        Numeric::Zero
+    } else { Numeric::Integer },
+{
+    let mut i = 0;
+    while i < text.len()
+        invariant i <= text.len(), forall|j:int| 0 <= j < i ==>
+            (#[trigger] text@[j] != 46 && text@[j] != 69 && text@[j] != 101),
+        decreases text.len() - i,
+    {
+        let b = text[i];
+        if b == b'.' || b == b'e' || b == b'E' { return Numeric::Decimal; }
+        i += 1;
+    }
+    if text.len() == 2 && text[0] == b'-' && text[1] == b'0' {
+        Numeric::Zero
+    } else { Numeric::Integer }
+}
+
+/// The ordinary driver embeds the snapshots. Only the launcher requests
+/// structured exceptions, and it must also supply a historical file.
+pub(crate) enum Driver { Embedded, File, Python }
+
+pub(crate) fn driver(argc: usize, python: bool, historical: bool) -> (out: Option<Driver>)
+    ensures out == if argc == 1 { Some(Driver::Embedded) }
+        else if argc == 3 && historical { Some(Driver::File) }
+        else if argc == 4 && python && historical { Some(Driver::Python) }
+        else { None },
+{
+    match argc {
+        1 => Some(Driver::Embedded),
+        3 if historical => Some(Driver::File),
+        4 if python && historical => Some(Driver::Python),
+        _ => None,
+    }
+}
+
+pub(crate) enum Diagnostic<T> { Plain, Tuple(T), Named(T) }
+
+pub(crate) fn diagnostic<T>(python: bool, typed: Option<T>, assertion: bool, tuple: bool)
+    -> (out: Diagnostic<T>)
+    ensures out == match typed {
+        None => Diagnostic::Plain,
+        Some(value) => if !python { Diagnostic::Plain }
+            else if assertion && tuple { Diagnostic::Tuple(value) }
+            else { Diagnostic::Named(value) },
+    },
+{
+    match typed {
+        Some(value) if python => {
+            if assertion && tuple { Diagnostic::Tuple(value) } else { Diagnostic::Named(value) }
+        }
+        _ => Diagnostic::Plain,
+    }
+}
+
+/// An absent receipt is the empty list. A read or parse error is evidence
+/// of failure, even when zero requests were expected.
+pub(crate) fn read_lines<T,E,V,F:FnOnce(T) -> Result<Vec<V>,E>>(
+    file: Result<T,(bool,E)>, parse: F,
+) -> (out: Result<Vec<V>,E>)
+    requires forall|text:T| parse.requires((text,)),
+    ensures match file {
+        Ok(text) => parse.ensures((text,), out),
+        Err((absent,error)) => if absent { match out { Ok(lines) => lines.len() == 0, Err(_) => false } }
+            else { out == Err(error) },
+    },
+{
+    match file {
+        Ok(text) => parse(text),
+        Err((true,_)) => Ok(Vec::new()),
+        Err((false,e)) => Err(e),
+    }
+}
+
+/// Read every recorded call in order. A bad request or repeated nonce
+/// interrupts readback before the driver's product-exit diagnostic.
+pub(crate) enum LogError<E> { Delivery, Invalid(E), Reused(String) }
+
+#[verifier::prophetic]
+pub(crate) open spec fn observed<E, F: Fn(usize) -> Result<String,E>>(
+    read: F, i: int, nonce: Seq<char>,
+) -> bool {
+    exists|k:String| #[trigger] read.ensures((i as usize,), Ok::<String,E>(k)) && k@ == nonce
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn valid_calls<E, F: Fn(usize) -> Result<String,E>>(
+    read: F, prefix: Seq<Seq<char>>,
+) -> bool {
+    &&& prefix.no_duplicates()
+    &&& forall|i:int| 0 <= i < prefix.len() ==> observed(read, i, #[trigger] prefix[i])
+}
+
+pub(crate) fn check_log<E, F: Fn(usize) -> Result<String,E>>(
+    same_deliveries: bool, count: usize, read: F,
+) -> (out: Result<(),LogError<E>>)
+    requires forall|i:usize| i < count ==> read.requires((i,)),
+    ensures match out {
+        Err(LogError::Delivery) => !same_deliveries,
+        _ => same_deliveries && exists|p:Seq<Seq<char>>| {
+            &&& #[trigger] valid_calls(read, p)
+            &&& match out {
+                Ok(_) => p.len() == count,
+                Err(LogError::Invalid(e)) => p.len() < count
+                    && read.ensures((p.len() as usize,), Err(e)),
+                Err(LogError::Reused(k)) => p.len() < count && p.contains(k@)
+                    && read.ensures((p.len() as usize,), Ok(k)),
+                _ => false,
+            }
+        },
+    },
+{
+    if !same_deliveries { return Err(LogError::Delivery); }
+    let mut seen = std::collections::HashSet::<String>::new();
+    let ghost mut prefix = Seq::<Seq<char>>::empty();
+    proof {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        assert(vstd::laws_eq::obeys_deep_eq::<String>());
+        prefix.to_set_ensures();
+        assert(seen.deep_view() =~= prefix.to_set());
+    }
+    let mut i = 0;
+    while i < count
+        invariant i <= count, prefix.len() == i, same_deliveries,
+            forall|j:usize| j < count ==> read.requires((j,)),
+            vstd::std_specs::hash::hash_set_inv(&seen),
+            vstd::laws_eq::obeys_deep_eq::<String>(),
+            seen.deep_view() == prefix.to_set(), valid_calls(read, prefix),
+        decreases count - i,
+    {
+        let result = read(i);
+        assert(read.ensures((i,), result));
+        let key = match result {
+            Err(e) => return Err(LogError::Invalid(e)),
+            Ok(k) => k,
+        };
+        let ghost s = key@;
+        proof { prefix.to_set_ensures(); }
+        if seen.contains(&key) {
+            assert(prefix.contains(key@));
+            return Err(LogError::Reused(key));
+        }
+        seen.insert(key);
+        proof {
+            assert(!prefix.contains(s));
+            prefix.lemma_push_to_set_commute(s);
+            assert(prefix.push(s).no_duplicates());
+            let next = prefix.push(s);
+            assert forall|j:int| 0 <= j < next.len() implies observed(read, j, #[trigger] next[j]) by {
+                if j == i {
+                    assert(read.ensures((j as usize,), Ok(key)));
+                    assert(key@ == next[j]);
+                } else { assert(next[j] == prefix[j]); assert(observed(read, j, prefix[j])); }
+            }
+            assert(valid_calls(read, next));
+            prefix = next;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Match complete option names. The host splits on punctuation other than
+/// hyphen and underscore; the two names may appear in either order.
+pub(crate) fn help_word(seen: (bool,bool), word: &str) -> (out: (bool,bool))
+    ensures out.0 == (seen.0 || word@ == "--repo"@),
+        out.1 == (seen.1 || word@ == "--pr"@),
+{
+    (seen.0 || same_text(word, "--repo"), seen.1 || same_text(word, "--pr"))
+}
+
+pub(crate) enum Case { Historical(bool, bool), Additional }
+
+pub(crate) fn case_kind(index: usize, history: usize, focused: bool) -> (kind: Case)
+    ensures kind == if index < history { Case::Historical(index == 16, focused) }
+        else { Case::Additional },
+{
+    if index >= history { Case::Additional }
+    else { Case::Historical(index == 16, focused) }
+}
+
+/// Callers pass the calendar fields only after the byte shape is known.
+/// The time library allows year zero, historical receipts do not.
+fn valid_stamp<F:FnOnce() -> Option<i32>>(text: &[u8], calendar: F) -> (yes: bool)
+    requires calendar.requires(()),
+    ensures yes ==> (text.len() == 20 || 22 <= text.len() <= 30)
+        && (forall|i:int| 0 <= i < text.len() ==> timestamp_byte(i, text.len() as int, #[trigger] text@[i]))
+        && exists|y:i32| #[trigger] calendar.ensures((), Some(y)) && y >= 1,
+        !yes ==> !(text.len() == 20 || 22 <= text.len() <= 30)
+            || (exists|i:int| 0 <= i < text.len() && !timestamp_byte(i, text.len() as int, #[trigger] text@[i]))
+            || calendar.ensures((), None) || (exists|y:i32| #[trigger] calendar.ensures((), Some(y)) && y < 1),
+{
+    if !timestamp_shape(text) { return false; }
+    let parsed = calendar();
+    assert(calendar.ensures((), parsed));
+    match parsed { Some(year) => year > 0, None => false }
+}
+
+/// Splitlines treats CRLF as a single break and does not add an empty
+/// last item after a terminator. Rust enumerates the Unicode scalars.
+fn line_break(c: char) -> (yes: bool)
+    ensures yes == (c == '\n' || c == '\r' || c == '\u{b}' || c == '\u{c}'
+        || c == '\u{1c}' || c == '\u{1d}' || c == '\u{1e}' || c == '\u{85}'
+        || c == '\u{2028}' || c == '\u{2029}'),
+{
+    matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}'
+        | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+pub(crate) enum Output { Decode, Help, MissingOptions, Failure(ProcessObservation) }
+
+/// Report process errors after the receipt logs, before interpreting stdout.
+pub(crate) fn output(verdict: ProcessObservation, help: bool, repo: bool, pr: bool) -> (out: Output)
+    ensures out == if verdict != ProcessObservation::Collected { Output::Failure(verdict) }
+        else if !help { Output::Decode }
+        else if repo && pr { Output::Help }
+        else { Output::MissingOptions },
+{
+    if !matches!(verdict, ProcessObservation::Collected) { Output::Failure(verdict) }
+    else if !help { Output::Decode }
+    else if !repo || !pr { Output::MissingOptions }
+    else { Output::Help }
+}
+
+pub(crate) enum Expected<D,B> { Digest(D), Focused(B), Exact }
+
+/// Historical receipts cannot fall back to an example payload.
+pub(crate) fn expectation<D,B>(historical: bool, digest: Option<D>, focused: Option<B>)
+    -> (mode: Option<Expected<D,B>>)
+    ensures mode == match digest {
+        Some(d) => Some(Expected::Digest(d)),
+        None => if historical { None } else { match focused {
+            Some(b) => Some(Expected::Focused(b)), None => Some(Expected::Exact),
+        } },
+    },
+{
+    if let Some(d) = digest { return Some(Expected::Digest(d)); }
+    if historical { return None; }
+    Some(match focused { Some(b) => Expected::Focused(b), None => Expected::Exact })
+}
+
+/// A mismatching snapshot must stop before establishing the baseline or
+/// printing a PASS. Only historical case 7 supplies the focused reference.
+pub(crate) fn complete_case<E, F:FnOnce() -> E>(index: usize, same: bool, mismatch: F)
+    -> (out: Result<bool,E>)
+    requires mismatch.requires(()),
+    ensures match out {
+        Ok(remember) => same && remember == (index == 7),
+        Err(e) => !same && mismatch.ensures((), e),
+    },
+{
+    if !same { return Err(mismatch()); }
+    Ok(index == 7)
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
 mod offline {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-        fmt::Write,
-        fs,
-        path::Path,
-        time::Duration,
-    };
+    use std::{collections::BTreeMap, error::Error, fmt::Write, fs, path::Path, time::Duration};
     use time::{Date, Month, Time};
 
     const REPO: &str = "the-omega-institute/trureturing";
@@ -404,22 +673,16 @@ mod offline {
         }
     }
 
-    // verus-boundary 262c387f2778378716e919d5be6f77fd602ca34a8444ddef8b17939c1627d579 Parse calendar and clock fields with time after timestamp_shape.
+    // verus-boundary 66d0fac6bb6dac008f1608c508f0369cc3ad82a18752487a85c950bd0741eb3c Decode calendar and clock fields with time for valid_stamp.
     fn valid_time(s: &str) -> bool {
-        if !super::timestamp_shape(s.as_bytes()) {
-            return false;
-        }
-        let number = |start: usize, end: usize| s[start..end].parse::<u8>().ok();
-        let date_time = || {
-            let year: i32 = s[..4].parse().ok()?;
-            if year < 1 {
-                return None;
-            }
+        super::valid_stamp(s.as_bytes(), || {
+            let number = |start: usize, end: usize| s[start..end].parse::<u8>().ok();
+            let year = s[..4].parse().ok()?;
             Date::from_calendar_date(year, Month::try_from(number(5, 7)?).ok()?, number(8, 10)?)
                 .ok()?;
-            Time::from_hms(number(11, 13)?, number(14, 16)?, number(17, 19)?).ok()
-        };
-        date_time().is_some()
+            Time::from_hms(number(11, 13)?, number(14, 16)?, number(17, 19)?).ok()?;
+            Some(year)
+        })
     }
 
     // verus-boundary 49ea1a6907a02298c0db303e1e86e99031064ec95608d0008843a29611689064 Traverse JSON and normalize observation_time_field values.
@@ -445,16 +708,21 @@ mod offline {
         Ok(())
     }
 
-    // verus-boundary f35b4a7d24a46c1143eb1a0ec7f5baa6bfbf48fd82939ac29e64aca4933ca322 Read JSON lines from the fixture file.
+    // verus-boundary ed8d7d365d139139b99132c1baf874da7c111e634429a5c02817ef0e9b36030c Project filesystem and serde results into read_lines.
     fn lines(path: &Path) -> Result<Vec<Value>> {
-        match fs::read_to_string(path) {
-            Ok(s) => s
-                .lines()
-                .map(|line| Ok(serde_json::from_str(line)?))
-                .collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(e.into()),
-        }
+        super::read_lines(
+            fs::read_to_string(path).map_err(|e| {
+                (
+                    e.kind() == std::io::ErrorKind::NotFound,
+                    Box::<dyn Error>::from(e),
+                )
+            }),
+            |s| {
+                s.lines()
+                    .map(|line| Ok(serde_json::from_str(line)?))
+                    .collect()
+            },
+        )
     }
 
     #[derive(Debug)]
@@ -490,19 +758,28 @@ mod offline {
         }
     }
 
-    // verus-boundary 03de2f5b3a29cb8bfff7d7645d28d0aaa692f19278581fda80851dc34b1bbec4 Attach the fixture name to serialized exception details.
+    // verus-boundary 8debce6695c76b771a852b44ad0b15bcf389fb488e464eaaaf40496bf06bd8ef Serialize the diagnostic chosen for a named case.
     fn case_error(name: &str, error: Box<dyn Error>, python_errors: bool) -> Box<dyn Error> {
-        if let (true, Some(ex)) = (python_errors, error.downcast_ref::<FixtureException>()) {
-            if ex.0["exception"] == "AssertionError" && ex.0["tuple"] == true {
-                return json!({"case":name, "exception":"AssertionError", "tuple":ex.0["detail"]})
-                    .to_string()
-                    .into();
+        use super::Diagnostic;
+        let ex = error.downcast_ref::<FixtureException>().map(|ex| &ex.0);
+        match super::diagnostic(
+            python_errors,
+            ex,
+            ex.is_some_and(|v| v["exception"] == "AssertionError"),
+            ex.is_some_and(|v| v["tuple"] == true),
+        ) {
+            Diagnostic::Plain => format!("{name}: {error}").into(),
+            Diagnostic::Tuple(value) => json!({
+                "case":name, "exception":"AssertionError", "tuple":value["detail"]
+            })
+            .to_string()
+            .into(),
+            Diagnostic::Named(value) => {
+                let mut receipt = value.clone();
+                receipt["case"] = json!(name);
+                receipt.to_string().into()
             }
-            let mut receipt = ex.0.clone();
-            receipt["case"] = json!(name);
-            return receipt.to_string().into();
         }
-        format!("{name}: {error}").into()
     }
 
     // verus-boundary 451be5c4272b7394b49d23b229a501aeba70f0f2307e2b4a7063d12daad41ae0 Borrow a required JSON field or format a fixture error.
@@ -585,7 +862,7 @@ mod offline {
         Ok(first.to_owned())
     }
 
-    // verus-boundary 4ce06e33a093d3c93c6adc3102ca8d41ec3f4d44a08470b19c3d39d6fa7d97ee Serialize ordered JSON using the fixture number format.
+    // verus-boundary c0d61a19f1af10047fa580819b2e9540921e9850824eee92ab7fccb37804eadd Project insertion results and valid number lexemes into record_name and numeric, format the ordered fields.
     fn ordered_json(value: &json_syntax::JsonValue) -> String {
         use json_syntax::JsonValue;
         match value {
@@ -593,9 +870,8 @@ mod offline {
                 let mut keys = Vec::new();
                 let mut values = BTreeMap::new();
                 for (key, value) in entries.entries() {
-                    if values.insert(key.as_str(), value).is_none() {
-                        keys.push(key.as_str());
-                    }
+                    let previous = values.insert(key.as_str(), value);
+                    super::record_name(&mut keys, key.as_str(), previous);
                 }
                 let items = keys
                     .iter()
@@ -620,17 +896,17 @@ mod offline {
             JsonValue::String(text) => historical_json(&json!(text.as_str())),
             JsonValue::Number(number) => {
                 let original = number.to_string();
-                if original.contains(['.', 'e', 'E']) {
-                    let repr = format!("{:?}", original.parse::<f64>().unwrap());
-                    if let Some((mantissa, exp)) = repr.split_once('e') {
-                        format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap())
-                    } else {
-                        repr
+                match super::numeric(original.as_bytes()) {
+                    super::Numeric::Integer => original,
+                    super::Numeric::Zero => "0".into(),
+                    super::Numeric::Decimal => {
+                        let repr = format!("{:?}", original.parse::<f64>().unwrap());
+                        if let Some((mantissa, exp)) = repr.split_once('e') {
+                            format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap())
+                        } else {
+                            repr
+                        }
                     }
-                } else if original == "-0" {
-                    "0".into()
-                } else {
-                    original
                 }
             }
             JsonValue::Boolean(value) => value.to_string(),
@@ -651,15 +927,10 @@ mod offline {
         })
     }
 
-    // verus-boundary 24efded466ddcf5332e027300b7b74521cb377de59c9ac3b2ab7a6c8b7c9355c Normalize newline encodings in captured text.
+    // verus-boundary ed3379a56636a2dacca2225a0a340def6d044c3919a73a5bafa125f13429d9db Collapse CRLF and count Rust split_terminator records with line_break.
     fn splitline_count(data: &str) -> usize {
         let normalized = data.replace("\r\n", "\n");
-        normalized
-            .split_terminator([
-                '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
-                '\u{2029}',
-            ])
-            .count()
+        normalized.split_terminator(super::line_break).count()
     }
 
     // verus-boundary cf288025ccad1546646d95135565cbfc8ee4a0ab701cbee8e85e4817bd3dedc3 Append a fixture observation to the requested file.
@@ -775,7 +1046,7 @@ mod offline {
         )
     }
 
-    // verus-boundary 6b04be8cd79f96e10ab8e0f646ace896f88dd7d053da1e39429d2ba2051984e5 Execute the isolated fixture and compare process_observation against its receipts.
+    // verus-boundary 8793d6c29fc33bd1abba3a4fa07ab61d3b33e9dd877edb3f9404768eecec1caf Project isolated streams, delivery equality and call decoding into process_observation, check_log and output.
     fn run(
         binary: &Path,
         case: &Value,
@@ -862,18 +1133,21 @@ mod offline {
         }
 
         let deliveries = lines(&dir.path().join("delivered.jsonl"))?;
-        if deliveries != delivered {
-            return Err(driver_assertion(
-                python_errors,
-                "request count or delivery log differs from fixture".into(),
-                json!(deliveries),
-                false,
-            ));
-        }
-        let mut nonces = BTreeSet::new();
-        for (call, request) in calls.iter().zip(tape) {
-            let nonce = validate_call(call, request)?;
-            if !nonces.insert(nonce.clone()) {
+        use super::{LogError, Output};
+        match super::check_log(deliveries == delivered, calls.len(), |i| {
+            validate_call(&calls[i], tape[i])
+        }) {
+            Ok(()) => {}
+            Err(LogError::Delivery) => {
+                return Err(driver_assertion(
+                    python_errors,
+                    "request count or delivery log differs from fixture".into(),
+                    json!(deliveries),
+                    false,
+                ));
+            }
+            Err(LogError::Invalid(error)) => return Err(error),
+            Err(LogError::Reused(nonce)) => {
                 return Err(driver_assertion(
                     python_errors,
                     "reused nonce".into(),
@@ -882,30 +1156,19 @@ mod offline {
                 ));
             }
         }
-
-        if verdict != Collected {
-            let exit = result
-                .exit_code
-                .map(i64::from)
-                .or_else(|| result.signal.map(|signal| -i64::from(signal)));
-            let (detail, tuple) = match verdict {
-                WrongExit => (json!([exit, expected, stdout, stderr]), true),
-                UnexpectedStderr => (json!(stderr), false),
-                PrivateOutput => (json!(stdout), false),
-                _ => unreachable!(),
-            };
-            return Err(driver_assertion(
-                python_errors,
-                format!(
-                    "{verdict:?}: expected exit {expected}, observed {observed:?}, process failure {:?}",
-                    result.failure
-                ),
-                detail,
-                tuple,
-            ));
-        }
-        if case["help_output"] == true {
-            if !stdout.contains("--repo") || !stdout.contains("--pr") {
+        let help = case["help_output"] == true;
+        let (repo, pr) = if help && verdict == Collected {
+            stdout
+                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .filter(|word| word.starts_with("--"))
+                .fold((false, false), super::help_word)
+        } else {
+            (false, false)
+        };
+        match super::output(verdict, help, repo, pr) {
+            Output::Help => return Ok(Value::Null),
+            Output::Decode => {}
+            Output::MissingOptions => {
                 return Err(driver_assertion(
                     python_errors,
                     "missing --repo or --pr in help output".into(),
@@ -913,7 +1176,27 @@ mod offline {
                     false,
                 ));
             }
-            return Ok(Value::Null);
+            Output::Failure(verdict) => {
+                let exit = result
+                    .exit_code
+                    .map(i64::from)
+                    .or_else(|| result.signal.map(|signal| -i64::from(signal)));
+                let (detail, tuple) = match verdict {
+                    WrongExit => (json!([exit, expected, stdout, stderr]), true),
+                    UnexpectedStderr => (json!(stderr), false),
+                    PrivateOutput => (json!(stdout), false),
+                    _ => unreachable!(),
+                };
+                return Err(driver_assertion(
+                    python_errors,
+                    format!(
+                        "{verdict:?}: expected exit {expected}, observed {observed:?}, process failure {:?}",
+                        result.failure
+                    ),
+                    detail,
+                    tuple,
+                ));
+            }
         }
         let mut value = serde_json::from_str(&stdout).map_err(|e| -> Box<dyn Error> {
             if python_errors {
@@ -928,7 +1211,7 @@ mod offline {
         Ok(value)
     }
 
-    // verus-boundary a4ac4f115d07d509382e19f235f99d47828c57581beabd553096e8bc6272e1c0 Load historical and additional JSON snapshots under historical_coverage and replay their commands.
+    // verus-boundary 7aa24a32de2ea1013b3f33241adf3e2829533c133ac4ceccd95d1426593107c8 Decode case_kind, fixture_request and expectation inputs and report complete_case outcomes.
     pub fn check(binary: &Path, fixture: Option<&Path>, python_errors: bool) -> Result<()> {
         let history: Value = match fixture {
             Some(path) => serde_json::from_slice(&fs::read(path)?)?,
@@ -946,21 +1229,25 @@ mod offline {
         if !super::historical_coverage(cases.len()) {
             return Err("all 50 historical snapshots are required".into());
         }
-        let mut baseline = None;
+        let mut baseline: Option<Value> = None;
         let mut passed = 0;
         for (i, case) in cases.iter().chain(list(&extra["cases"])?).enumerate() {
-            let historical_case = i < cases.len();
-            let (name, args) = if historical_case {
-                case["digest"]
-                    .as_str()
-                    .ok_or("missing historical receipt digest")?;
-                let suffix = if i == 16 {
+            let kind = super::case_kind(i, cases.len(), !case["focused"].is_null());
+            let historical_case = matches!(kind, super::Case::Historical(..));
+            let expected = super::expectation(
+                historical_case,
+                case["digest"].as_str(),
+                case["focused_base_ref"].as_str(),
+            )
+            .ok_or("missing historical receipt digest")?;
+            let (name, args) = if let super::Case::Historical(label, focused) = kind {
+                let suffix = if label {
                     " / test_cli_error_is_versioned_json_and_nonzero"
                 } else {
                     ""
                 };
                 let mut args = vec!["--repo".to_string(), REPO.to_string()];
-                if !case["focused"].is_null() {
+                if focused {
                     args.extend(["--pr".into(), case["focused"].to_string()]);
                 }
                 (
@@ -1001,51 +1288,42 @@ mod offline {
                 .collect::<std::result::Result<_, _>>()?;
             let actual = run(binary, case, &tape, &args, python_errors)
                 .map_err(|error| case_error(&name, error, python_errors))?;
-            if let Some(digest) = case["digest"].as_str() {
-                let observed = Sha256::digest(historical_json(&actual))
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
-                if observed != digest {
-                    return Err(case_error(
-                        &name,
+            let remember = match expected {
+                super::Expected::Digest(digest) => {
+                    let observed = Sha256::digest(historical_json(&actual))
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    super::complete_case(i, super::same_text(&observed, digest), || {
                         driver_assertion(
                             python_errors,
                             format!("expected digest {digest}, observed {observed}"),
                             json!([digest, actual]),
                             true,
-                        ),
-                        python_errors,
-                    ));
+                        )
+                    })
                 }
-            } else if let Some(branch) = case["focused_base_ref"].as_str() {
-                let mut expected: Value = baseline.clone().ok_or("missing focused baseline")?;
-                expected["prs"]["ready"][0]["base_ref"] = json!(branch);
-                if actual != expected {
-                    return Err(case_error(
-                        &name,
+                mode => {
+                    let mut focused;
+                    let expected = if let super::Expected::Focused(branch) = mode {
+                        focused = baseline.clone().ok_or("missing focused baseline")?;
+                        focused["prs"]["ready"][0]["base_ref"] = json!(branch);
+                        &focused
+                    } else {
+                        &case["expected"]
+                    };
+                    super::complete_case(i, &actual == expected, || {
                         driver_assertion(
                             python_errors,
                             format!("expected {expected}, observed {actual}"),
                             json!([expected, actual]),
                             true,
-                        ),
-                        python_errors,
-                    ));
+                        )
+                    })
                 }
-            } else if actual != case["expected"] {
-                return Err(case_error(
-                    &name,
-                    driver_assertion(
-                        python_errors,
-                        format!("expected {}, observed {actual}", case["expected"]),
-                        json!([case["expected"], actual]),
-                        true,
-                    ),
-                    python_errors,
-                ));
             }
-            if i == 7 {
+            .map_err(|error| case_error(&name, error, python_errors))?;
+            if remember {
                 baseline = Some(actual);
             }
             println!("PASS {name}");
@@ -1089,17 +1367,17 @@ pub fn dispatch_fixture(program: &std::ffi::OsStr) {
 
 /// Run the offline suite against the binary selected by the caller.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c13e9351395af76890b502048b28e3f8c7e9de43510213752b601f939f98d2df Read fixture paths and present the offline verification result.
+// verus-boundary 9a2d5d04c218862286ffeeaced1d661af009462fa291fd16cac5eb4773c35d0f Map driver mode to OS paths and open the selected product.
 pub fn verify(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    let (binary, fixture, python_errors) = match args {
-        [binary] => (binary, None, false),
-        [flag, file, binary] if flag == "--historical" => {
-            (binary, Some(std::path::Path::new(file)), false)
-        }
-        [mode, flag, file, binary] if mode == "--python-errors" && flag == "--historical" => {
-            (binary, Some(std::path::Path::new(file)), true)
-        }
-        _ => return Err("expected one chrono-pr path".into()),
+    let python = args.first().is_some_and(|arg| arg == "--python-errors");
+    let historical = args
+        .get(args.len().saturating_sub(3))
+        .is_some_and(|arg| arg == "--historical");
+    let (binary, fixture, python_errors) = match driver(args.len(), python, historical) {
+        Some(Driver::Embedded) => (&args[0], None, false),
+        Some(Driver::File) => (&args[2], Some(std::path::Path::new(&args[1])), false),
+        Some(Driver::Python) => (&args[3], Some(std::path::Path::new(&args[2])), true),
+        None => return Err("expected one chrono-pr path".into()),
     };
     offline::check(&std::fs::canonicalize(binary)?, fixture, python_errors)
 }
