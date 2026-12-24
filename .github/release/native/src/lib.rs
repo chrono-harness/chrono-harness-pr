@@ -8,79 +8,17 @@ use chrono_host_release::publication::{Commands, Reply};
 #[cfg(not(verus_keep_ghost))]
 use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
 #[cfg(not(verus_keep_ghost))]
+use policy::{Api, Judge};
+#[cfg(not(verus_keep_ghost))]
 use pyo3::{exceptions::PyAssertionError, prelude::*, types::PyDict};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
-use std::{collections::VecDeque, path::PathBuf};
-
-#[cfg(not(verus_keep_ghost))]
-type Request = (&'static str, Value, Value);
-
-#[cfg(not(verus_keep_ghost))]
-struct Judge(VecDeque<Request>);
-
-#[cfg(not(verus_keep_ghost))]
-impl Judge {
-    // verus-boundary 23d570e0710912b2fb0db78b1ef18e05e25f08aae7f536c185132b688b951774 Compare recorded JSON fixtures with release judge requests.
-    fn consume(&mut self, command: &str, request: Value) -> Result<Value, String> {
-        let (name, input, output) = self
-            .0
-            .pop_front()
-            .ok_or_else(|| format!("unexpected release command {command}"))?;
-        if name != command || input != request {
-            return Err(format!(
-                "expected {name} {input}, received {command} {request}"
-            ));
-        }
-        Ok(output)
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl PlanJudge for Judge {
-    // verus-boundary 5ab8dd4f1da6b52499f466ea8ff73e650bc549996caa564fa23d99eb11e7df27 Replay the recorded promotion reply.
-    fn promotion(&mut self, request: Value) -> Result<Value, String> {
-        self.consume("template-promotion-v1", request)
-    }
-    // verus-boundary 3732d2b0bacb32d3550797d469f0598431071b33ab9d5427c490ab05d0113c6a Replay the recorded run reply.
-    fn run(&mut self, request: Value) -> Result<(), String> {
-        self.consume("template-run-v1", request).map(|_| ())
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-struct Api(VecDeque<(String, Value)>);
-
-#[cfg(not(verus_keep_ghost))]
-impl Commands for Api {
-    // verus-boundary 7d85de838e340d9d4a4788ce02069ee9466341a6b676c823a1306e0c1ce6ba23 Match gh argv against fixture paths and serialize the reply.
-    fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
-        let (path, response) = self
-            .0
-            .pop_front()
-            .ok_or_else(|| format!("unexpected API request {program} {args:?}"))?;
-        if program != "gh" || args != ["api", &path] {
-            return Err(format!(
-                "expected gh api {path}, received {program} {args:?}"
-            ));
-        }
-        Ok(Reply {
-            exit: 0,
-            stdout: serde_json::to_vec(&response).map_err(|e| e.to_string())?,
-        })
-    }
-    // verus-boundary 8de1dd92f42d87e620533d8d1be38d4f3704365bfc94ddf67d6e07e7410c24e4 Reject writes in the read-only release fixture.
-    fn body(&mut self, value: &Value) -> Result<String, String> {
-        Err(format!(
-            "release plan unexpectedly attempted to write {value}"
-        ))
-    }
-}
+use std::path::PathBuf;
 
 #[cfg(not(verus_keep_ghost))]
 #[pyfunction]
-// verus-boundary 77db9d0679e06ee8580b4c8dbe2be4a93f9668ccae9a3c7f3618ac0e43f2bcd8 Exercise the installed release recipe against Python file and assertion APIs.
+// verus-boundary 2bb50e133d5750661a349cc8f0fa401bea5e39e229a3ff41741606eed4e34d2b Exercise the installed release recipe against Python file and assertion APIs.
 fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()> {
     let paths = py.import("pathlib")?.getattr("Path")?;
     let json_module = py.import("json")?;
@@ -119,7 +57,7 @@ fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()
     let event = json!({"repository":{"full_name":repo},"workflow_run":run});
     let stable = format!("v{}", config.get_item("version")?.extract::<String>()?);
     let comparison = json!({"status":"identical"});
-    let mut api = Api(VecDeque::from([
+    let mut api = Api(Vec::from([
         (
             format!("repos/{repo}/compare/{sha}...dev"),
             comparison.clone(),
@@ -129,7 +67,7 @@ fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()
             json!([]),
         ),
     ]));
-    let mut judge = Judge(VecDeque::from([
+    let mut judge = Judge(Vec::from([
         (
             "template-promotion-v1",
             json!({"kind":"event","repository":repo,"event_name":"workflow_run",
@@ -172,12 +110,16 @@ fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()
         actual.set_item(name, value)?;
     }
     let expected = PyDict::new(py);
-    expected.set_item("mode", "preview")?;
-    expected.set_item("sha", &sha)?;
-    expected.set_item("tag", format!("{stable}-alpha.15"))?;
-    test.call_method1("assertEqual", (actual, expected))?;
-    test.call_method1("assertTrue", (api.0.is_empty() && judge.0.is_empty(),))?;
-    Ok(())
+    let (mode, expected_sha, tag) = policy::preview_fields(&sha, &stable);
+    expected.set_item("mode", mode)?;
+    expected.set_item("sha", expected_sha)?;
+    expected.set_item("tag", tag)?;
+    let fields = test
+        .call_method1("assertEqual", (actual, expected))
+        .map(|_| ());
+    policy::finish_preview(fields, api.0.len(), judge.0.len(), |empty| {
+        test.call_method1("assertTrue", (empty,)).map(|_| ())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]

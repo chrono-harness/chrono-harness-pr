@@ -218,9 +218,199 @@ mod command_mocks;
 #[cfg(verus_keep_ghost)]
 #[path = "../../../.github/release/native/src/bin/build-release.rs"]
 mod release_build;
-#[cfg(verus_keep_ghost)]
+#[allow(dead_code)]
 #[path = "../../../.github/release/native/src/policy.rs"]
 mod release_command_policy;
+
+#[cfg(not(verus_keep_ghost))]
+use preview_calls::{Commands, PlanJudge, Reply};
+
+#[cfg(not(verus_keep_ghost))]
+mod preview_calls {
+    use super::release_command_policy::{Api, Judge};
+    use serde_json::{Value, json};
+
+    // The extension supplies the Host Release traits. Exercise its implementations here
+    // without linking Python or invoking any external program.
+    pub(super) trait PlanJudge {
+        fn promotion(&mut self, request: Value) -> Result<Value, String>;
+        fn run(&mut self, request: Value) -> Result<(), String>;
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Reply {
+        pub exit: i32,
+        pub stdout: Vec<u8>,
+    }
+
+    pub(super) trait Commands {
+        fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String>;
+        fn body(&mut self, value: &Value) -> Result<String, String>;
+    }
+
+    #[test]
+    fn judge_consumes_each_request_once_even_on_mismatch() {
+        let promotion = "template-promotion-v1";
+        let run = "template-run-v1";
+        let mut judge = Judge(
+            [
+                (promotion, json!("event"), json!("dev")),
+                (promotion, json!(2), json!(false)),
+                (promotion, json!(3), json!("never")),
+                (run, json!(8), json!("never")),
+                (run, json!(4), json!("unused")),
+                (promotion, json!(5), json!(null)),
+                (promotion, json!(6), json!(false)),
+            ]
+            .into(),
+        );
+        assert_eq!(judge.promotion(json!("event")), Ok(json!("dev")));
+        assert_eq!(
+            judge.promotion(json!(9)).unwrap_err(),
+            "expected template-promotion-v1 2, received template-promotion-v1 9"
+        );
+        assert_eq!(
+            judge.run(json!(3)).unwrap_err(),
+            "expected template-promotion-v1 3, received template-run-v1 3"
+        );
+        assert_eq!(
+            judge.run(json!(7)).unwrap_err(),
+            "expected template-run-v1 8, received template-run-v1 7"
+        );
+        assert_eq!(judge.run(json!(4)), Ok(()));
+        assert_eq!(judge.promotion(json!(5)), Ok(json!(null)));
+        assert_eq!(judge.promotion(json!(6)), Ok(json!(false)));
+        assert!(judge.0.is_empty());
+        assert_eq!(
+            judge.run(json!(6)).unwrap_err(),
+            "unexpected release command template-run-v1"
+        );
+    }
+
+    #[test]
+    fn api_requires_exact_reads_and_never_writes() {
+        let args = ["api".to_owned(), "refs".to_owned()];
+        for (tool, argv) in [
+            ("git", args.to_vec()),
+            ("gh", vec![]),
+            ("gh", vec!["api".to_owned()]),
+            ("gh", vec!["api".to_owned(), "other".to_owned()]),
+            ("gh", vec!["bad".to_owned(), "refs".to_owned()]),
+            (
+                "gh",
+                vec!["api".to_owned(), "refs".to_owned(), "--include".to_owned()],
+            ),
+        ] {
+            let mut api = Api([
+                ("refs".to_owned(), json!(false)),
+                ("compare".to_owned(), json!({"status":"identical"})),
+            ]
+            .into());
+            assert_eq!(
+                api.body(&json!([1])).unwrap_err(),
+                "release plan unexpectedly attempted to write [1]"
+            );
+            assert_eq!(api.0.len(), 2);
+            assert_eq!(
+                api.execute(tool, &argv).unwrap_err(),
+                format!("expected gh api refs, received {tool} {argv:?}")
+            );
+            let reply = api
+                .execute("gh", &["api".into(), "compare".into()])
+                .unwrap();
+            assert_eq!(reply.exit, 0);
+            assert_eq!(reply.stdout, br#"{"status":"identical"}"#);
+            assert!(api.0.is_empty());
+            assert_eq!(
+                api.execute("gh", &args).unwrap_err(),
+                r#"unexpected API request gh ["api", "refs"]"#
+            );
+        }
+    }
+
+    #[test]
+    fn preview_stops_at_the_first_failure() {
+        use super::release_command_policy::{api_read, finish_preview, preview_fields};
+
+        let args = ["api".to_owned(), "refs".to_owned()];
+        assert_eq!(
+            api_read("gh", &args, "tags", || -> Result<(), u8> {
+                panic!("encoded an unexpected response")
+            }),
+            None
+        );
+        assert_eq!(
+            api_read("gh", &args, "refs", || Err::<(), _>(17)),
+            Some(Err(17))
+        );
+        let (mode, sha, tag) = preview_fields("commit", "v0.3.0");
+        assert_eq!(
+            (mode, sha, tag.as_str()),
+            ("preview", "commit", "v0.3.0-alpha.15")
+        );
+        assert_eq!(
+            finish_preview(Err(41), 1, 1, |_| panic!("asserted twice")),
+            Err(41)
+        );
+        for (api, judge, expected) in [(0, 0, true), (1, 0, false), (0, 1, false), (1, 1, false)] {
+            let result = finish_preview(Ok(()), api, judge, |empty| {
+                assert_eq!(empty, expected);
+                Err(42)
+            });
+            assert_eq!(result, Err(42));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+fn preview_queue_and_command_examples() {
+    use release_command_policy::{take_next, preview_command, judge_reply, run_reply};
+    let mut queue = vec![9u8, 3u8];
+    let first = take_next(&mut queue);
+    let second = take_next(&mut queue);
+    let end = take_next(&mut queue);
+    assert(first == Some(9u8) && second == Some(3u8) && end == None::<u8>);
+    let promotion = preview_command(true);
+    let run = preview_command(false);
+    let ok = judge_reply("template-promotion-v1", promotion, true, 12u8);
+    let mismatch = judge_reply("template-run-v1", run, false, 14u8);
+    let wrong = judge_reply("template-promotion-v1", run, true, 15u8);
+    assert(ok == Some(12u8) && mismatch == None::<u8> && wrong == None::<u8>);
+    let failed = run_reply(Err::<u8,u8>(33));
+    let passed = run_reply(Ok::<u8,u8>(22));
+    assert(failed == Err::<(),u8>(33u8) && passed == Ok::<(),u8>(()));
+}
+
+fn preview_reads_and_assertion_order() {
+    use release_command_policy::{api_read, reject_write, preview_fields, finish_preview};
+    let args = vec!["api".to_string(), "refs".to_string()];
+    let encode = || -> (out: Result<u8,u8>) ensures out == Ok::<u8,u8>(7u8), { Ok(7u8) };
+    let failed = || -> (out: Result<u8,u8>) ensures out == Err::<u8,u8>(8u8), { Err(8u8) };
+    let valid = api_read("gh", args.as_slice(), "refs", encode);
+    let failure = api_read("gh", args.as_slice(), "refs", failed);
+    let bad = api_read("gh", args.as_slice(), "tags", encode);
+    assert(valid == Some(Ok::<(i32,u8),u8>((0i32,7u8))));
+    assert(failure == Some(Err::<(i32,u8),u8>(8u8)));
+    assert(bad == None::<Result<(i32,u8),u8>>);
+    let write = reject_write("[]");
+    assert(write is Err);
+    let fields = preview_fields("sha", "v1");
+    assert(fields.0@ == "preview"@ && fields.1@ == "sha"@ && fields.2@ == "v1"@ + "-alpha.15"@);
+    let check = |empty: bool| -> (out: Result<(),u8>)
+        ensures out == if empty { Ok::<(),u8>(()) } else { Err::<(),u8>(2u8) },
+    { if empty { Ok(()) } else { Err(2u8) } };
+    let earlier = finish_preview(Err(1u8), 1, 1, check);
+    let reads = finish_preview(Ok(()), 1, 0, check);
+    let calls = finish_preview(Ok(()), 0, 1, check);
+    let complete = finish_preview(Ok(()), 0, 0, check);
+    assert(earlier == Err::<(),u8>(1u8));
+    assert(reads == Err::<(),u8>(2u8) && calls == Err::<(),u8>(2u8));
+    assert(complete == Ok::<(),u8>(()));
+}
+
+}
 
 #[cfg(verus_keep_ghost)]
 #[path = "contribution_queue_contract/launcher/src/policy.rs"]
