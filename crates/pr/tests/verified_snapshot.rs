@@ -824,6 +824,50 @@ fn only_verified_progress_ends_an_ordinary_wait() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn procfs_rechecks_membership_before_waiting_with_the_original_deadline() {
+    use policy::gh_process::group::procfs::recheck;
+    let wait = |pid: i32, group: i32, end: u64, event: i16| -> (r: Result<(), (bool, u8)>)
+        ensures r == if pid == 11 && group == 7 && end == 92 && event == 16 {
+            Err((true, 5u8))
+        } else { Err((false, 9u8)) },
+    {
+        if pid == 11 && group == 7 && end == 92 && event == 16 {
+            Err((true, 5))
+        } else { Err((false, 9)) }
+    };
+    let moved = recheck(12, 7, Some(8), true, 92, 16, wait);
+    let unknown = recheck(12, 7, None, false, 92, 16, wait);
+    let live = recheck(12, 7, Some(7), false, 92, 16, wait);
+    let timed_out = recheck(11, 7, Some(7), true, 92, 16, wait);
+    let denied = recheck(12, 7, Some(7), true, 92, 16, wait);
+    assert(moved == Ok::<bool, u8>(false) && unknown == moved && timed_out == moved);
+    assert(live == Ok::<bool, u8>(true) && denied matches Err(9u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn procfs_distinguishes_disappearance_from_lookup_and_read_errors() {
+    use policy::gh_process::group::procfs::visit;
+    let member = |p: i32, g: i32| -> (r: Result<bool, u8>)
+        ensures r == if p == 9 { Err(3u8) } else { Ok(p != 10 && g == 7) },
+    { if p == 9 { Err(3) } else { Ok(p != 10 && g == 7) } };
+    let read = |path: i32, p: i32| -> (r: Result<bool, (bool, u8)>)
+        ensures r == if path == 12 { Err((true, 2u8)) }
+            else if path == 13 { Err((false, 5u8)) } else { Ok(path == p) },
+    { if path == 12 { Err((true, 2)) } else if path == 13 { Err((false, 5)) } else { Ok(path == p) } };
+    let bad = visit(Err(8), 7, member, read);
+    let other = visit(Ok((None, 13)), 7, member, read);
+    let leader = visit(Ok((Some(7), 7)), 7, member, read);
+    let lookup = visit(Ok((Some(9), 13)), 7, member, read);
+    let moved = visit(Ok((Some(10), 10)), 7, member, read);
+    let gone = visit(Ok((Some(11), 12)), 7, member, read);
+    let denied = visit(Ok((Some(11), 13)), 7, member, read);
+    let found = visit(Ok((Some(11), 11)), 7, member, read);
+    assert(bad == Some(Err::<i32, u8>(8u8)) && lookup == Some(Err::<i32, u8>(3u8)));
+    assert(other.is_none() && leader.is_none() && moved.is_none() && gone.is_none());
+    assert(denied == Some(Err::<i32, u8>(5u8)) && found == Some(Ok::<i32, u8>(11i32)));
+}
+
+#[cfg(verus_keep_ghost)]
 fn darwin_process_list_and_record_boundaries() {
     use policy::gh_process::group::darwin::{List, list_window, live_record};
     let failed = list_window(0, 12);
