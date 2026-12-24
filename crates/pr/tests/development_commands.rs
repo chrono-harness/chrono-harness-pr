@@ -109,6 +109,11 @@ mod cases {
         )
         .unwrap();
         let fail = env::var("CHECK_TEST_FAIL").unwrap_or_default();
+        if program == "cargo" && fail == "signal" {
+            // SAFETY: SIGKILL targets this recorded Rust fixture alone.
+            unsafe { libc::raise(libc::SIGKILL) };
+            unreachable!();
+        }
         if fail == program || (!args.is_empty() && fail == args[0]) {
             eprintln!("fixture rejected {fail}");
             return 37;
@@ -148,7 +153,9 @@ mod cases {
             "cargo" if args[0] == "build" || args[0] == "test" => {
                 let dir = PathBuf::from(env::var_os("CARGO_TARGET_DIR").unwrap()).join("debug");
                 fs::create_dir_all(&dir).unwrap();
-                if !dir.join("chrono-pr").exists() {
+                if fail == "denied-product" {
+                    fs::File::create_new(dir.join("chrono-pr")).unwrap();
+                } else if fail != "missing-product" && !dir.join("chrono-pr").exists() {
                     symlink(env::current_exe().unwrap(), dir.join("chrono-pr")).unwrap();
                 }
                 println!("build/test report");
@@ -200,12 +207,23 @@ mod cases {
         args: &[impl AsRef<OsStr>],
         fail: &str,
     ) -> (u8, String, Vec<serde_json::Value>) {
-        let bin = root.join("bin");
         let scratch = root.join("scratch");
         if scratch.exists() {
             fs::remove_dir_all(&scratch).unwrap()
         }
         fs::create_dir(&scratch).unwrap();
+        let bin = if matches!(fail, "missing-tool" | "denied-tool") {
+            let empty = scratch.join("bin");
+            fs::create_dir(&empty).unwrap();
+            if fail == "denied-tool" {
+                for tool in ["cargo", "chrono-host-bootstrap"] {
+                    fs::File::create_new(empty.join(tool)).unwrap();
+                }
+            }
+            empty
+        } else {
+            root.join("bin")
+        };
         let log = root.join("calls");
         fs::write(&log, "").unwrap();
         let mut command = Command::new(env::current_exe().unwrap());
@@ -229,6 +247,17 @@ mod cases {
             .env_remove("CARGO_NET_OFFLINE")
             .output()
             .unwrap();
+        if matches!(
+            fail,
+            "missing-tool"
+                | "denied-tool"
+                | "missing-product"
+                | "denied-product"
+                | "signal"
+                | "test"
+        ) {
+            assert!(result.stdout.is_empty(), "{fail}: {:?}", result.stdout);
+        }
         let rows = fs::read_to_string(log)
             .unwrap()
             .lines()
@@ -363,6 +392,65 @@ mod cases {
         }
     }
 
+    fn command_errors(root: &Path) {
+        let bootstrap = root.canonicalize().unwrap().join("chrono-host-bootstrap");
+        let product = root.join("scratch/cargo/debug/chrono-pr");
+        for (major, denied) in [("5", 126), ("3", 1)] {
+            let linux = ["native", "my check", major, "--linux-process-group"];
+            assert_eq!(
+                invoke(root, &linux, "missing-tool"),
+                (
+                    127,
+                    "my check: line 25: cargo: command not found\n".into(),
+                    vec![]
+                )
+            );
+            assert_eq!(
+                invoke(root, &linux, "denied-tool"),
+                (
+                    126,
+                    "my check: line 25: cargo: Permission denied\n".into(),
+                    vec![]
+                )
+            );
+            let public = ["public", "./check.sh", major, "--native"];
+            assert_eq!(
+                invoke(root, &public, "missing-tool"),
+                (
+                    127,
+                    "./check.sh: line 12: exec: chrono-host-bootstrap: not found\n".into(),
+                    vec![]
+                )
+            );
+            assert_eq!(
+                invoke(root, &public, "denied-tool"),
+                (
+                    denied,
+                    format!(
+                        "./check.sh: line 12: {}: Permission denied\n",
+                        bootstrap.display()
+                    ),
+                    vec![]
+                )
+            );
+            for (fault, expected, message) in [
+                ("missing-product", 127, "No such file or directory"),
+                ("denied-product", 126, "Permission denied"),
+            ] {
+                let (code, stderr, rows) =
+                    invoke(root, &["native", "worker", major, "--native"], fault);
+                assert_eq!(code, expected, "{fault} on Bash {major}");
+                assert_eq!(
+                    stderr,
+                    format!("worker: line 46: {}: {message}\n", product.display())
+                );
+                assert_eq!(rows.len(), 4);
+                assert_eq!(rows[3][0], "cargo");
+                assert_eq!(rows[3][1][0], "build");
+            }
+        }
+    }
+
     fn expect(root: &Path) {
         use serde_json::{Value, json};
         let public = ["public", "./check.sh", "5"];
@@ -460,9 +548,14 @@ mod cases {
                 "execution continued past {fail}"
             );
         }
-        let (code, _, rows) = invoke(root, &linux, "test");
+        let (code, stderr, rows) = invoke(root, &linux, "test");
         assert_eq!(code, 37);
+        assert_eq!(stderr, "fixture rejected test\n");
         assert_eq!(rows.len(), 1);
+        let (code, stderr, killed) = invoke(root, &linux, "signal");
+        assert_eq!(code, 137);
+        assert_eq!(stderr, "");
+        assert_eq!(killed, rows);
         let (code, _, rows) = invoke(root, &native, "python3");
         assert_eq!(code, 37);
         assert_eq!(rows.last().unwrap()[0], "python3");
@@ -687,6 +780,7 @@ mod cases {
         for input in ["contract.py", "historical.json"] {
             fs::write(suite.join(input), input).unwrap();
         }
+        command_errors(root);
         expect(root);
         build_entry();
         install("", None, 0, true);

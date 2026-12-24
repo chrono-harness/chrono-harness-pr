@@ -1551,6 +1551,29 @@ fn deployed_check_launchers_match_the_replayed_pair() {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn child_exit_and_command_failure_checkpoints() {
+    use check_process::{child_status, command_failure};
+    let normal = child_status(Some(37), Some(9));
+    let signal = child_status(None, Some(9));
+    let unknown = child_status(None, None);
+    assert(normal == 37 && signal == 137 && unknown == 128);
+
+    let name: &[u8] = &[99u8, 255u8];
+    let file: &[u8] = &[46u8, 47u8, 99u8];
+    assert(!name@.contains(47u8));
+    assert(file@[1] == 47u8);
+    let bare = command_failure(name, true, false, true);
+    let replace = command_failure(name, true, true, true);
+    let path = command_failure(file, true, false, true);
+    let legacy = command_failure(file, true, true, true);
+    let denied = command_failure(name, false, true, false);
+    assert(bare.0 is Command && bare.1 == 127);
+    assert(replace.0 is Exec && replace.1 == 127);
+    assert(path.0 is Path && path.1 == 127);
+    assert(legacy.0 is FromCwd && legacy.1 == 1);
+    assert(denied.0 is FromCwd && denied.1 == 126);
+}
+
 fn native_command_inputs_and_receipt_checkpoints() {
     use check_command::{checked_output, native_inputs, Missing};
     use check_process::{child_environment, portable_receipt};
