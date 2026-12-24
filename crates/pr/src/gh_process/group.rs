@@ -21,13 +21,7 @@ pub(crate) fn wait_round<D: Copy, S, E, W, I>(
         wait_exit.requires((member.unwrap_or(group), group, deadline)),
         forall|exit: S| inventory.requires((exit, group, deadline)),
     ensures
-        exists|pid: i32, waited: Result<S, E>|
-            #[trigger] wait_exit.ensures((pid, group, deadline), waited)
-            && pid == member.unwrap_or(group)
-            && match waited {
-                Err(e) => out == Err::<Option<i32>, E>(e),
-                Ok(exit) => inventory.ensures((exit, group, deadline), out),
-            },
+        observed_round(group, member, deadline, wait_exit, inventory, out),
 {
     let pid = member.unwrap_or(group);
     let waited = wait_exit(pid, group, deadline);
@@ -35,6 +29,90 @@ pub(crate) fn wait_round<D: Copy, S, E, W, I>(
     match waited {
         Err(error) => Err(error),
         Ok(exit) => inventory(exit, group, deadline),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn observed_round<D, S, E, W, I>(
+    group: i32, member: Option<i32>, deadline: D, wait_exit: W, inventory: I,
+    result: Result<Option<i32>, E>,
+) -> bool
+    where W: FnOnce(i32, i32, D) -> Result<S, E>,
+          I: FnOnce(S, i32, D) -> Result<Option<i32>, E>,
+{
+    exists|pid: i32, waited: Result<S, E>|
+        #[trigger] wait_exit.ensures((pid, group, deadline), waited)
+        && pid == member.unwrap_or(group)
+        && match waited {
+            Err(e) => result == Err::<Option<i32>, E>(e),
+            Ok(exit) => inventory.ensures((exit, group, deadline), result),
+        }
+}
+
+pub(crate) open spec fn target_at<E>(rounds: Seq<Result<Option<i32>, E>>, i: int) -> Option<i32>
+    recommends 0 <= i <= rounds.len(),
+{
+    if i == 0 { None } else { match rounds[i - 1] { Ok(next) => next, Err(_) => None } }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn live_prefix<D, S, E, W, I>(
+    group: i32, deadline: D, wait_exit: W, inventory: I, rounds: Seq<Result<Option<i32>, E>>,
+) -> bool
+    where W: Fn(i32, i32, D) -> Result<S, E>,
+          I: Fn(S, i32, D) -> Result<Option<i32>, E>,
+{
+    forall|i: int| 0 <= i < rounds.len() ==> {
+        &&& #[trigger] rounds[i] matches Ok(Some(_))
+        &&& observed_round(group, target_at(rounds, i), deadline, wait_exit, inventory, rounds[i])
+    }
+}
+
+/// Only a live member permits another round. Progress depends on the OS and clock.
+#[verifier::exec_allows_no_decreases_clause]
+pub(crate) fn wait_with<D: Copy, S, E, W, I>(
+    group: i32, deadline: D, wait_exit: W, inventory: I,
+) -> (out: Result<(), E>)
+    where W: Fn(i32, i32, D) -> Result<S, E> + Copy,
+          I: Fn(S, i32, D) -> Result<Option<i32>, E> + Copy,
+    requires
+        forall|pid: i32| wait_exit.requires((pid, group, deadline)),
+        forall|exit: S| inventory.requires((exit, group, deadline)),
+    ensures
+        exists|prefix: Seq<Result<Option<i32>, E>>| {
+            &&& #[trigger] live_prefix(group, deadline, wait_exit, inventory, prefix)
+            &&& observed_round(group, target_at(prefix, prefix.len() as int), deadline,
+                wait_exit, inventory, match out { Ok(()) => Ok(None), Err(e) => Err(e) })
+        },
+{
+    let mut member = None;
+    let ghost mut rounds = Seq::<Result<Option<i32>, E>>::empty();
+    loop
+        invariant
+            forall|pid: i32| wait_exit.requires((pid, group, deadline)),
+            forall|exit: S| inventory.requires((exit, group, deadline)),
+            live_prefix(group, deadline, wait_exit, inventory, rounds),
+            member == target_at(rounds, rounds.len() as int),
+    {
+        let result = wait_round(group, member, deadline, wait_exit, inventory);
+        let ghost prefix = rounds;
+        // Record terminal observations too. Continuing after one violates live_prefix.
+        proof { rounds = prefix.push(result); }
+        match result {
+            Err(error) => return Err(error),
+            Ok(None) => return Ok(()),
+            Ok(Some(pid)) => {
+                proof {
+                    assert forall|i: int| 0 <= i < rounds.len() implies
+                        observed_round(group, target_at(rounds, i), deadline, wait_exit, inventory,
+                            #[trigger] rounds[i]) && (rounds[i] matches Ok(Some(_))) by {
+                        assert(target_at(rounds, i) == target_at(prefix, i));
+                        if i < prefix.len() { assert(rounds[i] == prefix[i]); }
+                    }
+                }
+                member = Some(pid);
+            }
+        }
     }
 }
 
@@ -77,32 +155,15 @@ fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ac969c7af62a45dcf012827916c60cfbc6693e5803ddc51d5335060e84b12397 Supply the platform exit and inventory callbacks and the original deadline to wait_with.
+// verus-boundary 56871bc8af92189609d746e09c0d95cd5c0821b5f8e7e2a5efd1a5185b20af8f Supply the platform exit and inventory callbacks and the original deadline to wait_with.
 pub(super) fn wait(pid: u32, deadline: Instant) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     use self::{linux_live_member as live_member, linux_wait_exit as wait_exit};
     #[cfg(target_os = "macos")]
     use self::{macos_live_member as live_member, macos_wait_exit as wait_exit};
-    wait_with(pid as libc::pid_t, deadline, wait_exit, live_member)
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 0dfeafad93211dcec9c18eb3bb7c504ac1885e971b5387f9cfb8d6d69b07e3f9 Repeat wait_round on the same deadline until the inventory has no live member or an observation fails.
-fn wait_with(
-    group: i32,
-    deadline: Instant,
-    mut wait_exit: impl FnMut(i32, i32, Instant) -> io::Result<()>,
-    mut inventory: impl FnMut(i32, Instant) -> io::Result<Option<i32>>,
-) -> io::Result<()> {
-    let mut member = None;
-    loop {
-        member = wait_round(group, member, deadline, &mut wait_exit, |(), group, end| {
-            inventory(group, end)
-        })?;
-        if member.is_none() {
-            return Ok(());
-        }
-    }
+    wait_with(pid as libc::pid_t, deadline, wait_exit, |(), group, end| {
+        live_member(group, end)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -375,7 +436,7 @@ mod tests {
                 assert_eq!(pid, target);
                 reply.map_err(io::Error::from_raw_os_error)
             },
-            |group, end| {
+            |(), group, end| {
                 assert_eq!((group, end), (7, deadline));
                 let Some(&Event::Inventory(reply)) = script.borrow_mut().next() else {
                     panic!("unexpected inventory");

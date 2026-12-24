@@ -353,6 +353,43 @@ fn wait_for_the_observed_pid_before_refreshing_the_original_group() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn group_loop_uses_the_next_member_and_stops_on_its_first_error() {
+    use policy::gh_process::group::{live_prefix, observed_round, target_at, wait_with};
+    let wait = |pid: i32, group: i32, end: u64| -> (r: Result<i32, u8>)
+        ensures r == if group == 7 && end == 99 { Ok(pid) } else { Err(1u8) },
+    { if group == 7 && end == 99 { Ok(pid) } else { Err(1) } };
+    let timeout = |pid: i32, _group: i32, _end: u64| -> (r: Result<i32, u8>)
+        ensures r == if pid == 7 { Ok(pid) } else { Err(2u8) },
+    { if pid == 7 { Ok(pid) } else { Err(2) } };
+    let scan = |exited: i32, group: i32, end: u64| -> (r: Result<Option<i32>, u8>)
+        ensures r == if group != 7 || end != 99 { Err(3u8) }
+            else if exited == 7 { Ok(Some(11i32)) }
+            else if exited == 11 { Ok(None) } else { Err(4u8) },
+    { if group != 7 || end != 99 { Err(3) }
+        else if exited == 7 { Ok(Some(11)) }
+        else if exited == 11 { Ok(None) } else { Err(4) } };
+    let refused = |exited: i32, _group: i32, _end: u64| -> (r: Result<Option<i32>, u8>)
+        ensures r == if exited == 7 { Ok(Some(11i32)) } else { Err(5u8) },
+    { if exited == 7 { Ok(Some(11)) } else { Err(5) } };
+    let done = wait_with(7, 99u64, wait, scan);
+    proof {
+        let p = choose|p: Seq<Result<Option<i32>, u8>>| {
+            &&& #[trigger] live_prefix(7, 99u64, wait, scan, p)
+            &&& observed_round(7, target_at(p, p.len() as int), 99u64, wait, scan,
+                match done { Ok(()) => Ok(None), Err(e) => Err(e) })
+        };
+        if p.len() > 0 { assert(p[0] == Ok::<Option<i32>, u8>(Some(11i32))); }
+        if p.len() > 1 { assert(p[1] == Ok::<Option<i32>, u8>(None)); }
+        assert(p.len() == 1 && target_at(p, 1) == Some(11i32));
+    }
+    assert(done.is_ok());
+    let late_wait = wait_with(7, 99u64, timeout, refused);
+    assert(late_wait matches Err(2u8));
+    let late_scan = wait_with(7, 99u64, wait, refused);
+    assert(late_scan matches Err(5u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_later_successful_wait_cannot_erase_a_refused_cancellation() {
     use policy::gh_process::{Call, after_denial, finish_call};
     let late = || -> (r:Result<u32,u8>) ensures r == Ok(0u32), { Ok(0) };
