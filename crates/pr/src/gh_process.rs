@@ -312,3 +312,24 @@ pub(crate) fn run(
         cleanup,
     ))
 }
+
+#[cfg(test)]
+#[test]
+fn flushing_a_bounded_memory_stream_preserves_short_writes_and_the_limit() {
+    let mut stream = Stream {
+        bytes: Vec::new(),
+        limit: 2,
+    };
+    stream.flush().unwrap();
+    assert_eq!((stream.bytes.len(), stream.limit), (0, 2));
+    assert_eq!(stream.write(&[0xff, 0, 1]).unwrap(), 2);
+    stream.flush().unwrap();
+    stream.flush().unwrap();
+    assert_eq!(stream.bytes, [0xff, 0]);
+    assert_eq!(stream.limit, 2);
+    assert_eq!(stream.write(&[]).unwrap(), 0);
+    assert_eq!(
+        stream.write(&[1]).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+}

@@ -649,27 +649,13 @@ fn github_request(argv: &[String], repository: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8b9ba3b1b2fe8d1334df69fe6e5077fae63aa0439d7c515c7e6a94ba49027e55 Mask literal credential bytes echoed by gh in the bounded child streams.
+// verus-boundary bc62a49872f9191442f20657f5d83b61e1654e46195a2b7ab187b7a552e79c50 Pass both environment values to mask_credentials before the client publishes either stream.
 fn redact_credentials(stream: &mut Vec<u8>, env: &BTreeMap<String, String>) {
-    for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
-        let Some(token) = env.get(key).filter(|token| !token.is_empty()) else {
-            continue;
-        };
-        let mut rest = stream.as_slice();
-        let mut clean = Vec::new();
-        while let Some(index) = rest
-            .windows(token.len())
-            .position(|s| s == token.as_bytes())
-        {
-            clean.extend_from_slice(&rest[..index]);
-            clean.extend_from_slice(b"[REDACTED]");
-            rest = &rest[index + token.len()..];
-        }
-        if !clean.is_empty() {
-            clean.extend_from_slice(rest);
-            *stream = clean;
-        }
-    }
+    verified_snapshot::mask_credentials(
+        stream,
+        env.get("GH_TOKEN").map_or("", String::as_str),
+        env.get("GITHUB_TOKEN").map_or("", String::as_str),
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2123,4 +2109,34 @@ pub fn record_pr_observation(active: bool, checks_valid: bool) -> (record: bool)
 {
     !active || checks_valid
 }
+}
+
+#[cfg(test)]
+#[test]
+fn credential_masks_apply_in_order_to_exact_nonoverlapping_bytes() {
+    for (first, second, input, expected) in [
+        ("", "", &b"plain"[..], &b"plain"[..]),
+        ("", "two", b"two|two", b"[REDACTED]|[REDACTED]"),
+        ("aba", "", b"\xffababa\0ab", b"\xff[REDACTED]ba\0ab"),
+        ("a", "ab", b"aab", b"[REDACTED][REDACTED]b"),
+        ("ab", "[REDACTED]x", b"abx", b"[REDACTED]"),
+        (
+            "one",
+            "two",
+            b"onetwoone",
+            b"[REDACTED][REDACTED][REDACTED]",
+        ),
+        ("λ", "", &[206, 187, 206], b"[REDACTED]\xce"),
+    ] {
+        let env = BTreeMap::from([
+            ("GH_TOKEN".into(), first.into()),
+            ("GITHUB_TOKEN".into(), second.into()),
+        ]);
+        let mut stream = input.to_vec();
+        redact_credentials(&mut stream, &env);
+        assert_eq!(stream, expected);
+    }
+    let mut untouched = vec![0, 0xff];
+    redact_credentials(&mut untouched, &BTreeMap::new());
+    assert_eq!(untouched, [0, 0xff]);
 }

@@ -1498,6 +1498,85 @@ fn has_prefix_at(bytes: &[u8], offset: usize, prefix: &[u8]) -> (matches: bool)
     true
 }
 
+/// Replace literal matches left to right. Bytes in the replacement are not
+/// searched again until the next credential is applied.
+pub open spec fn masked(bytes: Seq<u8>, token: Seq<u8>) -> Seq<u8>
+    decreases bytes.len(),
+{
+    if token.len() == 0 || bytes.len() == 0 { bytes }
+    else if prefix_at(bytes, 0, token) {
+        "[REDACTED]".spec_bytes() + masked(bytes.skip(token.len() as int), token)
+    } else {
+        seq![bytes[0]] + masked(bytes.drop_first(), token)
+    }
+}
+
+/// Leave the original allocation untouched when there is no match.
+fn mask_literal(stream: &mut Vec<u8>, token: &[u8])
+    ensures final(stream)@ == masked(old(stream)@, token@),
+{
+    if token.is_empty() { return; }
+    let bytes = stream.as_slice();
+    let mut clean = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    proof {
+        assert(bytes@.skip(0) =~= bytes@);
+        assert(bytes@.subrange(0, 0) =~= Seq::<u8>::empty());
+    }
+    while i < bytes.len()
+        invariant
+            bytes@ == stream@,
+            token.len() > 0,
+            start <= i <= bytes.len(),
+            start == 0 ==> clean.len() == 0,
+            masked(bytes@, token@) == clean@ + bytes@.subrange(start as int, i as int)
+                + masked(bytes@.skip(i as int), token@),
+        decreases bytes.len() - i,
+    {
+        let ghost rest = bytes@.skip(i as int);
+        proof {
+            if i + token.len() <= bytes.len() {
+                assert(rest.subrange(0, token@.len() as int) =~=
+                    bytes@.subrange(i as int, i + token@.len()));
+            }
+            assert(prefix_at(rest, 0, token@) == prefix_at(bytes@, i as int, token@));
+        }
+        if has_prefix_at(bytes, i, token) {
+            proof {
+                assert(rest.skip(token@.len() as int) =~= bytes@.skip(i + token@.len()));
+            }
+            clean.extend_from_slice(&bytes[start..i]);
+            clean.extend_from_slice("[REDACTED]".as_bytes());
+            i += token.len();
+            start = i;
+            assert(bytes@.subrange(start as int, i as int) =~= Seq::<u8>::empty());
+        } else {
+            proof {
+                assert(rest.drop_first() =~= bytes@.skip(i + 1));
+                assert(bytes@.subrange(start as int, i + 1) =~=
+                    bytes@.subrange(start as int, i as int) + seq![rest[0]]);
+            }
+            i += 1;
+        }
+    }
+    proof {
+        assert(bytes@.skip(i as int) =~= Seq::<u8>::empty());
+        assert(bytes@.subrange(0, i as int) =~= bytes@);
+    }
+    if start != 0 {
+        clean.extend_from_slice(&bytes[start..]);
+        *stream = clean;
+    }
+}
+
+pub(crate) fn mask_credentials(stream: &mut Vec<u8>, gh: &str, github: &str)
+    ensures final(stream)@ == masked(masked(old(stream)@, gh.spec_bytes()), github.spec_bytes()),
+{
+    mask_literal(stream, gh.as_bytes());
+    mask_literal(stream, github.as_bytes());
+}
+
 /// The shell diagnostic stops at the first OS suffix, irrespective of its payload.
 pub(crate) fn reason_end(text: &[u8]) -> (end: usize)
     ensures

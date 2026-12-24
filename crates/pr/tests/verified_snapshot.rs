@@ -824,6 +824,34 @@ fn only_verified_progress_ends_an_ordinary_wait() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn credential_masks_preserve_a_nonmatching_tail_and_skip_empty_keys() {
+    let mut bytes = vec![97u8, 97, 97, 255];
+    proof {
+        reveal_strlit("aa");
+        reveal_strlit("");
+        assert("aa".spec_bytes() == seq![97u8, 97]) by {
+            vstd::string::is_ascii_spec_bytes("aa");
+            assert("aa".spec_bytes() =~= seq![97u8, 97]);
+        }
+        vstd::string::is_ascii_spec_bytes("");
+    }
+    policy::mask_credentials(&mut bytes, "", "aa");
+    proof {
+        let key = seq![97u8, 97];
+        reveal_with_fuel(policy::masked, 4);
+        let original = seq![97u8, 97, 97, 255];
+        let tail = seq![97u8, 255];
+        assert(policy::prefix_at(original, 0, key));
+        assert(original.skip(2) =~= tail);
+        assert(!policy::prefix_at(tail, 0, key));
+        assert(tail.drop_first() =~= seq![255u8]);
+        assert(policy::masked(seq![255u8], key) =~= seq![255u8]);
+        assert(policy::masked(tail, key) =~= tail);
+        assert(bytes@ =~= "[REDACTED]".spec_bytes() + tail);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn procfs_rechecks_membership_before_waiting_with_the_original_deadline() {
     use policy::gh_process::group::procfs::recheck;
     let wait = |pid: i32, group: i32, end: u64, event: i16| -> (r: Result<(), (bool, u8)>)
