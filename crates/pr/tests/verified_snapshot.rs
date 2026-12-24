@@ -152,6 +152,26 @@ mod publication;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn a_later_successful_wait_cannot_erase_a_refused_cancellation() {
+    use policy::gh_process::{Call, after_denial, finish_call};
+    let late = || -> (r:Result<u32,u8>) ensures r == Ok(0u32), { Ok(0) };
+    let failed = || -> (r:Result<u32,u8>) ensures r == Err(2u8), { Err(2) };
+    let exited = after_denial(Ok(Some(9u32)), true, true, false, failed);
+    assert(exited == (Ok::<u32,u8>(9u32), true));
+    let first_error = after_denial(Err(1u8), true, true, false, failed);
+    assert(first_error == (Err::<u32,u8>(1u8), false));
+    let timeout = after_denial(Ok(None), true, true, false, failed);
+    assert(timeout == (Err::<u32,u8>(2u8), false));
+    let later = after_denial(Ok(None), true, true, false, late);
+    assert(later == (Ok::<u32,u8>(0u32), false));
+    let call = Call { child_pid: 1, stdout: vec![], stderr: vec![120u8], exit_code: Some(0),
+        signal: None, failure: Some("limit".to_string()), timed_out: false };
+    let receipt = finish_call(call, Some("denied".to_string()), later.1, None);
+    assert(receipt.failure matches Some(s) && s@ == "limit"@ + "; "@ + "denied"@);
+    assert(receipt.exit_code == Some(0) && receipt.stderr@[0] == 120);
+}
+
+#[cfg(verus_keep_ghost)]
 fn cancellation_cannot_replace_the_original_failure_or_hide_uncertain_cleanup() {
     use policy::gh_process::{Call, finish_call, possible_exit_race};
     let darwin = possible_exit_race(true, true, false);
@@ -1069,6 +1089,34 @@ fn conflicting_base_change_keeps_failure_exit() {
     expect_snapshot_true(policy::outcome_exit("conflict") == 1);
     expect_snapshot_true(policy::outcome_exit("changed") == 3);
     expect_snapshot_true(policy::outcome_exit("stale") == 4);
+}
+
+#[cfg(verus_keep_ghost)]
+fn merge_readback_preserves_deadline_and_history_boundaries() {
+    expect_snapshot_true(policy::wait_charge(60, 0) == 60);
+    expect_snapshot_true(policy::wait_charge(60, 59) == 1);
+    expect_snapshot_true(policy::wait_charge(60, 60) == 0);
+    expect_snapshot_true(policy::wait_charge(60, u128::MAX) == 0);
+    expect_snapshot_true(policy::readback_step(false, false, 0, 70, 0).is_none());
+    expect_snapshot_true(policy::readback_step(true, false, 70, 70, 0).is_none());
+    expect_snapshot_true(policy::readback_step(true, false, 71, 70, 0).is_none());
+    expect_snapshot_true(matches!(policy::readback_step(true, false, 69, 70, 0), Some((1,1))));
+    expect_snapshot_true(matches!(policy::readback_step(true, true, 70, 0, u64::MAX),
+        Some((u64::MAX,1))));
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_one_matching_remote_can_authorize_a_sync() {
+    proof { reveal_strlit(""); reveal_strlit("updated"); }
+    let schema = Some("chrono-worktree-config/v3");
+    expect_snapshot_true(matches!(policy::sync_remote(schema, Some(Some(false)), None), Ok(None)));
+    expect_snapshot_true(policy::sync_remote(schema, Some(None), Some(("origin", true))).is_err());
+    expect_snapshot_true(policy::sync_remote(schema, None, Some(("origin", true))).is_ok());
+    expect_snapshot_true(policy::sync_program(true, true, Some("tool")).is_none());
+    expect_snapshot_true(policy::sync_program(false, false, None).is_none());
+    expect_snapshot_true(policy::sync_program(true, false, None).is_some());
+    expect_snapshot_true(policy::sync_report(None, Some("clean")).is_err());
+    expect_snapshot_true(policy::sync_report(Some("updated"), Some("")).is_err());
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

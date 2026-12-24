@@ -5243,6 +5243,140 @@ fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn merge_wait_requires_one_remote_even_when_the_first_matches() {
+    let host = Host::new(vec![
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
+        json!({"prefix":["remote","get-url"],"credential":"native",
+            "local_env":true,"stdin":"","stdout":"git@github.com:Example/Host.git\nhttps://github.com/other/extra.git\n"}),
+        json!({"prefix":["sync-default","--host-root"],
+            "stdout":json!({"default_branch_sync":{"status":"updated","reason":"unexpected"}}).to_string()}),
+    ]);
+    register_sync(&host);
+    let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["outcome"], "passed");
+    assert_eq!(result["pr_state"], "MERGED");
+    assert_eq!(result["merge_commit"], OTHER);
+    let calls = host.calls();
+    assert_eq!(
+        calls[1]["args"],
+        json!(["remote", "get-url", "--all", "upstream"])
+    );
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["default_branch_sync"],
+        json!({"status":"skipped","reason":"remote_repository_mismatch"})
+    );
+    assert!(!result.to_string().contains("extra.git"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_preserves_the_first_invalid_observation_before_staleness() {
+    for (field, value, error) in [
+        (
+            "/number",
+            json!(43),
+            "unexpected repository or pull request number",
+        ),
+        (
+            "/base/repo/full_name",
+            Value::Null,
+            "invalid remote field /base/repo/full_name",
+        ),
+        ("/head/sha", json!("bad"), "invalid observed head"),
+        (
+            "/state",
+            json!("open"),
+            "inconsistent pull request merge state",
+        ),
+        ("/merged", Value::Null, "missing merged flag"),
+        (
+            "/merge_commit_sha",
+            json!("bad"),
+            "invalid pull request merge commit",
+        ),
+    ] {
+        let mut pr = merged_pull();
+        pr["merge_commit_sha"] = json!("bad");
+        if field == "/number" {
+            pr["base"]["repo"]["full_name"] = Value::Null;
+        }
+        *pr.pointer_mut(field).unwrap() = value;
+        let host = Host::new(vec![
+            json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":pr.to_string()}),
+        ]);
+        register_sync(&host);
+        let (code, result) = host.run(&["pr-merge-watch", "--pr", "42", "--head-sha", OTHER]);
+        assert_eq!(code, 2, "{field} {result}");
+        assert_eq!(result["error"], error, "{field}");
+        assert_eq!(result["outcome"], "unknown");
+        assert!(result.get("default_branch_sync").is_none());
+        assert_eq!(
+            result["receipts"][0]["stdout_bytes"],
+            json!(pr.to_string().as_bytes())
+        );
+        assert_eq!(host.calls().len(), 1);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_reports_local_registration_errors_before_git() {
+    for (schema, enabled, remote, reason) in [
+        (
+            "old",
+            json!(false),
+            "upstream",
+            "unsupported worktree registration",
+        ),
+        (
+            "chrono-worktree-config/v3",
+            Value::Null,
+            "-bad",
+            "invalid sync_default_branch",
+        ),
+        (
+            "chrono-worktree-config/v3",
+            json!(true),
+            "-bad",
+            "invalid registered remote",
+        ),
+    ] {
+        let host = merge_host(Value::Null, 0);
+        fs::write(
+            host.root.path().join(".chrono-harness/worktree.json"),
+            json!({"schema":schema,"sync_default_branch":enabled,"remote":remote,"git":{"program":"git"}}).to_string(),
+        ).unwrap();
+        let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "passed");
+        assert_eq!(
+            result["default_branch_sync"],
+            json!({"status":"failed","reason":reason})
+        );
+        assert_eq!(host.calls().len(), 1);
+    }
+    for (status, reason, field) in [(" ", "", "status"), ("updated", "\t", "reason")] {
+        let host = merge_host(
+            json!({"default_branch_sync":{"status":status,"reason":reason}}),
+            0,
+        );
+        let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "passed");
+        assert_eq!(
+            result["default_branch_sync"],
+            json!({"status":"failed","reason":format!("invalid default_branch_sync.{field}")})
+        );
+        assert_eq!(result["receipts"][1]["exit_code"], 0);
+        assert_eq!(host.calls().len(), 3);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn merge_wait_syncs_only_the_registered_local_default() {
     let sync = json!({"status":"updated","reason":"fast_forward","remote":"upstream",
         "branch":"trunk","target":OTHER,"after":OTHER});
@@ -6915,13 +7049,28 @@ fn head_query(refs: &str) -> Value {
 
 #[cfg(not(verus_keep_ghost))]
 fn bootstrap_failure(host: &Host, expected: &str, count: usize) {
+    assert_eq!(bootstrap_error(host, count), expected);
+}
+
+// For a fast producer the signal can race with exit. A Darwin denial that
+// was not resolved by an immediate reap must follow the original error.
+#[cfg(not(verus_keep_ghost))]
+fn fast_overflow(error: &str, primary: &str) {
+    if error != primary {
+        assert!(cfg!(target_os = "macos"), "{error}");
+        let denied = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert_eq!(error, format!("{primary}; cancel process group: {denied}"));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_error(host: &Host, count: usize) -> String {
     let (code, result) = host.run(&open_args());
     assert_eq!(code, 2, "{result}");
     assert_eq!(result["command_exit_code"], 2);
     assert_eq!(result["outcome"], "unknown");
     assert!(!result.to_string().contains("private-marker"));
     assert!(!result.to_string().contains("private diagnostic"));
-    assert_eq!(result["error"], expected, "{result}");
     assert_eq!(result["receipts"], json!([]));
     assert!(!host.root.path().join(".chrono-harness/pr.json").exists());
     let calls = host.calls();
@@ -6932,6 +7081,7 @@ fn bootstrap_failure(host: &Host, expected: &str, count: usize) {
     ]) {
         assert_eq!(call, &json!({"args":argv,"stdin":""}));
     }
+    result["error"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -7104,12 +7254,14 @@ fn bootstrap_checks_git_and_generated_byte_limits_separately() {
     let limit = 1048576;
     let mut step = origin_query(&"x".repeat(limit + 1));
     step["exit"] = json!(9);
+    let expected = "git config --get remote.origin.url: gh output limit exceeded";
+    let fast = bootstrap(vec![step.clone()], json!({}));
+    fast_overflow(&bootstrap_error(&fast, 1), expected);
+
+    // Keep the writer live after flushing, so cancellation must kill it.
+    step["sleep_ms"] = json!(6000);
     let overflow = bootstrap(vec![step], json!({}));
-    bootstrap_failure(
-        &overflow,
-        "git config --get remote.origin.url: gh output limit exceeded",
-        1,
-    );
+    bootstrap_failure(&overflow, expected, 1);
 
     let steps = || {
         vec![
@@ -7302,6 +7454,10 @@ fn origin_failure_precedes_valid_output_and_never_creates() {
             "worktree origin process: process timed out",
         ),
         (
+            json!({"stderr":"x".repeat(4097), "sleep_ms":1800}),
+            "worktree origin process: gh output limit exceeded",
+        ),
+        (
             json!({"stderr":"x".repeat(4097)}),
             "worktree origin process: gh output limit exceeded",
         ),
@@ -7322,10 +7478,6 @@ fn origin_failure_precedes_valid_output_and_never_creates() {
         let (code, result) = run_origin(&h);
         assert_eq!(code, 2, "{result}");
         assert_eq!(result["outcome"], "unknown");
-        assert_eq!(
-            result["error"],
-            format!("{diagnostic}; see original receipt")
-        );
         assert!(result["pr"].is_null());
         assert_eq!(h.calls().len(), 3);
         let receipts = result["receipts"].as_array().unwrap();
@@ -7333,8 +7485,26 @@ fn origin_failure_precedes_valid_output_and_never_creates() {
         let receipt = &receipts[2];
         if settings.get("stderr").is_some() {
             assert_eq!(receipt["stderr_bytes"], json!(vec![b'x'; 4096]));
-            assert_eq!(receipt["failure"], "gh output limit exceeded");
+            assert_eq!(receipt["timed_out"], false);
+            let failure = receipt["failure"].as_str().unwrap();
+            assert_eq!(
+                result["error"],
+                format!("worktree origin process: {failure}; see original receipt")
+            );
+            if settings.get("sleep_ms").is_some() || receipt["exit_signal"] == libc::SIGKILL {
+                assert_eq!(receipt["exit_signal"], libc::SIGKILL);
+                assert!(receipt["exit_code"].is_null());
+                assert_eq!(failure, "gh output limit exceeded");
+            } else {
+                assert_eq!(receipt["exit_code"], 0);
+                assert!(receipt["exit_signal"].is_null());
+                fast_overflow(failure, "gh output limit exceeded");
+            }
         } else {
+            assert_eq!(
+                result["error"],
+                format!("{diagnostic}; see original receipt")
+            );
             assert_eq!(receipt["stdout_bytes"], json!(line.as_bytes()));
             assert_eq!(receipt["stderr_bytes"], json!(b"producer note"));
             if settings.get("exit").is_some() {
