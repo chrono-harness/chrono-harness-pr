@@ -431,6 +431,178 @@ pub(crate) mod pidfd {
     }
 }
 
+// A procfs PID can disappear or change group after the first lookup.
+#[cfg_attr(all(not(target_os = "linux"), not(test)), allow(dead_code))]
+pub(crate) mod procfs {
+    use super::live_in_group;
+    #[cfg(not(verus_keep_ghost))]
+    use verus_builtin_macros::verus;
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::*;
+
+    verus! {
+    /// The name is arbitrary bytes, including spaces and right parentheses.
+    fn closing(bytes: &[u8]) -> (out: Option<usize>)
+        ensures match out {
+            None => forall|i: int| 0 <= i < bytes.len() ==> bytes@[i] != 41,
+            Some(i) => i < bytes.len() && bytes@[i as int] == 41
+                && forall|j: int| i < j < bytes.len() ==> bytes@[j] != 41,
+        },
+    {
+        let mut i = bytes.len();
+        while i > 0
+            invariant i <= bytes.len(),
+                forall|j: int| i <= j < bytes.len() ==> bytes@[j] != 41,
+            decreases i,
+        {
+            i -= 1;
+            if bytes[i] == b')' { return Some(i); }
+        }
+        None
+    }
+
+    pub(crate) open spec fn field(bytes: Seq<u8>, start: int, end: int) -> bool {
+        &&& 0 <= start <= end <= bytes.len()
+        &&& end == bytes.len() || bytes[end] == 32
+        &&& forall|i: int| start <= i < end ==> bytes[i] != 32
+    }
+
+    /// Preserve empty fields. No separator after the last field means end of input.
+    fn split(bytes: &[u8], start: usize) -> (out: (usize, usize))
+        requires start <= bytes.len(),
+        ensures field(bytes@, start as int, out.0 as int),
+            out.1 == if out.0 == bytes.len() { out.0 as int } else { out.0 + 1 },
+            out.1 <= bytes.len(),
+    {
+        let mut i = start;
+        while i < bytes.len()
+            invariant start <= i <= bytes.len(),
+                forall|j: int| start <= j < i ==> bytes@[j] != 32,
+            decreases bytes.len() - i,
+        {
+            if bytes[i] == b' ' { return (i, i + 1); }
+            i += 1;
+        }
+        (i, i)
+    }
+
+    pub(crate) open spec fn after(end: int, len: int) -> int {
+        if end == len { len } else { end + 1 }
+    }
+
+    pub(crate) open spec fn layout(bytes: Seq<u8>, c: int, a: int, b: int, p: int,
+        end: int, dead: bool, digits: Seq<u8>) -> bool
+    {
+        let len = bytes.len() as int;
+        let s = after(a, len);
+        let start = after(p, len);
+        &&& 0 <= c < len && bytes[c] == 41
+        &&& forall|j: int| c < j < len ==> bytes[j] != 41
+        &&& field(bytes, c, a)
+        &&& field(bytes, s, b)
+        &&& field(bytes, after(b, len), p)
+        &&& field(bytes, start, end)
+        &&& digits == bytes.subrange(start, end)
+        &&& dead == (b == s + 1 && (bytes[s] == 90 || bytes[s] == 88 || bytes[s] == 120))
+    }
+
+    pub(crate) open spec fn decoded(bytes: Seq<u8>, dead: bool, digits: Seq<u8>) -> bool {
+        exists|c: int, a: int, b: int, p: int, end: int|
+            #[trigger] layout(bytes, c, a, b, p, end, dead, digits)
+    }
+
+    /// State, parent PID and process group follow the closing parenthesis.
+    /// A missing group yields an empty span, rejected by the standard i32 parser.
+    pub(crate) fn fields<'a>(bytes: &'a [u8]) -> (out: Option<(bool, &'a [u8])>)
+        ensures
+            out.is_none() ==> forall|i: int| 0 <= i < bytes.len() ==> bytes@[i] != 41,
+            out.is_some() ==> decoded(bytes@, out.unwrap().0, out.unwrap().1@),
+    {
+        let close = match closing(bytes) {
+            Some(c) => c,
+            None => return None,
+        };
+        let (_a, state) = split(bytes, close);
+        let (b, parent) = split(bytes, state);
+        let (_p, group) = split(bytes, parent);
+        let (end, _) = split(bytes, group);
+        let dead = state < b && b - state == 1
+            && (bytes[state] == b'Z' || bytes[state] == b'X' || bytes[state] == b'x');
+        let digits = &bytes[group..end];
+        assert(layout(bytes@, close as int, _a as int, b as int, _p as int, end as int, dead, digits@));
+        assert(decoded(bytes@, dead, digits@));
+        Some((dead, digits))
+    }
+
+    /// An exited member may still pin the group. Only a timeout here permits
+    /// continuing without a confirmed reap. The caller still verifies emptiness.
+    pub(crate) fn recheck<D, E, W>(pid: i32, group: i32, observed: Option<i32>, dead: bool,
+        deadline: D, hangup: i16, wait: W) -> (out: Result<bool, E>)
+        where W: FnOnce(i32, i32, D, i16) -> Result<(), (bool, E)>,
+        requires wait.requires((pid, group, deadline, hangup)),
+        ensures if observed != Some(group) { out == Ok::<bool, E>(false) }
+            else if !dead { out == Ok::<bool, E>(true) }
+            else { exists|r: Result<(), (bool, E)>|
+                #[trigger] wait.ensures((pid, group, deadline, hangup), r)
+                && out == match r {
+                    Err((false, e)) => Err(e),
+                    _ => Ok(false),
+                } },
+    {
+        if observed != Some(group) { return Ok(false); }
+        if live_in_group(observed == Some(group), dead) { return Ok(true); }
+        match wait(pid, group, deadline, hangup) {
+            Err((timed_out, e)) if !timed_out => Err(e),
+            _ => Ok(false),
+        }
+    }
+
+    /// find_map stops on either a live PID or the first error. Only a missing
+    /// stat record may be discarded after a successful membership lookup.
+    pub(crate) fn visit<P, E, M, R>(entry: Result<(Option<i32>, P), E>, group: i32,
+        member: M, read: R) -> (out: Option<Result<i32, E>>)
+        where M: FnOnce(i32, i32) -> Result<bool, E>,
+            R: FnOnce(P, i32) -> Result<bool, (bool, E)>,
+        requires forall|pid: i32| member.requires((pid, group)),
+            forall|p: P, pid: i32| read.requires((p, pid)),
+        ensures match entry {
+            Err(e) => out == Some(Err::<i32, E>(e)),
+            Ok((None, _)) => out.is_none(),
+            Ok((Some(pid), p)) => if pid == group { out.is_none() } else {
+                exists|lookup: Result<bool, E>| #[trigger] member.ensures((pid, group), lookup)
+                    && match lookup {
+                        Err(e) => out == Some(Err::<i32, E>(e)),
+                        Ok(false) => out.is_none(),
+                        Ok(true) => exists|r: Result<bool, (bool, E)>|
+                            #[trigger] read.ensures((p, pid), r)
+                            && out == match r {
+                                Err((false, e)) => Some(Err(e)),
+                                Ok(true) => Some(Ok(pid)),
+                                _ => None,
+                            },
+                    }
+            },
+        },
+    {
+        let (pid, path) = match entry {
+            Err(e) => return Some(Err(e)),
+            Ok((None, _)) => return None,
+            Ok((Some(pid), path)) => (pid, path),
+        };
+        if pid == group { return None; }
+        match member(pid, group) {
+            Err(e) => return Some(Err(e)),
+            Ok(false) => return None,
+            Ok(true) => (),
+        }
+        match read(path, pid) {
+            Err((missing, e)) => if missing { None } else { Some(Err(e)) },
+            Ok(live) => if live { Some(Ok(pid)) } else { None },
+        }
+    }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 use std::io;
 #[cfg(not(verus_keep_ghost))]
@@ -607,57 +779,42 @@ fn macos_wait_exit(pid: libc::pid_t, group: libc::pid_t, deadline: Instant) -> i
 }
 
 #[cfg(all(target_os = "linux", not(verus_keep_ghost)))]
-// verus-boundary de2911935432c8ae84b6cd6a96478a316085f749dc7e62f9d3f6f9532dcc8f02 Decode procfs process records for live_in_group.
+// verus-boundary c918242a706a44e5afe7c77869bf9a323d6cf0b561073e7cac06d9acb81127fe Supply ordered procfs observations, signed integer parsing and pidfd waits to visit, fields and recheck.
 fn linux_live_member(group: libc::pid_t, deadline: Instant) -> io::Result<Option<libc::pid_t>> {
     use std::fs;
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if pid == group || !belongs_to_group(pid, group)? {
-            continue;
-        }
-        let stat = match fs::read(entry.path().join("stat")) {
-            Ok(stat) => stat,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        // comm may contain parentheses, spaces and non-UTF-8 bytes. The
-        // following state and pgrp fields are defined as ASCII by proc_pid_stat.
-        let close = stat
-            .iter()
-            .rposition(|b| *b == b')')
-            .ok_or_else(|| io::Error::other("invalid process stat record"))?;
-        let fields = &stat[close..];
-        let mut fields = fields.split(|b| *b == b' ').skip(1);
-        let state = fields.next();
-        let current_group = fields
-            .nth(1)
-            .and_then(|s| std::str::from_utf8(s).ok())
-            .and_then(|s| s.parse::<i32>().ok());
-        if current_group != Some(group) {
-            continue;
-        }
-        if live_in_group(
-            current_group == Some(group),
-            matches!(state, Some(b"Z" | b"X" | b"x")),
-        ) {
-            return Ok(Some(pid));
-        }
-        // An exited member keeps its group alive until its parent reaps it.
-        // The leader still pins the group here. Wait for the kernel's reaping
-        // event within the original deadline, then apply the final group check.
-        match wait_pidfd(pid, group, deadline, libc::POLLHUP) {
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
-            result => result?,
-        }
-    }
-    Ok(None)
+    fs::read_dir("/proc")?
+        .find_map(|entry| {
+            let entry = entry.map(|item| {
+                let pid = item
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<i32>().ok());
+                (pid, item)
+            });
+            procfs::visit(entry, group, belongs_to_group, |item, pid| {
+                let stat = fs::read(item.path().join("stat"))
+                    .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e))?;
+                let (dead, digits) = procfs::fields(&stat)
+                    .ok_or_else(|| (false, io::Error::other("invalid process stat record")))?;
+                let observed = std::str::from_utf8(digits)
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok());
+                procfs::recheck(
+                    pid,
+                    group,
+                    observed,
+                    dead,
+                    deadline,
+                    libc::POLLHUP,
+                    |pid, group, end, event| {
+                        wait_pidfd(pid, group, end, event)
+                            .map_err(|e| (e.kind() == io::ErrorKind::TimedOut, e))
+                    },
+                )
+                .map_err(|e| (false, e))
+            })
+        })
+        .transpose()
 }
 
 #[cfg(all(target_os = "linux", not(verus_keep_ghost)))]
@@ -720,6 +877,91 @@ fn wait_pidfd(
 mod tests {
     use super::{Instant, io, wait_with};
     use std::cell::RefCell;
+    #[test]
+    fn procfs_records_preserve_name_bytes_spacing_and_signed_group_ids() {
+        use super::procfs::fields;
+
+        for (stat, expected) in [
+            (&b"11 (a)\xff b) S 1 7 0"[..], Some((false, Some(7)))),
+            (b"11 (a) Z 1 +007", Some((true, Some(7)))),
+            (b"11 (a) X 1 -2147483648 0", Some((true, Some(i32::MIN)))),
+            (b"11 (a) x 1 -0 0", Some((true, Some(0)))),
+            (b"11 (a) XX 1 7 0", Some((false, Some(7)))),
+            (b"11 (a)  Z 1 7", Some((false, Some(1)))),
+            (b"11 (a) Z 1  7", Some((true, None))),
+            (b"11 (a) S 1 2147483648", Some((false, None))),
+            (b"11 (a) S 1 \xff", Some((false, None))),
+            (b"11 (a) S 1", Some((false, None))),
+            (b"11 (a) ", Some((false, None))),
+            (b"11 (a S 1 7", None),
+        ] {
+            let actual = fields(stat).map(|(dead, digits)| {
+                let observed = std::str::from_utf8(digits)
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok());
+                (dead, observed)
+            });
+            assert_eq!(actual, expected, "{stat:?}");
+        }
+    }
+
+    #[test]
+    fn procfs_stops_on_the_first_live_member_or_error_after_reaping() {
+        use super::procfs::{recheck, visit};
+
+        for (timeout, expected) in [(true, Ok(Some(14))), (false, Err(5))] {
+            let mut calls = Vec::new();
+            let result = [
+                None,
+                Some(7),
+                Some(10),
+                Some(11),
+                Some(12),
+                Some(13),
+                Some(14),
+                Some(15),
+            ]
+            .into_iter()
+            .find_map(|pid| {
+                visit(
+                    Ok((pid, pid)),
+                    7,
+                    |pid, group| {
+                        assert_eq!(group, 7);
+                        assert!((10..=14).contains(&pid));
+                        Ok(pid != 10)
+                    },
+                    |path, pid| {
+                        assert_eq!(path, Some(pid));
+                        calls.push(pid);
+                        let (dead, observed) = match pid {
+                            11 => return Err((true, 2)),
+                            12 => (false, Some(8)),
+                            13 => (true, Some(7)),
+                            14 => (false, Some(7)),
+                            _ => panic!("unexpected stat"),
+                        };
+                        recheck(pid, 7, observed, dead, 92, 16, |p, g, end, event| {
+                            assert_eq!((p, g, end, event), (13, 7, 92, 16));
+                            Err((timeout, 5))
+                        })
+                        .map_err(|e| (false, e))
+                    },
+                )
+            })
+            .transpose();
+            assert_eq!(result, expected);
+            assert_eq!(
+                calls,
+                if timeout {
+                    vec![11, 12, 13, 14]
+                } else {
+                    vec![11, 12, 13]
+                }
+            );
+        }
+    }
+
     #[test]
     fn darwin_rechecks_full_lists_and_uses_only_returned_records() {
         use super::darwin::{List, first_member, list_window};
