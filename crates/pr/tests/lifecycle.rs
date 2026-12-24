@@ -5243,6 +5243,140 @@ fn internal_gh_rejects_a_wrong_path_before_delivering_the_response() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn merge_wait_requires_one_remote_even_when_the_first_matches() {
+    let host = Host::new(vec![
+        json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":merged_pull().to_string()}),
+        json!({"prefix":["remote","get-url"],"credential":"native",
+            "local_env":true,"stdin":"","stdout":"git@github.com:Example/Host.git\nhttps://github.com/other/extra.git\n"}),
+        json!({"prefix":["sync-default","--host-root"],
+            "stdout":json!({"default_branch_sync":{"status":"updated","reason":"unexpected"}}).to_string()}),
+    ]);
+    register_sync(&host);
+    let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["outcome"], "passed");
+    assert_eq!(result["pr_state"], "MERGED");
+    assert_eq!(result["merge_commit"], OTHER);
+    let calls = host.calls();
+    assert_eq!(
+        calls[1]["args"],
+        json!(["remote", "get-url", "--all", "upstream"])
+    );
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["default_branch_sync"],
+        json!({"status":"skipped","reason":"remote_repository_mismatch"})
+    );
+    assert!(!result.to_string().contains("extra.git"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_preserves_the_first_invalid_observation_before_staleness() {
+    for (field, value, error) in [
+        (
+            "/number",
+            json!(43),
+            "unexpected repository or pull request number",
+        ),
+        (
+            "/base/repo/full_name",
+            Value::Null,
+            "invalid remote field /base/repo/full_name",
+        ),
+        ("/head/sha", json!("bad"), "invalid observed head"),
+        (
+            "/state",
+            json!("open"),
+            "inconsistent pull request merge state",
+        ),
+        ("/merged", Value::Null, "missing merged flag"),
+        (
+            "/merge_commit_sha",
+            json!("bad"),
+            "invalid pull request merge commit",
+        ),
+    ] {
+        let mut pr = merged_pull();
+        pr["merge_commit_sha"] = json!("bad");
+        if field == "/number" {
+            pr["base"]["repo"]["full_name"] = Value::Null;
+        }
+        *pr.pointer_mut(field).unwrap() = value;
+        let host = Host::new(vec![
+            json!({"prefix":["api","repos/example/host/pulls/42"],"stdout":pr.to_string()}),
+        ]);
+        register_sync(&host);
+        let (code, result) = host.run(&["pr-merge-watch", "--pr", "42", "--head-sha", OTHER]);
+        assert_eq!(code, 2, "{field} {result}");
+        assert_eq!(result["error"], error, "{field}");
+        assert_eq!(result["outcome"], "unknown");
+        assert!(result.get("default_branch_sync").is_none());
+        assert_eq!(
+            result["receipts"][0]["stdout_bytes"],
+            json!(pr.to_string().as_bytes())
+        );
+        assert_eq!(host.calls().len(), 1);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn merge_wait_reports_local_registration_errors_before_git() {
+    for (schema, enabled, remote, reason) in [
+        (
+            "old",
+            json!(false),
+            "upstream",
+            "unsupported worktree registration",
+        ),
+        (
+            "chrono-worktree-config/v3",
+            Value::Null,
+            "-bad",
+            "invalid sync_default_branch",
+        ),
+        (
+            "chrono-worktree-config/v3",
+            json!(true),
+            "-bad",
+            "invalid registered remote",
+        ),
+    ] {
+        let host = merge_host(Value::Null, 0);
+        fs::write(
+            host.root.path().join(".chrono-harness/worktree.json"),
+            json!({"schema":schema,"sync_default_branch":enabled,"remote":remote,"git":{"program":"git"}}).to_string(),
+        ).unwrap();
+        let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "passed");
+        assert_eq!(
+            result["default_branch_sync"],
+            json!({"status":"failed","reason":reason})
+        );
+        assert_eq!(host.calls().len(), 1);
+    }
+    for (status, reason, field) in [(" ", "", "status"), ("updated", "\t", "reason")] {
+        let host = merge_host(
+            json!({"default_branch_sync":{"status":status,"reason":reason}}),
+            0,
+        );
+        let (code, result) = host.run(&["pr-merge-watch", "--pr", "42"]);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "passed");
+        assert_eq!(
+            result["default_branch_sync"],
+            json!({"status":"failed","reason":format!("invalid default_branch_sync.{field}")})
+        );
+        assert_eq!(result["receipts"][1]["exit_code"], 0);
+        assert_eq!(host.calls().len(), 3);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn merge_wait_syncs_only_the_registered_local_default() {
     let sync = json!({"status":"updated","reason":"fast_forward","remote":"upstream",
         "branch":"trunk","target":OTHER,"after":OTHER});

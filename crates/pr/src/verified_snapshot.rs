@@ -1871,6 +1871,184 @@ pub fn report_base_change(state: &str, previous_head: &str, next_head: &str,
         && !same_text(outcome, "conflict") && !same_text(outcome, "failed")
 }
 
+/// Absent enablement defaults to true. An explicit non-boolean is invalid.
+/// A disabled registration need not supply a remote.
+pub(crate) fn sync_remote<'a>(
+    schema: Option<&str>, enabled: Option<Option<bool>>, remote: Option<(&'a str,bool)>,
+) -> (out: Result<Option<&'a str>, &'static str>)
+    ensures out == if schema.is_none() || schema.unwrap()@ != "chrono-worktree-config/v3"@ {
+        Err("unsupported worktree registration")
+    } else if enabled == Some(None) { Err("invalid sync_default_branch") }
+    else if enabled == Some(Some(false)) { Ok(None) }
+    else { match remote {
+        None => Err("invalid remote field /remote"),
+        Some((name, true)) => Ok(Some(name)),
+        _ => Err("invalid registered remote"),
+    } },
+{
+    match schema {
+        Some(s) if same_text(s, "chrono-worktree-config/v3") => {},
+        _ => return Err("unsupported worktree registration"),
+    }
+    match enabled {
+        Some(None) => return Err("invalid sync_default_branch"),
+        Some(Some(false)) => return Ok(None),
+        _ => {},
+    }
+    match remote {
+        None => Err("invalid remote field /remote"),
+        Some((name, true)) => Ok(Some(name)),
+        _ => Err("invalid registered remote"),
+    }
+}
+
+/// The adapter compares the first parsed GitHub repository ignoring ASCII case.
+/// Even a matching first fetch URL cannot authorize an ambiguous remote.
+pub(crate) fn sync_program<'a>(first_matches: bool, extra: bool, configured: Option<&'a str>)
+    -> (program: Option<&'a str>)
+    ensures program == if first_matches && !extra {
+        match configured { Some(p) => Some(p), None => Some("chrono-worktree") }
+    } else { None },
+{
+    if !first_matches || extra { return None; }
+    match configured { Some(p) => Some(p), None => Some("chrono-worktree") }
+}
+
+pub(crate) fn sync_command(root: &str, api: u64, bytes: usize)
+    -> (plan: ([String;3],u64,usize))
+    ensures plan.0@[0]@ == "sync-default"@, plan.0@[1]@ == "--host-root"@,
+        plan.0@[2]@ == root@, plan.1 == api, plan.2 == bytes,
+{
+    (["sync-default".to_string(), "--host-root".to_string(), root.to_string()], api, bytes)
+}
+
+/// The JSON adapter supplies trimmed strings and retains the full original reply.
+pub(crate) fn sync_report(status: Option<&str>, reason: Option<&str>)
+    -> (out: Result<(), &'static str>)
+    ensures out == if status.is_none() || status.unwrap()@.len() == 0 {
+        Err("invalid default_branch_sync.status")
+    } else if reason.is_none() || reason.unwrap()@.len() == 0 {
+        Err("invalid default_branch_sync.reason")
+    } else { Ok(()) },
+{
+    match status {
+        Some(s) if !s.is_empty() => {},
+        _ => return Err("invalid default_branch_sync.status"),
+    }
+    match reason {
+        Some(r) if !r.is_empty() => Ok(()),
+        _ => Err("invalid default_branch_sync.reason"),
+    }
+}
+
+/// REST observations are bound to the requested number and repository before
+/// their head can supersede the caller's pinned head.
+pub(crate) fn merge_head<'a>(
+    requested: u64, observed: Option<u64>, repository: &str, name: Option<&str>, head: Option<&'a str>,
+) -> (out: Result<&'a str, &'static str>)
+    ensures out == if observed != Some(requested) {
+        Err("unexpected repository or pull request number")
+    } else if name.is_none() { Err("invalid remote field /base/repo/full_name") }
+    else if name.unwrap()@ != repository@ { Err("unexpected repository or pull request number") }
+    else { match head {
+        None => Err("invalid remote field /head/sha"),
+        Some(id) if sha_format(id.spec_bytes()) => Ok(id),
+        _ => Err("invalid observed head"),
+    } },
+{
+    if observed != Some(requested) { return Err("unexpected repository or pull request number"); }
+    let Some(repo) = name else { return Err("invalid remote field /base/repo/full_name"); };
+    if !same_text(repo, repository) { return Err("unexpected repository or pull request number"); }
+    match head {
+        None => Err("invalid remote field /head/sha"),
+        Some(id) if valid_sha_text(id) => Ok(id),
+        _ => Err("invalid observed head"),
+    }
+}
+
+/// REST can supply a speculative merge SHA while open. Only an actual merge
+/// requires and publishes its commit, even if the pinned head also changed.
+pub(crate) fn merge_result<'a>(state: &str, merged: Option<bool>, oid: Option<&'a str>)
+    -> (out: Result<(&'static str, Option<&'a str>), &'static str>)
+    ensures out == if merged.is_none() { Err("missing merged flag") }
+    else if state@ == "open"@ && !merged.unwrap() { Ok(("OPEN", None)) }
+    else if state@ != "closed"@ { Err("inconsistent pull request merge state") }
+    else if !merged.unwrap() { Ok(("CLOSED", None)) }
+    else { match oid {
+        None => Err("invalid remote field /merge_commit_sha"),
+        Some(id) if sha_format(id.spec_bytes()) => Ok(("MERGED", Some(id))),
+        _ => Err("invalid pull request merge commit"),
+    } },
+{
+    let Some(flag) = merged else { return Err("missing merged flag"); };
+    let Some(label) = merge_state(state, flag) else {
+        return Err("inconsistent pull request merge state");
+    };
+    if !flag { return Ok((label, None)); }
+    match oid {
+        None => Err("invalid remote field /merge_commit_sha"),
+        Some(id) if valid_sha_text(id) => Ok((label, Some(id))),
+        _ => Err("invalid pull request merge commit"),
+    }
+}
+
+pub(crate) struct MergeAction {
+    pub(crate) outcome: &'static str,
+    pub(crate) clear_reminder: bool,
+    pub(crate) pending: bool,
+    pub(crate) sync: bool,
+}
+
+/// Only a validated GitHub default branch is eligible for local synchronization.
+pub(crate) fn merge_action(
+    expected: Option<&str>, head: &str, state: &str, merged: bool,
+    base: &str, default: Option<(&str,bool)>, host: bool, ci: bool,
+) -> (action: MergeAction)
+    ensures action.outcome@ == if expected.is_some() && expected.unwrap()@ != head@ { "stale"@ }
+        else if state@ == "open"@ { "pending"@ }
+        else if merged { "passed"@ } else { "closed"@ },
+        action.clear_reminder == (state@ == "closed"@),
+        action.pending == (action.outcome@ == "pending"@),
+        action.sync == (action.outcome@ == "passed"@ && host && !ci && match default {
+            Some((name, true)) => name@ == base@,
+            _ => false,
+        }),
+{
+    let pinned = open_expected_head(expected, head);
+    let outcome = merge_observation(observed_head_is_stale(head, pinned), same_text(state, "open"), merged);
+    let sync = match default {
+        Some((name, true)) => sync_after_merge(outcome, base, name, host, ci),
+        _ => false,
+    };
+    MergeAction {
+        outcome,
+        clear_reminder: same_text(state, "closed"),
+        pending: same_text(outcome, "pending"),
+        sync,
+    }
+}
+
+/// Elapsed wall time is already counted against the deadline. Only a shorter
+/// wait (including a virtual wait) consumes additional budget.
+pub(crate) fn wait_charge(requested: u64, elapsed: u128) -> (extra: u64)
+    ensures extra as int == if elapsed < requested { requested - elapsed } else { 0 },
+{
+    if elapsed < requested as u128 { requested - elapsed as u64 } else { 0 }
+}
+
+/// A late wakeup cancels a planned read. Only a permitted read increments
+/// the counter and reduces retained history to the initial receipt.
+pub(crate) fn readback_step(planned: bool, unlimited: bool, elapsed: u128, budget: u128, count: u64)
+    -> (step: Option<(u64,usize)>)
+    ensures step == if planned && (unlimited || elapsed < budget) {
+        Some((if count == u64::MAX { count } else { (count + 1) as u64 }, 1usize))
+    } else { None },
+{
+    if !planned || (!unlimited && elapsed >= budget) { return None; }
+    let next = if count == u64::MAX { count } else { count + 1 };
+    Some((next, 1))
+}
+
 /// An open pull request remains pending until GitHub reports its merge.
 pub fn merge_observation(stale: bool, open: bool, merged: bool) -> (outcome: &'static str)
     ensures outcome@ == (if stale { "stale"@ } else if open { "pending"@ }

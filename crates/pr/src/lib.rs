@@ -1594,7 +1594,7 @@ impl<'a> Client<'a> {
         }
     }
 
-    // verus-boundary c0307ca21d5444da2e321e6e7d0c63d1b01651a2df7d6b51e876db69af2b8e6d Read worktree settings and invoke the registered synchronization process.
+    // verus-boundary 10352b864cdf9ed6f969819b6a7d3548f126ed7da8f9328faec7d1866d42e84d Decode worktree settings, URL observations and receipts for sync_remote, sync_program, sync_command, git_output and sync_report.
     fn sync_default_branch(&mut self) -> Result<Option<Value>, String> {
         let path = self.root.join(".chrono-harness/worktree.json");
         if !path.try_exists().map_err(|e| e.to_string())? {
@@ -1602,140 +1602,117 @@ impl<'a> Client<'a> {
         }
         checked_host_path(&path)?;
         let config = snapshot::response(&read_bounded(&path, PR_CONFIG_LIMIT)?)?;
-        if config["schema"] != "chrono-worktree-config/v3" {
-            return Err("unsupported worktree registration".into());
-        }
-        match config.get("sync_default_branch").and_then(Value::as_bool) {
-            Some(false) => return Ok(None),
-            None if config.get("sync_default_branch").is_some() => {
-                return Err("invalid sync_default_branch".into());
-            }
-            _ => {}
-        }
-        let remote = snapshot::field(&config, "/remote")?;
-        if !branch(remote) {
-            return Err("invalid registered remote".into());
-        }
+        let Some(remote) = verified_snapshot::sync_remote(
+            config["schema"].as_str(),
+            config.get("sync_default_branch").map(Value::as_bool),
+            config["remote"].as_str().map(|r| (r, branch(r))),
+        )?
+        else {
+            return Ok(None);
+        };
         let git = snapshot::field(&config, "/git/program")?;
         let timeout = self.config.api_timeout_seconds;
         let urls = git_query(&self.root, git, timeout, GitQuery::Remote(remote))?;
         let mut lines = urls.lines();
         let repo = lines.next().and_then(origin_repository);
-        if lines.next().is_some()
-            || !repo.is_some_and(|r| r.eq_ignore_ascii_case(&self.config.repository))
-        {
+        let Some(program) = verified_snapshot::sync_program(
+            repo.is_some_and(|r| r.eq_ignore_ascii_case(&self.config.repository)),
+            lines.next().is_some(),
+            self.config.worktree_program.as_deref(),
+        ) else {
             return Ok(Some(
                 json!({"status":"skipped","reason":"remote_repository_mismatch"}),
             ));
-        }
-        let program = self
-            .config
-            .worktree_program
-            .as_deref()
-            .unwrap_or("chrono-worktree");
+        };
         let env = local_env();
         let executable = which::which_in(program, env.get("PATH"), &self.root)
             .map_err(|e| format!("cannot resolve worktree program: {e}"))?;
-        let argv = [
-            "sync-default".into(),
-            "--host-root".into(),
-            self.root
-                .to_str()
-                .ok_or("worktree root must be UTF-8")?
-                .to_owned(),
-        ];
+        let (argv, seconds, limit) = verified_snapshot::sync_command(
+            self.root.to_str().ok_or("worktree root must be UTF-8")?,
+            timeout,
+            self.config.output_limit_bytes,
+        );
         let process = gh_process::run(
             &self.root,
             &executable,
             &argv,
             &env,
             &[],
-            Duration::from_secs(timeout),
-            self.config.output_limit_bytes,
+            Duration::from_secs(seconds),
+            limit,
         )
         .map_err(|e| format!("sync-default: {e}"))?;
         self.result["receipts"]
             .as_array_mut()
             .unwrap()
             .push(process_receipt(&executable, &argv, &process));
-        if let Some(failure) = process.failure {
-            return Err(format!("sync-default: {failure}"));
-        }
-        if process.exit_code != Some(0) || process.signal.is_some() {
-            return Err(format!(
-                "sync-default failed (exit {:?}, signal {:?})",
-                process.exit_code, process.signal
-            ));
-        }
-        let mut reply = snapshot::response(&process.stdout)?;
-        let sync = reply
-            .get_mut("default_branch_sync")
-            .ok_or("missing default_branch_sync")?;
-        for field in ["status", "reason"] {
-            if !sync[field].as_str().is_some_and(|s| !s.trim().is_empty()) {
-                return Err(format!("invalid default_branch_sync.{field}"));
-            }
-        }
-        Ok(Some(sync.take()))
+        verified_snapshot::git_output(
+            process.failure.map(|e| format!("sync-default: {e}")),
+            process.exit_code,
+            process.signal,
+            || {
+                format!(
+                    "sync-default failed (exit {:?}, signal {:?})",
+                    process.exit_code, process.signal
+                )
+            },
+            || {
+                let mut reply = snapshot::response(&process.stdout)?;
+                let sync = reply
+                    .get_mut("default_branch_sync")
+                    .ok_or("missing default_branch_sync")?;
+                verified_snapshot::sync_report(
+                    sync["status"].as_str().map(str::trim),
+                    sync["reason"].as_str().map(str::trim),
+                )?;
+                Ok(Some(sync.take()))
+            },
+        )
     }
 
-    // verus-boundary 53065727791c93fdf6ebe4e8fd672233bc613441f740c080fb216a8c6af7f3ec Decode REST fields for merge_state, merge_observation and sync_after_merge.
+    // verus-boundary edcf657a382353e9a4fbe38a62c5ab101d556be51519d19be343cf35921a239a Decode REST fields for merge_head, merge_result and merge_action and report local sync separately.
     fn read_merge(&mut self, number: u64, expected: Option<&str>) -> Result<bool, String> {
         let repository = self.config.repository.clone();
         let endpoint = format!("repos/{repository}/pulls/{number}");
         let pr = self.call(vec!["api".into(), endpoint], &[])?;
-        if pr["number"].as_u64() != Some(number)
-            || snapshot::field(&pr, "/base/repo/full_name")? != repository
-        {
-            return Err("unexpected repository or pull request number".into());
-        }
-        let head = snapshot::field(&pr, "/head/sha")?;
-        if !snapshot::sha(head) {
-            return Err("invalid observed head".into());
-        }
+        let head = verified_snapshot::merge_head(
+            number,
+            pr["number"].as_u64(),
+            &repository,
+            pr["base"]["repo"]["full_name"].as_str(),
+            pr["head"]["sha"].as_str(),
+        )?;
         let base = snapshot::field(&pr, "/base/ref")?;
         let state = snapshot::field(&pr, "/state")?;
-        let merged = pr["merged"].as_bool().ok_or("missing merged flag")?;
-        let reported = verified_snapshot::merge_state(state, merged)
-            .ok_or("inconsistent pull request merge state")?;
-        let commit = if merged {
-            let oid = snapshot::field(&pr, "/merge_commit_sha")?;
-            if !snapshot::sha(oid) {
-                return Err("invalid pull request merge commit".into());
-            }
-            Some(oid)
-        } else {
-            None
-        };
-        let outcome = verified_snapshot::merge_observation(
-            expected.is_some_and(|sha| sha != head),
-            state == "open",
-            merged,
+        let (reported, commit) = verified_snapshot::merge_result(
+            state,
+            pr["merged"].as_bool(),
+            pr["merge_commit_sha"].as_str(),
+        )?;
+        let ci = ["CI", "GITHUB_ACTIONS"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+        let action = verified_snapshot::merge_action(
+            expected,
+            head,
+            state,
+            commit.is_some(),
+            base,
+            pr["base"]["repo"]["default_branch"]
+                .as_str()
+                .map(|name| (name, branch(name))),
+            self.host_repository,
+            ci,
         );
-        if state == "closed" {
+        if action.clear_reminder {
             self.update_reminder(number, None);
         }
         self.result["pr_state"] = json!(reported);
         self.result["base"] = json!(base);
         self.result["observed_head"] = json!(head);
         self.result["merge_commit"] = json!(commit);
-        self.result["outcome"] = json!(outcome);
-        let ci = ["CI", "GITHUB_ACTIONS"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
-        if pr["base"]["repo"]["default_branch"]
-            .as_str()
-            .is_some_and(|default| {
-                branch(default)
-                    && verified_snapshot::sync_after_merge(
-                        outcome,
-                        base,
-                        default,
-                        self.host_repository,
-                        ci,
-                    )
-            })
-        {
+        self.result["outcome"] = json!(action.outcome);
+        if action.sync {
             match self.sync_default_branch() {
                 Ok(None) => {}
                 Ok(Some(sync)) => self.result["default_branch_sync"] = sync,
@@ -1744,10 +1721,10 @@ impl<'a> Client<'a> {
                 }
             }
         }
-        Ok(outcome == "pending")
+        Ok(action.pending)
     }
 
-    // verus-boundary f6f4083e3182b74b3d6612b144498311eabd0275f60ff85c3f9550732224174c Apply watch_delay to a monotonic clock and retain the original receipt across bounded readbacks.
+    // verus-boundary 48bcb279e5b979748870017e0a7c484f8cb03ff046c1fec87f14472d404cac40 Supply monotonic observations to watch_delay, wait_charge and readback_step and apply the receipt bound.
     fn wait_for_readback(&mut self) -> Result<(), String> {
         let remaining = (!self.no_deadline).then(|| {
             self.budget
@@ -1763,20 +1740,24 @@ impl<'a> Client<'a> {
             let before = Instant::now();
             (self.wait)(delay);
             // Charge at least the requested interval without double-counting elapsed time.
-            self.budget = self
-                .budget
-                .saturating_sub(delay.saturating_sub(before.elapsed()));
+            let extra = verified_snapshot::wait_charge(nanos, before.elapsed().as_nanos());
+            self.budget = self.budget.saturating_sub(Duration::from_nanos(extra));
         }
-        if !read || (!self.no_deadline && self.started.elapsed() >= self.budget) {
+        let Some((next, keep)) = verified_snapshot::readback_step(
+            read,
+            self.no_deadline,
+            self.started.elapsed().as_nanos(),
+            self.budget.as_nanos(),
+            self.result["watch_readbacks"].as_u64().unwrap_or(0),
+        ) else {
             self.result["watch_deadline_reached"] = json!(true);
             return Err("watch deadline reached".into());
-        }
-        let readbacks = self.result["watch_readbacks"].as_u64().unwrap_or(0);
-        self.result["watch_readbacks"] = json!(readbacks.saturating_add(1));
+        };
+        self.result["watch_readbacks"] = json!(next);
         self.result["receipts"]
             .as_array_mut()
             .expect("initialized receipt list")
-            .truncate(1);
+            .truncate(keep);
         Ok(())
     }
 
