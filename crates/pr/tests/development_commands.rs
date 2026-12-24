@@ -14,11 +14,21 @@ fn main() -> std::process::ExitCode {
     cases::run()
 }
 #[cfg(not(verus_keep_ghost))]
+mod launcher {
+    include!("../src/bin/development-check.rs");
+
+    pub(super) fn invoke() -> std::process::ExitCode {
+        main()
+    }
+}
+#[cfg(not(verus_keep_ghost))]
 mod cases {
     use std::{
-        env, fs,
+        env,
+        ffi::OsStr,
+        fs,
         io::Write,
-        os::unix::fs::symlink,
+        os::unix::{ffi::OsStrExt, fs::symlink, process::CommandExt},
         path::{Path, PathBuf},
         process::{Command, ExitCode},
     };
@@ -113,7 +123,11 @@ mod cases {
         0
     }
 
-    fn invoke(root: &Path, args: &[&str], fail: &str) -> (u8, String, Vec<serde_json::Value>) {
+    fn invoke(
+        root: &Path,
+        args: &[impl AsRef<OsStr>],
+        fail: &str,
+    ) -> (u8, String, Vec<serde_json::Value>) {
         let bin = root.join("bin");
         let scratch = root.join("scratch");
         if scratch.exists() {
@@ -133,7 +147,7 @@ mod cases {
             _ => command.env("CHRONO_NATIVE_SCRATCH", scratch),
         };
         let result = command
-            .arg("--invoke-check")
+            .arg0("development-check")
             .args(args)
             .current_dir(root)
             .env("PWD", root)
@@ -287,6 +301,27 @@ mod cases {
             "5",
             "--linux-process-group",
         ];
+        for args in [
+            &["unknown", "./check.sh", "5", "--native"][..],
+            &native[..2],
+            &public[..1],
+            &public[..0],
+        ] {
+            assert_eq!(
+                invoke(root, args, ""),
+                (2, String::new(), vec![]),
+                "{args:?}"
+            );
+        }
+        let raw = [
+            OsStr::new("native"),
+            OsStr::from_bytes(b"x\xff"),
+            OsStr::new("5"),
+        ];
+        let (code, stderr, calls) = invoke(root, &raw, "");
+        assert_eq!(code, 1);
+        assert_eq!(stderr, "x\u{fffd}: line 23: $1: unbound variable\n");
+        assert!(calls.is_empty());
         let mut a = public.to_vec();
         a.push("--bad");
         assert_eq!(invoke(root, &a, "").0, 2);
@@ -304,6 +339,14 @@ mod cases {
                 "--linux-process-group"
             ])
         );
+        a.push("--native");
+        let (code, stderr, calls) = invoke(root, &a, "");
+        assert_eq!(code, 2);
+        assert_eq!(
+            stderr,
+            "usage: ./check.sh [--native|--linux-process-group]\n"
+        );
+        assert!(calls.is_empty());
         let (code, stderr, calls) = invoke(root, &native, "");
         assert_eq!(code, 0, "{stderr}");
         let selector = calls
@@ -405,17 +448,11 @@ mod cases {
     }
 
     pub fn run() -> ExitCode {
+        if env::args_os().next().as_deref() == Some(OsStr::new("development-check")) {
+            return super::launcher::invoke();
+        }
         let argv: Vec<_> = env::args().collect();
         let program = name(Path::new(&argv[0]));
-        if argv.get(1).is_some_and(|s| s == "--invoke-check") {
-            let args: Vec<_> = env::args_os().skip(2).collect();
-            let [kind, entry, major, rest @ ..] = args.as_slice() else {
-                return ExitCode::from(2);
-            };
-            return ExitCode::from(chrono_pr::development_command::run(
-                kind, entry, major, rest,
-            ));
-        }
         if env::var_os("CHECK_TEST_LOG").is_some() {
             return ExitCode::from(fixture(program, &argv[1..]));
         }
