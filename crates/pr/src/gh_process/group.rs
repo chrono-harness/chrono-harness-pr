@@ -139,6 +139,115 @@ pub fn observed_pidfd_event(count: i32, returned: i16, requested: i16, hangup: i
 {
     count > 0 && (returned & (requested | hangup)) != 0
 }
+
+/// Keep the opened descriptor alive during the group lookup and the entire wait.
+pub(crate) fn with_subscription<F, E, M, W>(
+    pid: i32, group: i32, opened: Result<F, (Option<i32>, E)>, missing: i32, member: M, wait: W,
+) -> (out: Result<(), E>)
+    where M: FnOnce(i32, i32) -> Result<bool, E>,
+          W: FnOnce(F) -> Result<(), E>,
+    requires member.requires((pid, group)), forall|fd: F| wait.requires((fd,)),
+    ensures match opened {
+        Err((code, error)) => out == if code == Some(missing) { Ok(()) } else { Err(error) },
+        Ok(fd) => exists|lookup: Result<bool, E>|
+            #[trigger] member.ensures((pid, group), lookup)
+            && match lookup {
+                Err(e) => out == Err::<(), E>(e),
+                Ok(false) => out == Ok::<(), E>(()),
+                Ok(true) => wait.ensures((fd,), out),
+            },
+    },
+{
+    let fd = match opened {
+        Ok(fd) => fd,
+        Err((code, error)) => return if code == Some(missing) { Ok(()) } else { Err(error) },
+    };
+    match member(pid, group) {
+        Err(e) => Err(e),
+        Ok(false) => Ok(()),
+        Ok(true) => wait(fd),
+    }
+}
+}
+
+// Keep the Darwin wait policy testable without a live event queue.
+#[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+pub(crate) mod kqueue {
+    #[cfg(not(verus_keep_ghost))]
+    use verus_builtin_macros::verus;
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::*;
+
+    verus! {
+    /// Only the registration call observes the target PID. Never interpret
+    /// a queue creation error as evidence that the process disappeared.
+    pub(crate) fn subscribe<F, E, R>(opened: Result<F, E>, pid: i32, register: R)
+        -> (out: Result<F, (Option<i32>, E)>)
+        where R: FnOnce(&F, i32) -> Result<(), (Option<i32>, E)>,
+        requires forall|fd: &F| register.requires((fd, pid)),
+        ensures match opened {
+            Err(e) => out == Err::<F, _>((None, e)),
+            Ok(fd) => exists|reply: Result<(), (Option<i32>, E)>|
+                #[trigger] register.ensures((&fd, pid), reply)
+                && out == match reply { Ok(()) => Ok(fd), Err(e) => Err(e) },
+        },
+    {
+        let fd = match opened { Ok(fd) => fd, Err(e) => return Err((None, e)) };
+        match register(&fd, pid) {
+            Ok(()) => Ok(fd),
+            Err(e) => Err(e),
+        }
+    }
+
+    type Event<E> = Result<i32, (bool, E)>;
+
+    pub(crate) open spec fn outcome<E>(event: Event<E>, timeout: E) -> Option<Result<(), E>> {
+        match event {
+            Ok(n) => Some(if n > 0 { Ok(()) } else { Err(timeout) }),
+            Err((interrupted, e)) => if interrupted { None } else { Some(Err(e)) },
+        }
+    }
+
+    /// A blocking kevent returns a count or an error. Its timeout uses the
+    /// original deadline with second and nanosecond precision on every retry.
+    #[verifier::exec_allows_no_decreases_clause]
+    pub(crate) fn wait_until<D: Copy, E, R, W>(
+        deadline: D, timeout: E, remaining: R, wait: W,
+    ) -> (out: Result<(), E>)
+        where R: Fn(D) -> Result<(u64, u32), E>, W: Fn(u64, u32) -> Event<E>,
+        requires
+            remaining.requires((deadline,)),
+            forall|secs: u64, nanos: u32| wait.requires((secs, nanos)),
+        ensures
+            exists|time: Result<(u64, u32), E>| #[trigger] remaining.ensures((deadline,), time)
+                && match time {
+                    Err(e) => out == Err::<(), E>(e),
+                    Ok((secs, nanos)) => exists|reply: Event<E>|
+                        #[trigger] wait.ensures((secs, nanos), reply)
+                        && outcome(reply, timeout) == Some(out),
+                },
+    {
+        let ghost mut may_retry = true;
+        loop
+            invariant
+                remaining.requires((deadline,)),
+                forall|secs: u64, nanos: u32| wait.requires((secs, nanos)),
+                may_retry,
+        {
+            proof { may_retry = false; }
+            let (seconds, nanos) = match remaining(deadline) {
+                Err(e) => return Err(e),
+                Ok(t) => t,
+            };
+            let event = wait(seconds, nanos);
+            proof { may_retry = outcome(event, timeout).is_none(); }
+            match event {
+                Ok(count) => return if count > 0 { Ok(()) } else { Err(timeout) },
+                Err((interrupted, e)) => if !interrupted { return Err(e); },
+            }
+        }
+    }
+    }
 }
 
 // Both proof roots and the Rust tests exercise this Linux policy on macOS.
@@ -151,35 +260,6 @@ pub(crate) mod pidfd {
     use vstd::prelude::*;
 
     verus! {
-    /// Keep the opened descriptor alive during the group lookup and the entire wait.
-    pub(crate) fn with_pidfd<F, E, M, W>(
-        pid: i32, group: i32, opened: Result<F, (Option<i32>, E)>, missing: i32, member: M, wait: W,
-    ) -> (out: Result<(), E>)
-        where M: FnOnce(i32, i32) -> Result<bool, E>,
-              W: FnOnce(F) -> Result<(), E>,
-        requires member.requires((pid, group)), forall|fd: F| wait.requires((fd,)),
-        ensures match opened {
-            Err((code, error)) => out == if code == Some(missing) { Ok(()) } else { Err(error) },
-            Ok(fd) => exists|lookup: Result<bool, E>|
-                #[trigger] member.ensures((pid, group), lookup)
-                && match lookup {
-                    Err(e) => out == Err::<(), E>(e),
-                    Ok(false) => out == Ok::<(), E>(()),
-                    Ok(true) => wait.ensures((fd,), out),
-                },
-        },
-    {
-        let fd = match opened {
-            Ok(fd) => fd,
-            Err((code, error)) => return if code == Some(missing) { Ok(()) } else { Err(error) },
-        };
-        match member(pid, group) {
-            Err(e) => Err(e),
-            Ok(false) => Ok(()),
-            Ok(true) => wait(fd),
-        }
-    }
-
     /// The kernel takes a signed millisecond count. Round up without overflowing.
     pub(crate) fn poll_millis(ms: u128) -> (timeout: i32)
         ensures timeout as int == if ms < i32::MAX as u128 { ms + 1 } else { i32::MAX as int },
@@ -368,59 +448,71 @@ fn macos_live_member(group: libc::pid_t, _deadline: Instant) -> io::Result<Optio
 }
 
 #[cfg(all(target_os = "macos", not(verus_keep_ghost)))]
-// verus-boundary dbeacfdaa3e3e27cdd01941bf92d87dc7a8913e28bcbbcaf551a64635faa1e82 Register a kqueue exit event and wait against the OS deadline.
+// verus-boundary 83477e651093c646ba6f37a7ab5c8255a22d1f3831f3792ee4bb1c736f065d6c Supply kqueue registration, group, clock and kevent observations to subscribe, with_subscription and wait_until.
 fn macos_wait_exit(pid: libc::pid_t, group: libc::pid_t, deadline: Instant) -> io::Result<()> {
     let raw = unsafe { libc::kqueue() };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let queue = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-    event.ident = pid as _;
-    event.filter = libc::EVFILT_PROC;
-    event.flags = libc::EV_ADD | libc::EV_ONESHOT;
-    event.fflags = libc::NOTE_EXIT;
-    let started = unsafe {
-        libc::kevent(
-            queue.as_raw_fd(),
-            &event,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
+    let opened = if raw < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: kqueue returned a fresh file descriptor with no other owner.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
     };
-    if started < 0 {
-        let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
+    let subscription = kqueue::subscribe(opened, pid, |queue, target| {
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        event.ident = target as _;
+        event.filter = libc::EVFILT_PROC;
+        event.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        event.fflags = libc::NOTE_EXIT;
+        // SAFETY: the queue is open and the change list contains one event.
+        let started = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &event,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if started < 0 {
+            let error = io::Error::last_os_error();
+            Err((error.raw_os_error(), error))
         } else {
-            Err(error)
-        };
-    }
-    // If the original member disappeared during registration, the new process
-    // with this PID is outside our group. Never wait on an unrelated one.
-    if !belongs_to_group(pid, group)? {
-        return Ok(());
-    }
-    loop {
-        let timeout = remaining(deadline)?;
-        let ts = libc::timespec {
-            tv_sec: timeout.as_secs() as _,
-            tv_nsec: timeout.subsec_nanos() as _,
-        };
-        let n = unsafe { libc::kevent(queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &ts) };
-        if n > 0 {
-            return Ok(());
+            Ok(())
         }
-        if n == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
+    });
+    // Recheck membership after registration in case the PID has been reused.
+    with_subscription(
+        pid,
+        group,
+        subscription,
+        libc::ESRCH,
+        belongs_to_group,
+        |queue| {
+            kqueue::wait_until(
+                deadline,
+                io::ErrorKind::TimedOut.into(),
+                |end| remaining(end).map(|d| (d.as_secs(), d.subsec_nanos())),
+                |seconds, nanos| {
+                    let ts = libc::timespec {
+                        tv_sec: seconds as _,
+                        tv_nsec: nanos as _,
+                    };
+                    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+                    // SAFETY: the queue is open and event is writable for one result.
+                    let n = unsafe {
+                        libc::kevent(queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &ts)
+                    };
+                    if n < 0 {
+                        let e = io::Error::last_os_error();
+                        Err((e.kind() == io::ErrorKind::Interrupted, e))
+                    } else {
+                        Ok(n)
+                    }
+                },
+            )
+        },
+    )
 }
 
 #[cfg(all(target_os = "linux", not(verus_keep_ghost)))]
@@ -484,14 +576,14 @@ fn linux_wait_exit(pid: libc::pid_t, group: libc::pid_t, deadline: Instant) -> i
 }
 
 #[cfg(all(target_os = "linux", not(verus_keep_ghost)))]
-// verus-boundary 455238f2c1e58a43bd0d79761de46fec410969fc5e18fdbaf97e667ff1746691 Supply the Linux pidfd, clock and poll observations to with_pidfd and poll_until.
+// verus-boundary 98791304bd66ebafd5cc2334492fcb74b5f4f85f1ddffbe37a74ded5467a5b6a Supply the Linux pidfd, clock and poll observations to with_subscription and poll_until.
 fn wait_pidfd(
     pid: libc::pid_t,
     group: libc::pid_t,
     deadline: Instant,
     event: libc::c_short,
 ) -> io::Result<()> {
-    use pidfd::{PollFailure, poll_until, with_pidfd};
+    use pidfd::{PollFailure, poll_until};
 
     // SAFETY: pidfd_open takes a PID and zero flags and returns a new descriptor on success.
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
@@ -502,7 +594,7 @@ fn wait_pidfd(
         // SAFETY: the new descriptor has no other owner.
         Ok(unsafe { OwnedFd::from_raw_fd(raw) })
     };
-    with_pidfd(pid, group, opened, libc::ESRCH, belongs_to_group, |fd| {
+    with_subscription(pid, group, opened, libc::ESRCH, belongs_to_group, |fd| {
         poll_until(
             deadline,
             event,
@@ -617,8 +709,101 @@ mod tests {
     }
 
     #[test]
+    fn kqueue_creation_failure_is_not_a_missing_process() {
+        use super::{kqueue::subscribe, with_subscription};
+        use std::cell::Cell;
+
+        for (opened, registration, member, expected, calls) in [
+            (Err(libc::ESRCH), Ok(()), Ok(true), Err(libc::ESRCH), 0),
+            (Ok(42), Err(libc::ESRCH), Ok(true), Ok(()), 1),
+            (Ok(42), Err(libc::EINTR), Ok(true), Err(libc::EINTR), 1),
+            (Ok(42), Ok(()), Err(libc::EPERM), Err(libc::EPERM), 2),
+            (Ok(42), Ok(()), Ok(false), Ok(()), 2),
+            (Ok(42), Ok(()), Ok(true), Err(14), 3),
+        ] {
+            let step = Cell::new(0);
+            let armed = subscribe(opened, 11, |fd, pid| {
+                assert_eq!((step.replace(1), *fd, pid), (0, 42, 11));
+                registration.map_err(|e| (Some(e), e))
+            });
+            let observed = with_subscription(
+                11,
+                7,
+                armed,
+                libc::ESRCH,
+                |pid, group| {
+                    assert_eq!((step.replace(2), pid, group), (1, 11, 7));
+                    member
+                },
+                |fd| {
+                    assert_eq!((step.replace(3), fd), (2, 42));
+                    Err(14)
+                },
+            );
+            assert_eq!((observed, step.get()), (expected, calls));
+        }
+    }
+
+    #[test]
+    fn kevent_retries_only_interrupted_waits_with_fresh_timespecs() {
+        use super::kqueue::wait_until;
+        use std::cell::Cell;
+
+        for (terminal, expected) in [
+            (Ok(1), Ok(())),
+            (Ok(0), Err(9)),
+            (Err((false, 13)), Err(13)),
+        ] {
+            let step = Cell::new(0);
+            let observed = wait_until(
+                99,
+                9,
+                |end| {
+                    assert_eq!(end, 99);
+                    match step.replace(step.get() + 1) {
+                        0 => Ok((2, 73)),
+                        2 => Ok((0, 53)),
+                        _ => panic!("unexpected clock read"),
+                    }
+                },
+                |seconds, nanos| match step.replace(step.get() + 1) {
+                    1 => {
+                        assert_eq!((seconds, nanos), (2, 73));
+                        Err((true, 4))
+                    }
+                    3 => {
+                        assert_eq!((seconds, nanos), (0, 53));
+                        terminal
+                    }
+                    _ => panic!("unexpected kevent"),
+                },
+            );
+            assert_eq!((observed, step.get()), (expected, 4));
+        }
+
+        let step = Cell::new(0);
+        let expired = wait_until(
+            99,
+            9,
+            |end| {
+                assert_eq!(end, 99);
+                match step.replace(step.get() + 1) {
+                    0 => Ok((1, 27)),
+                    2 => Err(43),
+                    _ => panic!("read past the first clock error"),
+                }
+            },
+            |seconds, nanos| {
+                assert_eq!((step.replace(2), seconds, nanos), (1, 1, 27));
+                Err((true, 4))
+            },
+        );
+        assert_eq!((expired, step.get()), (Err(43), 3));
+    }
+
+    #[test]
     fn pidfd_lookup_and_wait_only_run_for_an_open_member() {
-        use super::pidfd::with_pidfd;
+        use super::with_subscription;
         use std::cell::Cell;
 
         for (opened, lookup, expected, calls) in [
@@ -630,7 +815,7 @@ mod tests {
             (Ok(42), Ok(true), Err(14), 2),
         ] {
             let step = Cell::new(0);
-            let observed = with_pidfd(
+            let observed = with_subscription(
                 11,
                 7,
                 opened,

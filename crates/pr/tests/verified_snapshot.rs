@@ -824,19 +824,56 @@ fn only_verified_progress_ends_an_ordinary_wait() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn kqueue_creation_and_registration_have_distinct_errors() {
+    use policy::gh_process::group::kqueue::subscribe;
+    let register = |fd: &u32, pid: i32| -> (r: Result<(), (Option<i32>, u8)>)
+        ensures r == if *fd == 19 && pid == 11 { Ok(()) } else { Err((Some(3i32), 3u8)) },
+    { if *fd == 19 && pid == 11 { Ok(()) } else { Err((Some(3), 3)) } };
+    let failed = subscribe(Err(3u8), 11, register);
+    let absent = subscribe(Ok(19u32), 12, register);
+    let armed = subscribe(Ok(19u32), 11, register);
+    assert(failed == Err::<u32, _>((None, 3u8)));
+    assert(absent == Err::<u32, _>((Some(3i32), 3u8)));
+    assert(armed == Ok::<u32, (Option<i32>, u8)>(19u32));
+}
+
+#[cfg(verus_keep_ghost)]
+fn kqueue_keeps_subsecond_precision_and_stops_at_the_first_failure() {
+    use policy::gh_process::group::kqueue::wait_until;
+    let clock = |deadline: u64| -> (r: Result<(u64, u32), u8>)
+        ensures r == if deadline == 0 { Err(43u8) } else { Ok((deadline, 17u32)) },
+    { if deadline == 0 { Err(43) } else { Ok((deadline, 17)) } };
+    let wait = |s: u64, ns: u32| -> (r: Result<i32, (bool, u8)>)
+        ensures r == if ns != 17 { Err((false, 10u8)) } else if s == 1 { Ok(1i32) }
+            else if s == 2 { Ok(0i32) } else { Err((false, 8u8)) },
+    {
+        if ns != 17 { Err((false, 10)) } else if s == 1 { Ok(1) }
+        else if s == 2 { Ok(0) } else { Err((false, 8)) }
+    };
+    let expired = wait_until(0u64, 9u8, clock, wait);
+    let observed = wait_until(1u64, 9u8, clock, wait);
+    let timed_out = wait_until(2u64, 9u8, clock, wait);
+    let failed = wait_until(3u64, 9u8, clock, wait);
+    assert(expired matches Err(43u8));
+    assert(observed.is_ok());
+    assert(timed_out matches Err(9u8));
+    assert(failed matches Err(8u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn pidfd_open_and_membership_gate_the_original_descriptor() {
-    use policy::gh_process::group::pidfd::with_pidfd;
+    use policy::gh_process::group::with_subscription;
     let member = |pid: i32, group: i32| -> (r: Result<bool, u8>)
         ensures r == if group != 7 { Err(6u8) } else { Ok(pid == 11) },
     { if group != 7 { Err(6) } else { Ok(pid == 11) } };
     let wait = |fd: u32| -> (r: Result<(), u8>)
         ensures r == if fd == 19 { Err(9u8) } else { Ok(()) },
     { if fd == 19 { Err(9) } else { Ok(()) } };
-    let gone = with_pidfd(11, 7, Err((Some(3), 4u8)), 3, member, wait);
-    let denied = with_pidfd(11, 7, Err((None, 5u8)), 3, member, wait);
-    let moved = with_pidfd(12, 7, Ok(19u32), 3, member, wait);
-    let failed = with_pidfd(11, 8, Ok(19u32), 3, member, wait);
-    let waited = with_pidfd(11, 7, Ok(19u32), 3, member, wait);
+    let gone = with_subscription(11, 7, Err((Some(3), 4u8)), 3, member, wait);
+    let denied = with_subscription(11, 7, Err((None, 5u8)), 3, member, wait);
+    let moved = with_subscription(12, 7, Ok(19u32), 3, member, wait);
+    let failed = with_subscription(11, 8, Ok(19u32), 3, member, wait);
+    let waited = with_subscription(11, 7, Ok(19u32), 3, member, wait);
     assert(gone.is_ok() && moved.is_ok());
     assert(denied matches Err(5u8));
     assert(failed matches Err(6u8));
