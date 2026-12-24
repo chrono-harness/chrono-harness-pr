@@ -1,5 +1,6 @@
 //! PR snapshot classification boundaries are independently exercised in Rust and Verus.
 #![allow(unexpected_cfgs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 #[path = "../../../.chrono-harness/setup_check_retention.rs"]
 mod retention;
@@ -262,6 +263,31 @@ use vstd::vpanic as panic;
 mod publication;
 
 verus! {
+
+#[cfg(verus_keep_ghost)]
+fn retention_observes_child_and_install_exit_codes() {
+    use retention::{link_success, path_len, setup_exit, stage_output};
+    let missing = stage_output::<u8>(Err(true));
+    let denied = stage_output::<u8>(Err(false));
+    let failed = stage_output(Ok((Some(37i32), 5u8)));
+    let killed = stage_output(Ok((None, 5u8)));
+    let ok = stage_output(Ok((Some(0i32), 5u8)));
+    assert(missing == Err::<u8,i32>(127i32) && denied == Err::<u8,i32>(126i32));
+    assert(failed == Err::<u8,i32>(37i32) && killed == Err::<u8,i32>(1i32));
+    assert(ok == Ok::<u8,i32>(5u8));
+    let linked = link_success(Some(0i32));
+    let rejected = link_success(Some(37i32));
+    let absent = link_success(None);
+    assert(linked && !rejected && !absent);
+    let raw = path_len(&[255u8,10u8,32u8,13u8,10u8,10u8]);
+    let empty = path_len(&[]);
+    let blank = path_len(&[10u8,10u8]);
+    let stop = setup_exit(Err(1u8));
+    let refused = setup_exit(Err(37u8));
+    let installed = setup_exit(Ok(()));
+    assert(raw == 4 && empty == 0 && blank == 0);
+    assert(stop == 1 && refused == 37 && installed == 0);
+}
 
 #[cfg(verus_keep_ghost)]
 fn retention_stops_at_each_barrier_and_preserves_the_primary_result() {
