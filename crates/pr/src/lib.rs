@@ -595,7 +595,7 @@ fn initialize_pr_config(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f40e59483d86f7041fc7d94e085eb762e04832084e875f6127b862ac70f34ad2 Decode gh error metadata and render fixed text for github_failure.
+// verus-boundary d3bb8aad343b5b158a9d3b3a0d0ca358bc2470d90376f7d1e0f218da4c08896b Decode gh error metadata and render the status and diagnosis selected by diagnose_github.
 fn github_guidance(code: u32, stderr: &[u8], body: Option<&Value>) -> Option<String> {
     let mut message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     if let Some(body) = body {
@@ -609,40 +609,9 @@ fn github_guidance(code: u32, stderr: &[u8], body: Option<&Value>) -> Option<Str
             }
         }
     }
-    // Accept gh's "HTTP 403: ..." and "... (HTTP 403)" without mistaking a PR number for a status.
-    let status = ["429", "401", "403"].into_iter().find(|status| {
-        body.and_then(|v| v["status"].as_str()) == Some(*status)
-            || message
-                .match_indices(&format!("http {status}"))
-                .any(|(index, matched)| {
-                    message[..index]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|c| !c.is_ascii_alphanumeric())
-                        && message[index + matched.len()..]
-                            .chars()
-                            .next()
-                            .is_none_or(|c| !c.is_ascii_alphanumeric())
-                })
-    });
-    let limited = status == Some("429")
-        || message.contains("rate limit")
-        || message.contains("rate_limit")
-        || message.contains("rate-limit")
-        || message.contains("too many requests")
-        || message.contains("abuse detection");
-    let unauthenticated = status == Some("401")
-        || (status.is_none() && code == 4)
-        || message.contains("bad credentials")
-        || message.contains("requires authentication")
-        || message.lines().any(|line| line == "unauthorized");
-    let integration = message.contains("resource not accessible by integration");
-    let denied = status == Some("403")
-        || message.contains("resource not accessible by personal access token")
-        || message
-            .lines()
-            .any(|line| matches!(line, "forbidden" | "graphql: forbidden" | "gh: forbidden"));
-    let hint = match github_failure(limited, unauthenticated, integration, denied) {
+    let status = body.and_then(|v| v["status"].as_str()).unwrap_or("");
+    let (status, failure) = verified_snapshot::diagnose_github(code, status, message.as_bytes());
+    let hint = match failure {
         GithubFailure::RateLimit => "GitHub rate limit reached. Check the reset time.",
         GithubFailure::Authentication => {
             "GitHub authentication failed. Check the active gh credentials and their expiry."
