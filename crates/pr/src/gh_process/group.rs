@@ -170,6 +170,99 @@ pub(crate) fn with_subscription<F, E, M, W>(
 }
 }
 
+// Darwin returns a byte count for the list and fixed-size records for its members.
+#[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+pub(crate) mod darwin {
+    use super::live_in_group;
+    #[cfg(not(verus_keep_ghost))]
+    use verus_builtin_macros::verus;
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::*;
+
+    verus! {
+    #[cfg_attr(test, derive(Debug, PartialEq))]
+    pub(crate) enum List {
+        Failed,
+        Retry,
+        Records(usize),
+    }
+
+    /// A completely filled buffer does not establish the end of the list.
+    pub(crate) fn list_window(bytes: i32, capacity: i32) -> (action: List)
+        ensures action == if bytes <= 0 { List::Failed }
+            else if bytes == capacity { List::Retry }
+            else { List::Records((bytes as int / 4) as usize) },
+    {
+        if bytes <= 0 { List::Failed }
+        else if bytes == capacity { List::Retry }
+        else { List::Records(bytes as usize / 4) }
+    }
+
+    /// Ignore only a process that disappeared between listing and lookup.
+    pub(crate) fn live_record<E, F>(bytes: i32, expected: i32, observed: u32, group: u32,
+        state: u32, zombie: u32,
+        missing: i32, last_error: F) -> (out: Result<bool, E>)
+        where F: FnOnce() -> (Option<i32>, E),
+        requires last_error.requires(()),
+        ensures if bytes == expected { out == Ok::<bool, E>(observed == group && state != zombie) }
+            else { exists|error: (Option<i32>, E)|
+                #[trigger] last_error.ensures((), error)
+                && out == if error.0 == Some(missing) { Ok(false) } else { Err(error.1) } },
+    {
+        if bytes != expected {
+            let (code, e) = last_error();
+            return if code == Some(missing) { Ok(false) } else { Err(e) };
+        }
+        Ok(live_in_group(observed == group, state == zombie))
+    }
+
+    #[verifier::prophetic]
+    pub(crate) open spec fn skipped<E, R>(pids: Seq<i32>, group: i32, read: R, end: int) -> bool
+        where R: Fn(i32) -> Result<bool, E>,
+    {
+        forall|j: int| 0 <= j < end ==> #[trigger] pids[j] == group
+            || read.ensures((pids[j],), Ok::<bool, E>(false))
+    }
+
+    /// Stop at the first live member or lookup error, in kernel list order.
+    pub(crate) fn first_member<E, R>(pids: &[i32], group: i32, read: R)
+        -> (out: Result<Option<i32>, E>)
+        where R: Fn(i32) -> Result<bool, E>,
+        requires forall|pid: i32| read.requires((pid,)),
+        ensures match out {
+            Ok(None) => skipped(pids@, group, read, pids.len() as int),
+            _ => exists|i: int| 0 <= i < pids.len()
+                && #[trigger] skipped(pids@, group, read, i)
+                && pids[i] != group && match out {
+                    Ok(Some(pid)) => pid == pids[i] && read.ensures((pid,), Ok::<bool, E>(true)),
+                    Err(e) => read.ensures((pids[i],), Err::<bool, E>(e)),
+                    _ => false,
+                },
+        },
+    {
+        let mut i = 0;
+        while i < pids.len()
+            invariant
+                i <= pids.len(),
+                forall|pid: i32| read.requires((pid,)),
+                skipped(pids@, group, read, i as int),
+            decreases pids.len() - i,
+        {
+            let pid = pids[i];
+            if pid != group {
+                match read(pid) {
+                    Err(e) => return Err(e),
+                    Ok(true) => return Ok(Some(pid)),
+                    Ok(false) => (),
+                }
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+    }
+}
+
 // Keep the Darwin wait policy testable without a live event queue.
 #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
 pub(crate) mod kqueue {
@@ -393,7 +486,7 @@ pub(super) fn verify_empty(pid: u32) -> io::Result<()> {
 }
 
 #[cfg(all(target_os = "macos", not(verus_keep_ghost)))]
-// verus-boundary d5b1203bdc9079e6f71c0f42160854eaeceae43e6427ff16c8981a52990fa9b0 Read Darwin proc records for live_in_group.
+// verus-boundary 222a75f5730118e4052a1da5d8d994478bf8a36bfa521c00935ce8099aa9dbca Provide Darwin list bytes and process observations to list_window, first_member and live_record.
 fn macos_live_member(group: libc::pid_t, _deadline: Instant) -> io::Result<Option<libc::pid_t>> {
     // Darwin sys/proc_info.h, omitted by the Rust libc bindings.
     const PROC_PGRP_ONLY: u32 = 2;
@@ -408,42 +501,40 @@ fn macos_live_member(group: libc::pid_t, _deadline: Instant) -> io::Result<Optio
                 capacity,
             )
         };
-        if size <= 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if size == capacity {
-            pids.resize(pids.len() * 2, 0);
-            continue;
-        }
-        for &pid in &pids[..size as usize / size_of::<i32>()] {
-            if pid == group {
-                continue;
+        use darwin::List;
+        match darwin::list_window(size, capacity) {
+            List::Failed => return Err(io::Error::last_os_error()),
+            List::Retry => pids.resize(pids.len() * 2, 0),
+            List::Records(count) => {
+                return darwin::first_member(&pids[..count], group, |pid| {
+                    let mut status: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+                    let expected = size_of_val(&status) as i32;
+                    // SAFETY: the buffer holds one writable proc_bsdinfo.
+                    let bytes = unsafe {
+                        libc::proc_pidinfo(
+                            pid,
+                            libc::PROC_PIDTBSDINFO,
+                            0,
+                            (&raw mut status).cast(),
+                            expected,
+                        )
+                    };
+                    darwin::live_record(
+                        bytes,
+                        expected,
+                        status.pbi_pgid,
+                        group as u32,
+                        status.pbi_status,
+                        libc::SZOMB,
+                        libc::ESRCH,
+                        || {
+                            let error = io::Error::last_os_error();
+                            (error.raw_os_error(), error)
+                        },
+                    )
+                });
             }
-            let mut status: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-            let bytes = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    (&raw mut status).cast(),
-                    size_of_val(&status) as i32,
-                )
-            };
-            if bytes != size_of_val(&status) as i32 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    continue;
-                }
-                return Err(error);
-            }
-            if live_in_group(
-                status.pbi_pgid == group as u32,
-                status.pbi_status == libc::SZOMB,
-            ) {
-                return Ok(Some(pid));
-            }
         }
-        return Ok(None);
     }
 }
 
@@ -629,6 +720,58 @@ fn wait_pidfd(
 mod tests {
     use super::{Instant, io, wait_with};
     use std::cell::RefCell;
+    #[test]
+    fn darwin_rechecks_full_lists_and_uses_only_returned_records() {
+        use super::darwin::{List, first_member, list_window};
+
+        assert_eq!(list_window(-1, 8), List::Failed);
+        assert_eq!(list_window(0, 8), List::Failed);
+        assert_eq!(list_window(8, 8), List::Retry);
+        let pids = [7, 11, 12, 13];
+        let List::Records(count) = list_window(12, 16) else {
+            panic!("the expanded list is complete");
+        };
+        assert_eq!(count, 3);
+        let selected = first_member(&pids[..count], 7, |pid| match pid {
+            11 => Ok::<_, i32>(false),
+            12 => Ok(true),
+            _ => panic!("queried leader or stale slot"),
+        });
+        assert_eq!(selected, Ok(Some(12)));
+    }
+
+    #[test]
+    fn darwin_keeps_record_order_and_stops_on_the_first_error_or_live_pid() {
+        use super::darwin::{first_member, live_record};
+
+        for (code, expected, calls) in [
+            (Some(libc::ESRCH), Ok(Some(14)), 4),
+            (Some(libc::EIO), Err(19), 1),
+            (None, Err(19), 1),
+        ] {
+            let seen = RefCell::new(Vec::new());
+            let selected = first_member(&[7, 11, 12, 13, 14, 15], 7, |pid| {
+                seen.borrow_mut().push(pid);
+                let (bytes, group, state) = match pid {
+                    11 => (3, 7, 1),
+                    12 => (4, 8, 1),
+                    13 => (4, 7, 5),
+                    14 => (4, 7, 1),
+                    _ => panic!("unexpected lookup {pid}"),
+                };
+                live_record(bytes, 4, group, 7, state, 5, libc::ESRCH, || {
+                    assert_eq!(pid, 11);
+                    (code, 19)
+                })
+            });
+            assert_eq!(selected, expected);
+            assert_eq!(seen.into_inner(), &[11, 12, 13, 14][..calls]);
+        }
+        assert_eq!(
+            first_member(&[7, 12, 13], 7, |_| Ok::<_, i32>(false)),
+            Ok(None)
+        );
+    }
 
     #[derive(Debug, PartialEq)]
     enum Event {

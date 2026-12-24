@@ -824,6 +824,43 @@ fn only_verified_progress_ends_an_ordinary_wait() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn darwin_process_list_and_record_boundaries() {
+    use policy::gh_process::group::darwin::{List, list_window, live_record};
+    let failed = list_window(0, 12);
+    let full = list_window(12, 12);
+    let ready = list_window(12, 24);
+    assert(failed matches List::Failed);
+    assert(full matches List::Retry);
+    assert(ready matches List::Records(3usize));
+    let gone = || -> (r: (Option<i32>, u8)) ensures r == (Some(3i32), 7u8),
+        { (Some(3), 7) };
+    let denied = || -> (r: (Option<i32>, u8)) ensures r == (None, 9u8),
+        { (None, 9) };
+    let absent = live_record(3, 4, 7, 7, 1, 5, 3, gone);
+    let error = live_record(0, 4, 7, 7, 1, 5, 3, denied);
+    let moved = live_record(4, 4, 8, 7, 1, 5, 3, denied);
+    let zombie = live_record(4, 4, 7, 7, 5, 5, 3, denied);
+    let live = live_record(4, 4, 7, 7, 1, 5, 3, denied);
+    assert(absent == Ok::<bool, u8>(false) && moved == absent && zombie == moved);
+    assert(error matches Err(9u8));
+    assert(live == Ok::<bool, u8>(true));
+}
+
+#[cfg(verus_keep_ghost)]
+fn darwin_preserves_the_first_live_member_or_error() {
+    use policy::gh_process::group::darwin::first_member;
+    let read = |p: i32| -> (r: Result<bool, u8>)
+        ensures r == if p == 11 { Ok(false) } else if p == 12 { Ok(true) } else { Err(4u8) },
+    { if p == 11 { Ok(false) } else if p == 12 { Ok(true) } else { Err(4) } };
+    let found = first_member(&[7i32, 11, 12, 13], 7, read);
+    let error = first_member(&[7i32, 13, 12], 7, read);
+    let empty = first_member(&[7i32, 11], 7, read);
+    assert(found == Ok::<Option<i32>, u8>(Some(12i32)));
+    assert(error matches Err(4u8));
+    assert(empty == Ok::<Option<i32>, u8>(None));
+}
+
+#[cfg(verus_keep_ghost)]
 fn kqueue_creation_and_registration_have_distinct_errors() {
     use policy::gh_process::group::kqueue::subscribe;
     let register = |fd: &u32, pid: i32| -> (r: Result<(), (Option<i32>, u8)>)
