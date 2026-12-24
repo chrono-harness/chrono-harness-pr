@@ -1551,6 +1551,26 @@ fn native_command_inputs_and_receipt_checkpoints() {
     assert(legacy == 0 && legacy_calls == 1);
 }
 
+fn launcher_rejects_incomplete_or_unknown_invocations_and_forwards_the_suffix() {
+    use checkout_launcher::dispatch;
+    let run = |kind: &u8, entry: &u8, major: &u8, rest: &[u8]| -> (code: u8)
+        ensures code == if *kind != 1 || *entry != 2 || *major != 3 { 99u8 }
+            else if rest.len() == 0 { 0u8 }
+            else if rest.len() == 2 && rest@[0] == 4 && rest@[1] == 5 { 37u8 }
+            else { 98u8 },
+    {
+        if *kind != 1 || *entry != 2 || *major != 3 { 99 }
+        else if rest.is_empty() { 0 }
+        else if rest.len() == 2 && rest[0] == 4 && rest[1] == 5 { 37 }
+        else { 98 }
+    };
+    let short = dispatch(&[1u8, 2], true, false, run);
+    let invalid = dispatch(&[1u8, 2, 3], false, false, run);
+    let public = dispatch(&[1u8, 2, 3], false, true, run);
+    let native = dispatch(&[1u8, 2, 3, 4, 5], true, false, run);
+    assert(short == 2 && invalid == 2 && public == 0 && native == 37);
+}
+
 fn native_check_modes_and_first_failure_are_preserved() {
     use self::check_command::{Entry, Progress, Step};
     let launcher = checkout_launcher::supported(true, false);
