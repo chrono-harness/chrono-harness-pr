@@ -36,7 +36,11 @@ mod publication;
 #[path = "lib.rs"]
 pub(crate) mod client;
 #[cfg(not(verus_keep_ghost))]
+use crate::{GithubFailure, github_failure};
+#[cfg(not(verus_keep_ghost))]
 pub use crate::{record_pr_observation, snapshot::pull_request_merged};
+#[cfg(verus_keep_ghost)]
+use client::{GithubFailure, github_failure};
 #[cfg(verus_keep_ghost)]
 pub use client::{record_pr_observation, snapshot::pull_request_merged};
 
@@ -1491,6 +1495,137 @@ fn has_prefix_at(bytes: &[u8], offset: usize, prefix: &[u8]) -> (matches: bool)
     }
     assert(bytes@.subrange(offset as int, offset + prefix@.len()) =~= prefix@);
     true
+}
+
+// Match only the caller's lowercased error metadata. HTTP codes need
+// ASCII token boundaries. A bare diagnosis must occupy the entire line.
+pub(crate) enum Marker { Text, Http, Line }
+
+pub open spec fn ascii_word(b: u8) -> bool {
+    48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122
+}
+
+fn word_byte(b: u8) -> (yes: bool)
+    ensures yes == ascii_word(b),
+{
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub(crate) closed spec fn marker_at(s: Seq<u8>, i: int, token: Seq<u8>, mode: Marker) -> bool {
+    let end = i + token.len();
+    prefix_at(s, i, token) && match mode {
+        Marker::Text => true,
+        Marker::Http => (i == 0 || !ascii_word(s[i-1])) && (end == s.len() || !ascii_word(s[end])),
+        Marker::Line => (i == 0 || s[i-1] == 10) && (end == s.len() || s[end] == 10
+            || (end+1 < s.len() && s[end] == 13 && s[end+1] == 10)),
+    }
+}
+
+pub(crate) closed spec fn marker(s: Seq<u8>, token: Seq<u8>, mode: Marker) -> bool {
+    exists|i: int| 0 <= i < s.len() && #[trigger] marker_at(s, i, token, mode)
+}
+
+pub(crate) fn has_marker(s: &[u8], token: &str, mode: Marker) -> (found: bool)
+    ensures found == marker(s@, token.spec_bytes(), mode),
+{
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    while i < s.len()
+        invariant
+            i <= s.len(),
+            bytes@ == token.spec_bytes(),
+            forall|j:int| 0 <= j < i ==> !(#[trigger] marker_at(s@, j, bytes@, mode)),
+        decreases s.len() - i,
+    {
+        if has_prefix_at(s, i, bytes) {
+            let end = i + bytes.len();
+            let accepted = match mode {
+                Marker::Text => true,
+                Marker::Http => (i == 0 || !word_byte(s[i-1])) && (end == s.len() || !word_byte(s[end])),
+                Marker::Line => (i == 0 || s[i-1] == 10) && (end == s.len() || s[end] == 10
+                    || (s[end] == 13 && end + 1 < s.len() && s[end+1] == 10)),
+            };
+            if accepted {
+                assert(marker_at(s@, i as int, bytes@, mode));
+                return true;
+            }
+        }
+        assert(!marker_at(s@, i as int, bytes@, mode));
+        i += 1;
+    }
+    false
+}
+
+pub closed spec fn http_marker(message: Seq<u8>, token: Seq<u8>) -> bool {
+    marker(message, token, Marker::Http)
+}
+
+/// The API status and any complete HTTP markers share one priority order.
+/// The CLI's exit 4 is a fallback only if no such status was present.
+pub open spec fn status_for(body: Seq<char>, message: Seq<u8>) -> Option<&'static str> {
+    if body == "429"@ || http_marker(message, "http 429".spec_bytes()) { Some("429") }
+    else if body == "401"@ || http_marker(message, "http 401".spec_bytes()) { Some("401") }
+    else if body == "403"@ || http_marker(message, "http 403".spec_bytes()) { Some("403") }
+    else { None }
+}
+
+pub(crate) fn github_status(body: &str, message: &[u8]) -> (status: Option<&'static str>)
+    ensures status == status_for(body@, message@),
+{
+    if same_text(body, "429") || has_marker(message, "http 429", Marker::Http) { Some("429") }
+    else if same_text(body, "401") || has_marker(message, "http 401", Marker::Http) { Some("401") }
+    else if same_text(body, "403") || has_marker(message, "http 403", Marker::Http) { Some("403") }
+    else { None }
+}
+
+pub(crate) fn diagnose_github(code: u32, body: &str, message: &[u8])
+    -> (out: (Option<&'static str>, GithubFailure))
+    ensures ({
+        let s = message@;
+        let status = out.0;
+        let limited = status == Some("429") || marker(s, "rate limit".spec_bytes(), Marker::Text)
+            || marker(s, "rate_limit".spec_bytes(), Marker::Text)
+            || marker(s, "rate-limit".spec_bytes(), Marker::Text)
+            || marker(s, "too many requests".spec_bytes(), Marker::Text)
+            || marker(s, "abuse detection".spec_bytes(), Marker::Text);
+        let auth = status == Some("401") || (status.is_none() && code == 4)
+            || marker(s, "bad credentials".spec_bytes(), Marker::Text)
+            || marker(s, "requires authentication".spec_bytes(), Marker::Text)
+            || marker(s, "unauthorized".spec_bytes(), Marker::Line);
+        let app = marker(s, "resource not accessible by integration".spec_bytes(), Marker::Text);
+        let denied = status == Some("403")
+            || marker(s, "resource not accessible by personal access token".spec_bytes(), Marker::Text)
+            || marker(s, "forbidden".spec_bytes(), Marker::Line)
+            || marker(s, "graphql: forbidden".spec_bytes(), Marker::Line)
+            || marker(s, "gh: forbidden".spec_bytes(), Marker::Line);
+        &&& status == status_for(body@, s)
+        &&& out.1 == (if limited { GithubFailure::RateLimit }
+            else if auth { GithubFailure::Authentication }
+            else if app { GithubFailure::Integration }
+            else if denied { GithubFailure::Permission }
+            else { GithubFailure::Other })
+    }),
+{
+    proof { reveal_strlit("429"); reveal_strlit("401"); reveal_strlit("403"); reveal_strlit(""); }
+    let status = github_status(body, message);
+    let digits = match status { Some(text) => text, None => "" };
+    let limited = same_text(digits, "429")
+        || has_marker(message, "rate limit", Marker::Text)
+        || has_marker(message, "rate_limit", Marker::Text)
+        || has_marker(message, "rate-limit", Marker::Text)
+        || has_marker(message, "too many requests", Marker::Text)
+        || has_marker(message, "abuse detection", Marker::Text);
+    let auth = same_text(digits, "401") || (status.is_none() && code == 4)
+        || has_marker(message, "bad credentials", Marker::Text)
+        || has_marker(message, "requires authentication", Marker::Text)
+        || has_marker(message, "unauthorized", Marker::Line);
+    let app = has_marker(message, "resource not accessible by integration", Marker::Text);
+    let denied = same_text(digits, "403")
+        || has_marker(message, "resource not accessible by personal access token", Marker::Text)
+        || has_marker(message, "forbidden", Marker::Line)
+        || has_marker(message, "graphql: forbidden", Marker::Line)
+        || has_marker(message, "gh: forbidden", Marker::Line);
+    (status, github_failure(limited, auth, app, denied))
 }
 
 /// Only the endpoint after the full configured repository identifies protection.

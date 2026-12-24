@@ -9,6 +9,26 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn error_status_and_permission_precedence(code: u32, body: &str, message: &[u8]) {
+    use super::policy::{diagnose_github, client::GithubFailure};
+    let (status, failure) = diagnose_github(code, body, message);
+    proof {
+        if body@ == "429"@ {
+            assert(status == Some("429") && failure == GithubFailure::RateLimit);
+        }
+        if body@ == "401"@ {
+            assert(failure == GithubFailure::RateLimit || failure == GithubFailure::Authentication);
+        }
+        if code == 4 && status.is_none() {
+            assert(failure == GithubFailure::RateLimit || failure == GithubFailure::Authentication);
+        }
+        if body@ == "403"@ {
+            assert(status.is_some() && failure != GithubFailure::Other);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn request_diagnostics_separate_repository_names_and_endpoints(
     repo: &[u8], endpoint: &str, query: &str,
 ) {
@@ -5828,6 +5848,107 @@ fn github_access_errors_preserve_the_failed_query_and_distinguish_rate_limits() 
             assert!(
                 !error.contains("permission") && !error.contains("authentication"),
                 "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn github_guidance_uses_only_error_metadata_and_complete_http_markers() {
+    let query = "gh api graphql (read PR and checks) for example/host.";
+    for (exit, stderr, stdout, expected) in [
+        (
+            1,
+            "",
+            r#"{"status":"403"}"#,
+            "HTTP 403. GitHub denied access.",
+        ),
+        (
+            4,
+            "",
+            r#"{"status":"403"}"#,
+            "HTTP 403. GitHub denied access.",
+        ),
+        (4, "unavailable", "", "GitHub authentication failed."),
+        (
+            1,
+            "HTTP 403",
+            r#"{"status":"401"}"#,
+            "HTTP 401. GitHub authentication failed.",
+        ),
+        (
+            1,
+            "HTTP 401",
+            r#"{"status":"429"}"#,
+            "HTTP 429. GitHub rate limit reached.",
+        ),
+        (1, "xHTTP 403", "", ""),
+        (1, "gh: forbidden\r\n", "", "GitHub denied access."),
+        (1, "not forbidden\n", "", ""),
+        (1, "unauthorized\r", "", ""),
+        (
+            1,
+            "forbidden\nHTTP 403 (rate-limit)",
+            "",
+            "HTTP 403. GitHub rate limit reached.",
+        ),
+        (
+            1,
+            "HTTP 403",
+            r#"{"message":"bad credentials"}"#,
+            "HTTP 403. GitHub authentication failed.",
+        ),
+        (1, "HTTP 403x", "", ""),
+        (
+            1,
+            "HTTP 4030; (HtTp 403)",
+            "",
+            "HTTP 403. GitHub denied access.",
+        ),
+        (
+            1,
+            "",
+            r#"{"status":403,"data":{"message":"forbidden"}}"#,
+            "",
+        ),
+        (
+            0,
+            "",
+            r#"{"errors":[{},{"type":"RATE_LIMITED"}]}"#,
+            "GitHub rate limit reached.",
+        ),
+        (
+            0,
+            "",
+            r#"{"errors":[{"message":"Unauthorized"}]}"#,
+            "GitHub authentication failed.",
+        ),
+    ] {
+        let host = Host::new(vec![json!({
+            "prefix":["api","graphql"],"stdin":"","stderr":stderr,"stdout":stdout,"exit":exit
+        })]);
+        let (code, result) = host.status();
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(host.calls().len(), 1);
+        let receipts = result["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["exit_code"], exit);
+        assert_eq!(receipts[0]["stdout_bytes"], json!(stdout.as_bytes()));
+        assert_eq!(receipts[0]["stderr_bytes"], json!(stderr.as_bytes()));
+        let error = result["error"].as_str().unwrap();
+        if expected.is_empty() {
+            assert_eq!(error, "GitHub command exited 1; see original receipt");
+        } else {
+            let prefix = if exit == 0 {
+                "GitHub returned GraphQL errors.".to_owned()
+            } else {
+                format!("GitHub command exited {exit}.")
+            };
+            assert!(
+                error.starts_with(&format!("{prefix} {query} {expected}")),
+                "{stderr} {stdout}: {error}"
             );
         }
     }
