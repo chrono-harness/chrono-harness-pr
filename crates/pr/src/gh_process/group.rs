@@ -10,6 +10,34 @@ fn live_in_group(same_group: bool, exited: bool) -> (live: bool)
     ensures live == (same_group && !exited),
 { same_group && !exited }
 
+/// The first round waits for the leader. Later rounds use the last observed
+/// member, even when a new observation returns the same numeric PID.
+pub(crate) fn wait_round<D: Copy, S, E, W, I>(
+    group: i32, member: Option<i32>, deadline: D, wait_exit: W, inventory: I,
+) -> (out: Result<Option<i32>, E>)
+    where W: FnOnce(i32, i32, D) -> Result<S, E>,
+          I: FnOnce(S, i32, D) -> Result<Option<i32>, E>,
+    requires
+        wait_exit.requires((member.unwrap_or(group), group, deadline)),
+        forall|exit: S| inventory.requires((exit, group, deadline)),
+    ensures
+        exists|pid: i32, waited: Result<S, E>|
+            #[trigger] wait_exit.ensures((pid, group, deadline), waited)
+            && pid == member.unwrap_or(group)
+            && match waited {
+                Err(e) => out == Err::<Option<i32>, E>(e),
+                Ok(exit) => inventory.ensures((exit, group, deadline), out),
+            },
+{
+    let pid = member.unwrap_or(group);
+    let waited = wait_exit(pid, group, deadline);
+    assert(wait_exit.ensures((pid, group, deadline), waited));
+    match waited {
+        Err(error) => Err(error),
+        Ok(exit) => inventory(exit, group, deadline),
+    }
+}
+
 fn group_membership(observed: i32, group: i32, missing: bool) -> (member: Option<bool>)
     ensures
         member.is_none() == (observed < 0 && !missing),
@@ -49,20 +77,32 @@ fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ba5d5fdca67d8d7594bd0ccae34b4d5738a5d46f40c057a43872da90f6e06699 Wait for kernel exit notifications and refresh the process inventory.
+// verus-boundary ac969c7af62a45dcf012827916c60cfbc6693e5803ddc51d5335060e84b12397 Supply the platform exit and inventory callbacks and the original deadline to wait_with.
 pub(super) fn wait(pid: u32, deadline: Instant) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     use self::{linux_live_member as live_member, linux_wait_exit as wait_exit};
     #[cfg(target_os = "macos")]
     use self::{macos_live_member as live_member, macos_wait_exit as wait_exit};
-    let group = pid as libc::pid_t;
-    wait_exit(group, group, deadline)?;
-    // New children may be forked while an existing member is finishing.
-    // Take another inventory only after the kernel reports that member's exit.
-    while let Some(member) = live_member(group, deadline)? {
-        wait_exit(member, group, deadline)?;
+    wait_with(pid as libc::pid_t, deadline, wait_exit, live_member)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 0dfeafad93211dcec9c18eb3bb7c504ac1885e971b5387f9cfb8d6d69b07e3f9 Repeat wait_round on the same deadline until the inventory has no live member or an observation fails.
+fn wait_with(
+    group: i32,
+    deadline: Instant,
+    mut wait_exit: impl FnMut(i32, i32, Instant) -> io::Result<()>,
+    mut inventory: impl FnMut(i32, Instant) -> io::Result<Option<i32>>,
+) -> io::Result<()> {
+    let mut member = None;
+    loop {
+        member = wait_round(group, member, deadline, &mut wait_exit, |(), group, end| {
+            inventory(group, end)
+        })?;
+        if member.is_none() {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -307,5 +347,89 @@ fn wait_pidfd(
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Instant, io, wait_with};
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Exit(i32, Result<(), i32>),
+        Inventory(Result<Option<i32>, i32>),
+    }
+
+    fn replay(events: &[Event], expected: Result<(), i32>) {
+        let deadline = Instant::now();
+        let script = RefCell::new(events.iter());
+        let result = wait_with(
+            7,
+            deadline,
+            |pid, group, end| {
+                assert_eq!((group, end), (7, deadline));
+                let Some(&Event::Exit(target, reply)) = script.borrow_mut().next() else {
+                    panic!("unexpected wait for {pid}");
+                };
+                assert_eq!(pid, target);
+                reply.map_err(io::Error::from_raw_os_error)
+            },
+            |group, end| {
+                assert_eq!((group, end), (7, deadline));
+                let Some(&Event::Inventory(reply)) = script.borrow_mut().next() else {
+                    panic!("unexpected inventory");
+                };
+                reply.map_err(io::Error::from_raw_os_error)
+            },
+        );
+        assert_eq!(result.map_err(|e| e.raw_os_error().unwrap()), expected);
+        assert_eq!(script.into_inner().len(), 0);
+    }
+
+    #[test]
+    fn refresh_after_each_exit_including_a_reused_pid() {
+        use Event::*;
+        replay(&[Exit(7, Ok(())), Inventory(Ok(None))], Ok(()));
+        replay(
+            &[
+                Exit(7, Ok(())),
+                Inventory(Ok(Some(11))),
+                Exit(11, Ok(())),
+                Inventory(Ok(Some(11))),
+                Exit(11, Ok(())),
+                Inventory(Ok(Some(23))),
+                Exit(23, Ok(())),
+                Inventory(Ok(None)),
+            ],
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn first_kernel_error_ends_the_observation() {
+        use Event::*;
+        replay(&[Exit(7, Err(libc::EPERM))], Err(libc::EPERM));
+        replay(
+            &[Exit(7, Ok(())), Inventory(Err(libc::EIO))],
+            Err(libc::EIO),
+        );
+        replay(
+            &[
+                Exit(7, Ok(())),
+                Inventory(Ok(Some(11))),
+                Exit(11, Err(libc::ETIMEDOUT)),
+            ],
+            Err(libc::ETIMEDOUT),
+        );
+        replay(
+            &[
+                Exit(7, Ok(())),
+                Inventory(Ok(Some(11))),
+                Exit(11, Ok(())),
+                Inventory(Err(libc::EINTR)),
+            ],
+            Err(libc::EINTR),
+        );
     }
 }
