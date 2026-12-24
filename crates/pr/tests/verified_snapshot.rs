@@ -216,6 +216,9 @@ mod checkout_launcher;
 mod command_mocks;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../../.github/release/native/src/bin/build-release.rs"]
+mod release_build;
+#[cfg(verus_keep_ghost)]
 #[path = "../../../.github/release/native/src/policy.rs"]
 mod release_command_policy;
 
@@ -1575,6 +1578,33 @@ fn native_command_inputs_and_receipt_checkpoints() {
     let legacy_calls = portable_receipt(true, 0, false, yes, no, no);
     assert(valid == 0 && sent == 1 && output == 1 && tail == 1 && calls == 1);
     assert(legacy == 0 && legacy_calls == 1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn build_launcher_forwards_the_prefix_and_only_recognizes_major_three() {
+    use release_build::{build, outcome};
+    let three: &[u8] = &[51u8];
+    let longer: &[u8] = &[51u8, 50u8];
+    let bytes = |s: &u8| -> (b: &[u8])
+        ensures b == if *s == 6 { three } else { longer },
+    { if *s == 6 { three } else { longer } };
+    let run = |args: &[u8], old: bool| -> (r: Result<i32, u8>)
+        ensures r == if args.len() != 5 { Err(if old { 7u8 } else { 8u8 }) }
+            else if args@[0] != 1 || args@[1] != 2 || args@[2] != 3
+                || args@[3] != 4 || args@[4] != 5 { Err(9u8) }
+            else { Ok(if old { 37i32 } else { 0i32 }) },
+    {
+        if args.len() != 5 { Err(if old { 7 } else { 8 }) }
+        else if args[0] != 1 || args[1] != 2 || args[2] != 3
+            || args[3] != 4 || args[4] != 5 { Err(9) }
+        else { Ok(if old { 37 } else { 0 }) }
+    };
+    let old = outcome(build(&[1u8,2,3,4,5,6], bytes, run));
+    let other = outcome(build(&[1u8,2,3,4,5,7], bytes, run));
+    let missing = outcome(build(&[], bytes, run));
+    let short = outcome(build(&[6u8], bytes, run));
+    assert(old == (37i32, None::<u8>) && other == (0i32, None::<u8>));
+    assert(missing == (2i32, Some(8u8)) && short == (2i32, Some(7u8)));
 }
 
 fn launcher_rejects_incomplete_or_unknown_invocations_and_forwards_the_suffix() {
