@@ -9,6 +9,43 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn request_diagnostics_separate_repository_names_and_endpoints(
+    repo: &[u8], endpoint: &str, query: &str,
+) {
+    use super::policy::request_identity;
+    use vstd::string::StringSliceAdditionalSpecFns;
+    let other = Some(("contributor", "branches"));
+    let rest = request_identity("api", endpoint, repo, "", false, other);
+    let head = request_identity("api", "graphql", repo, query, true, other);
+    let checks = request_identity("api", "graphql", repo, query, false, other);
+    proof {
+        let bytes = endpoint.spec_bytes();
+        let start = "repos/".spec_bytes().len() as int;
+        let end = start + repo@.len();
+        let stop = end + "/branches/".spec_bytes().len();
+        // Classify only the segment after the entire repository, even if its name is branches.
+        assert(rest.1.is_none());
+        if endpoint@ != "graphql"@ {
+            if bytes.len() >= stop && bytes.take(start) == "repos/".spec_bytes()
+                && bytes.subrange(start, end) == repo@
+                && bytes.subrange(end, stop) == "/branches/".spec_bytes() {
+                assert(rest.0@ == "gh api (read branch protection)"@);
+            } else {
+                assert(rest.0@ == "gh api (read PR merge state)"@);
+            }
+        }
+        let n = "query=mutation".spec_bytes().len() as int;
+        if query.spec_bytes().len() >= n && query.spec_bytes().take(n) == "query=mutation".spec_bytes() {
+            assert(head.0@ == "gh api graphql (enable auto-merge)"@ && head.1.is_none());
+            assert(checks.0@ == head.0@ && checks.1.is_none());
+        } else {
+            assert(head.0@ == "gh api graphql (read head branch)"@ && head.1 == other);
+            assert(checks.0@ == "gh api graphql (read PR and checks)"@ && checks.1.is_none());
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn option_names_and_negative_zero_are_not_prefix_matches() {
     use super::policy::client::offline_contract::{help_word, numeric, Numeric};
     let flags = help_word((false,false), "--profile");
@@ -5782,7 +5819,8 @@ fn github_access_errors_preserve_the_failed_query_and_distinguish_rate_limits() 
         } else {
             assert!(error.contains(diagnosis), "{error}");
             assert!(
-                error.contains("example/host") && error.contains("gh api graphql"),
+                error.contains("example/host")
+                    && error.contains("gh api graphql (read PR and checks)"),
                 "{error}"
             );
         }
@@ -5792,6 +5830,105 @@ fn github_access_errors_preserve_the_failed_query_and_distinguish_rate_limits() 
                 "{error}"
             );
         }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn denied_merge_reads_name_the_operation_even_for_branches_repositories() {
+    for repository in ["example/host", "example/branches", "branches/host"] {
+        let endpoint = format!("repos/{repository}/pulls/42");
+        let host = Host::new(vec![json!({
+            "prefix":["api",endpoint],"stdin":"","exit":1,
+            "stderr":"HTTP 403","stdout":"partial"
+        })]);
+        let (code, result) =
+            host.run(&["pr-merge-watch", "--pr", "42", "--repository", repository]);
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(host.calls(), [json!({"args":["api",endpoint],"stdin":""})]);
+        let receipts = result["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["exit_code"], 1);
+        assert_eq!(receipts[0]["stderr_bytes"], json!(b"HTTP 403"));
+        assert_eq!(receipts[0]["stdout_bytes"], json!(b"partial"));
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!(
+                "gh api (read PR merge state) for {repository}. HTTP 403."
+            )),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn denied_writes_and_run_queries_name_the_last_attempt_without_replay() {
+    let denied =
+        |prefix: [&str; 2]| json!({"prefix":prefix,"stdin":"","stderr":"HTTP 403","exit":1});
+    let existing = || list(json!([{"number":42}]));
+    let mut observed = pending();
+    observed["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+    let mut auto = open_args();
+    auto.push("--auto-merge");
+    let run = vec!["run-watch", "--run", "857"];
+    for (args, steps, operation) in [
+        (
+            open_args(),
+            vec![resolve(), denied(["pr", "list"])],
+            "gh pr list",
+        ),
+        (
+            auto.clone(),
+            vec![
+                resolve(),
+                existing(),
+                api(snapshot()),
+                denied(["pr", "merge"]),
+            ],
+            "gh pr merge --auto",
+        ),
+        (
+            auto,
+            vec![
+                resolve(),
+                existing(),
+                api(observed),
+                branch_protection(&["chrono / collection"]),
+                denied(["api", "graphql"]),
+            ],
+            "gh api graphql (enable auto-merge)",
+        ),
+        (
+            run.clone(),
+            vec![denied(["run", "view"])],
+            "gh run view (read Actions jobs)",
+        ),
+        (
+            run,
+            vec![run_view(&push_run()), denied(["run", "watch"])],
+            "gh run watch (read Actions progress)",
+        ),
+    ] {
+        let count = steps.len();
+        let host = Host::new(steps);
+        let (code, result) = host.run(&args);
+        assert_eq!(code, 2, "{operation}: {result}");
+        assert_eq!(result["outcome"], "unknown", "{operation}: {result}");
+        let calls = host.calls();
+        assert_eq!(calls.len(), count, "{operation}: {calls:?}");
+        if operation.contains("auto-merge") {
+            assert!(is_auto_merge_call(&calls[count - 1]));
+        }
+        let receipt = result["receipts"].as_array().unwrap().last().unwrap();
+        assert_eq!(receipt["exit_code"], 1);
+        assert_eq!(receipt["stderr_bytes"], json!(b"HTTP 403"));
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!("{operation} for example/host. HTTP 403.")),
+            "{error}"
+        );
     }
 }
 
@@ -5825,7 +5962,7 @@ fn protected_denial_reaches_the_caller_without_changing_the_machine_receipt() {
         "HTTP 403",
         "GitHub App",
         "example/host",
-        "branch",
+        "gh api (read branch protection) for example/host",
         "exited 1",
     ] {
         assert!(output.stderr.contains(detail), "{}", output.stderr);
@@ -5899,7 +6036,8 @@ fn graphql_denial_names_the_queried_fork_without_printing_remote_text() {
     assert_eq!(result["receipts"][0]["exit_code"], 0);
     let error = result["error"].as_str().unwrap();
     assert!(
-        error.contains("contributor/host") && error.contains("permission"),
+        error.contains("gh api graphql (read head branch) for contributor/host")
+            && error.contains("permission"),
         "{error}"
     );
     assert!(!error.contains("private response detail"));

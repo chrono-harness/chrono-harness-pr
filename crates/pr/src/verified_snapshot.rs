@@ -1493,6 +1493,73 @@ fn has_prefix_at(bytes: &[u8], offset: usize, prefix: &[u8]) -> (matches: bool)
     true
 }
 
+/// Only the endpoint after the full configured repository identifies protection.
+/// A repository or owner named "branches" is ordinary path data.
+pub open spec fn protection_route(path: Seq<u8>, repo: Seq<u8>) -> bool {
+    let root = "repos/".spec_bytes();
+    prefix_at(path, 0, root) && prefix_at(path, root.len() as int, repo)
+        && prefix_at(path, root.len() as int + repo.len(), "/branches/".spec_bytes())
+}
+
+fn is_protection(path: &[u8], repo: &[u8]) -> (yes: bool)
+    ensures yes == protection_route(path@, repo@),
+{
+    let root = "repos/".as_bytes();
+    if !has_prefix_at(path, 0, root) || !has_prefix_at(path, root.len(), repo) {
+        return false;
+    }
+    let _length = path.len();
+    assert(root@.len() + repo@.len() <= _length);
+    has_prefix_at(path, root.len() + repo.len(), "/branches/".as_bytes())
+}
+
+/// Generated gh calls carry a fork repository only on a GraphQL ref read.
+/// The adapter supplies the decoded fields and formats the selected label.
+pub(crate) fn request_identity<'a>(
+    command: &str, action: &str, repo: &[u8], query: &str, has_ref: bool,
+    fork: Option<(&'a str, &'a str)>,
+) -> (identity: (&'static str, Option<(&'a str, &'a str)>))
+    ensures ({
+        let graphql = command@ == "api"@ && action@ == "graphql"@;
+        let mutation = prefix_at(query.spec_bytes(), 0, "query=mutation".spec_bytes());
+        &&& identity.1 == (if graphql && !mutation && has_ref { fork } else { None })
+        &&& identity.0@ == (
+            if command@ == "pr"@ && action@ == "create"@ { "gh pr create"@ }
+            else if command@ == "pr"@ && action@ == "list"@ { "gh pr list"@ }
+            else if command@ == "pr"@ && action@ == "merge"@ { "gh pr merge --auto"@ }
+            else if command@ == "run"@ && action@ == "view"@ { "gh run view (read Actions jobs)"@ }
+            else if command@ == "run"@ && action@ == "watch"@ { "gh run watch (read Actions progress)"@ }
+            else if graphql && mutation { "gh api graphql (enable auto-merge)"@ }
+            else if graphql && has_ref { "gh api graphql (read head branch)"@ }
+            else if graphql { "gh api graphql (read PR and checks)"@ }
+            else if command@ == "api"@ && protection_route(action.spec_bytes(), repo@) {
+                "gh api (read branch protection)"@
+            } else { "gh api (read PR merge state)"@ }
+        )
+    }),
+{
+    if same_text(command, "pr") {
+        if same_text(action, "create") { return ("gh pr create", None); }
+        if same_text(action, "list") { return ("gh pr list", None); }
+        if same_text(action, "merge") { return ("gh pr merge --auto", None); }
+    } else if same_text(command, "run") {
+        if same_text(action, "view") { return ("gh run view (read Actions jobs)", None); }
+        if same_text(action, "watch") { return ("gh run watch (read Actions progress)", None); }
+    } else if same_text(command, "api") {
+        if same_text(action, "graphql") {
+            if has_prefix_at(query.as_bytes(), 0, "query=mutation".as_bytes()) {
+                return ("gh api graphql (enable auto-merge)", None);
+            }
+            if has_ref { return ("gh api graphql (read head branch)", fork); }
+            return ("gh api graphql (read PR and checks)", None);
+        }
+        if is_protection(action.as_bytes(), repo) {
+            return ("gh api (read branch protection)", None);
+        }
+    }
+    ("gh api (read PR merge state)", None)
+}
+
 pub open spec fn creation_number_spec(url: Seq<u8>, repository: Seq<u8>) -> Option<u64> {
     let host_end = GITHUB_URL@.len() as int;
     let repo_end = host_end + repository.len();

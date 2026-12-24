@@ -662,36 +662,21 @@ fn github_guidance(code: u32, stderr: &[u8], body: Option<&Value>) -> Option<Str
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bc6594c56325675a45385ddfa2ae588e8b79f38c8b392ea5b4aa1df009ec2679 Render the operation and repository from generated gh arguments.
+// verus-boundary 1ff053853c169d1a2abb839d61a43364128626f29c070bd5cbe1f727a243dcf8 Decode generated gh fields and render the label and optional fork selected by request_identity.
 fn github_request(argv: &[String], repository: &str) -> String {
-    let operation = match (argv[0].as_str(), argv[1].as_str()) {
-        ("pr", "create") => "gh pr create",
-        ("pr", "list") => "gh pr list",
-        ("pr", "merge") => "gh pr merge --auto",
-        ("run", "view") => "gh run view (read Actions jobs)",
-        ("run", "watch") => "gh run watch (read Actions progress)",
-        ("api", "graphql") => {
-            if argv
-                .get(3)
-                .is_some_and(|query| query.starts_with("query=mutation"))
-            {
-                "gh api graphql (enable auto-merge)"
-            } else if argv.iter().any(|arg| arg.starts_with("ref=")) {
-                // A fork's head can be in a different repository from the PR.
-                let owner = argv.iter().find_map(|arg| arg.strip_prefix("owner="));
-                let name = argv.iter().find_map(|arg| arg.strip_prefix("name="));
-                if let (Some(owner), Some(name)) = (owner, name) {
-                    return format!("gh api graphql (read head branch) for {owner}/{name}");
-                }
-                "gh api graphql (read head branch)"
-            } else {
-                "gh api graphql (read PR and checks)"
-            }
-        }
-        ("api", path) if path.contains("/branches/") => "gh api (read branch protection)",
-        _ => "gh api (read PR merge state)",
-    };
-    format!("{operation} for {repository}")
+    let field = |prefix: &str| argv.iter().find_map(|arg| arg.strip_prefix(prefix));
+    let (operation, fork) = verified_snapshot::request_identity(
+        &argv[0],
+        &argv[1],
+        repository.as_bytes(),
+        argv.get(3).map_or("", String::as_str),
+        field("ref=").is_some(),
+        field("owner=").zip(field("name=")),
+    );
+    match fork {
+        Some((owner, name)) => format!("{operation} for {owner}/{name}"),
+        None => format!("{operation} for {repository}"),
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
