@@ -89,6 +89,118 @@ fn retention_stages_once_and_cleans_up_after_competition_or_interruption() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_interruptions_observe_each_phase_and_remove_only_the_stage() {
+    use std::{cell::Cell, fs};
+    for stop in 1..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("policy");
+        let stage = dir.path().join("stage");
+        let reads = Cell::new(0);
+        let result = retention::setup(
+            &policy,
+            |_| {
+                fs::write(&stage, b"empty").unwrap();
+                Ok(stage.clone())
+            },
+            |src, dst| {
+                assert_eq!((stop, reads.get()), (3, 2));
+                fs::hard_link(src, dst).unwrap();
+                true
+            },
+            || {
+                let n = reads.get() + 1;
+                reads.set(n);
+                let bytes = fs::read(&stage).unwrap();
+                if n == 1 {
+                    assert_eq!(bytes, b"empty");
+                } else {
+                    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(data["keep_seconds"], 86400);
+                }
+                assert_eq!(policy.exists(), n >= 3);
+                n >= stop
+            },
+        );
+        assert_eq!(result, Err(1), "interrupted at observation {stop}");
+        assert_eq!(reads.get(), if stop == 3 { 4 } else { stop });
+        assert!(!stage.exists());
+        assert_eq!(policy.is_file(), stop == 3);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_stage_and_write_errors_stop_before_publication() {
+    use std::{cell::Cell, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy");
+    let stage = dir.path().join("stage");
+    let refused = retention::setup(&policy, |_| Err(37), |_, _| panic!(), || panic!());
+    assert_eq!(refused, Err(37));
+    let reads = Cell::new(0);
+    let failed = retention::setup(
+        &policy,
+        |_| {
+            symlink(dir.path().join("missing/target"), &stage).unwrap();
+            Ok(stage.clone())
+        },
+        |_, _| panic!("published despite write error"),
+        || {
+            reads.set(reads.get() + 1);
+            false
+        },
+    );
+    assert_eq!(failed, Err(1));
+    assert_eq!(reads.get(), 1);
+    assert_eq!(
+        stage.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(!policy.exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_competing_paths_and_cleanup_errors_preserve_the_install_result() {
+    use std::{fs, os::unix::fs::symlink};
+    for regular in [true, false] {
+        for replaced in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let policy = dir.path().join("policy");
+            let winner = dir.path().join("winner");
+            let stage = dir.path().join("stage");
+            let result = retention::setup(
+                &policy,
+                |_| Ok(stage.clone()),
+                |src, dst| {
+                    if regular {
+                        fs::write(&winner, b"custom").unwrap();
+                    } else {
+                        fs::create_dir(&winner).unwrap();
+                    }
+                    symlink(&winner, dst).unwrap();
+                    fs::remove_file(src).unwrap();
+                    if replaced {
+                        fs::create_dir(src).unwrap();
+                    }
+                    false
+                },
+                || false,
+            );
+            assert_eq!(result, if regular { Ok(()) } else { Err(1) });
+            assert_eq!(fs::read_link(&policy).unwrap(), winner);
+            if regular {
+                assert_eq!(fs::read(&winner).unwrap(), b"custom");
+            } else {
+                assert!(winner.is_dir());
+            }
+            assert_eq!(stage.is_dir(), replaced);
+        }
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 #[path = "../src/development_check.rs"]
 mod check_command;
@@ -150,6 +262,38 @@ use vstd::vpanic as panic;
 mod publication;
 
 verus! {
+
+#[cfg(verus_keep_ghost)]
+fn retention_stops_at_each_barrier_and_preserves_the_primary_result() {
+    use retention::{staged, finish};
+    let written = || -> (r:Option<bool>) ensures r == Some(false), { Some(false) };
+    let failed = || -> (r:Option<bool>) ensures r == None::<bool>, { None };
+    let halted = || -> (r:Option<bool>) ensures r == Some(true), { Some(true) };
+    let linked = || -> (r:(bool,bool,bool)) ensures r == (true,false,false), { (true,false,false) };
+    let raced = || -> (r:(bool,bool,bool)) ensures r == (false,true,false), { (false,true,false) };
+    let refused = || -> (r:(bool,bool,bool)) ensures r == (false,false,false), { (false,false,false) };
+    let late = || -> (r:(bool,bool,bool)) ensures r == (true,false,true), { (true,false,true) };
+    let stop = || -> (r:bool) ensures r, { true };
+    let run = || -> (r:bool) ensures !r, { false };
+    let before = staged(true, written, linked, run);
+    let error = staged(false, failed, linked, run);
+    let after_write = staged(false, halted, linked, run);
+    let after_link = staged(false, written, late, stop);
+    assert(before == (Err::<(),u8>(1), false));
+    assert(error == before && after_write == before && after_link == before);
+    let installed = staged(false, written, linked, run);
+    let winner = staged(false, written, raced, run);
+    assert(installed == (Ok::<(),u8>(()), false) && winner == installed);
+    let report = staged(false, written, refused, run);
+    let quiet = staged(false, written, refused, stop);
+    assert(report == (Err::<(),u8>(1), true) && quiet == before);
+    let missing = finish(report.0, Err((true, 8u8)));
+    let retained = finish(installed.0, Err((false, 9u8)));
+    let both = finish(after_link.0, Err((false, 8u8)));
+    assert(missing == (Err::<(),u8>(1), None::<u8>));
+    assert(retained == (Ok::<(),u8>(()), Some(9u8)));
+    assert(both == (Err::<(),u8>(1), Some(8u8)));
+}
 
 #[cfg(verus_keep_ghost)]
 fn a_later_successful_wait_cannot_erase_a_refused_cancellation() {

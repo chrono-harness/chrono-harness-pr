@@ -31,6 +31,64 @@ fn published(linked: bool, regular: bool, interrupted: bool) -> bool {
     !interrupted && (linked || regular)
 }
 
+/// A successful write includes the next stop observation. Publication observes
+/// the link, any regular race winner, then the stop flag, in that order.
+/// Only a rejected publication rechecks the flag for the diagnostic.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires write.requires(()), publish.requires(()), stopped.requires(()),
+    ensures if before { out == (Err::<(),u8>(1), false) }
+        else { exists|w:Option<bool>| #[trigger] write.ensures((), w)
+            && if w != Some(false) { out == (Err::<(),u8>(1), false) }
+            else { exists|p:(bool,bool,bool)| #[trigger] publish.ensures((), p)
+                && if !p.2 && (p.0 || p.1) { out == (Ok::<(),u8>(()), false) }
+                else { out.0 == Err::<(),u8>(1) && stopped.ensures((), !out.1) }
+            }
+        },
+))]
+pub(crate) fn staged<W, P, S>(
+    before: bool,
+    write: W,
+    publish: P,
+    stopped: S,
+) -> (Result<(), u8>, bool)
+where
+    W: FnOnce() -> Option<bool>,
+    P: FnOnce() -> (bool, bool, bool),
+    S: FnOnce() -> bool,
+{
+    if before {
+        return (Err(1), false);
+    }
+    if !matches!(write(), Some(false)) {
+        return (Err(1), false);
+    }
+    let (linked, regular, interrupted) = publish();
+    if published(linked, regular, interrupted) {
+        (Ok(()), false)
+    } else {
+        (Err(1), !stopped())
+    }
+}
+
+/// Cleanup never changes the installation status. Only a missing stage is silent on error.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.0 == result,
+        out.1 == match cleanup {
+            Err((false, e)) => Some(e),
+            _ => None,
+        },
+))]
+pub(crate) fn finish<E>(
+    result: Result<(), u8>,
+    cleanup: Result<(), (bool, E)>,
+) -> (Result<(), u8>, Option<E>) {
+    let diagnostic = match cleanup {
+        Err((missing, e)) if !missing => Some(e),
+        _ => None,
+    };
+    (result, diagnostic)
+}
+
 #[cfg(not(verus_keep_ghost))]
 use std::{
     fs,
@@ -68,7 +126,7 @@ const DEFAULT: &[u8] = br#"{
 "#;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ca15fa5e7489f700baa9edcec4f789eddb19c89b99135d3aa380d4c613826ce7 Apply initial and published to filesystem metadata and link results.
+// verus-boundary 5b4e55741f14975457386ce00da8b9c8b4217b4c5fa7295f7462c4965a78a6d9 Observe filesystem and interruption results for initial, staged and finish.
 pub fn setup(
     policy: &Path,
     stage: impl FnOnce(&Path) -> Result<PathBuf, u8>,
@@ -89,31 +147,29 @@ pub fn setup(
         Action::Stage => {}
     }
     let tmp = stage(policy.parent().unwrap())?;
-    let result = (|| {
-        if interrupted() {
-            return Err(1);
-        }
-        fs::write(&tmp, DEFAULT).map_err(|e| {
-            eprintln!("{}: {e}", tmp.display());
-            1u8
-        })?;
-        if interrupted() {
-            return Err(1);
-        }
-        let linked = publish(&tmp, policy);
-        // Match the original post-race -f check, distinct from initial link rejection.
-        if !published(linked, !linked && policy.is_file(), interrupted()) {
-            if !interrupted() {
-                eprintln!("cannot install {}", policy.display());
+    let (result, report) = staged(
+        interrupted(),
+        || match fs::write(&tmp, DEFAULT) {
+            Ok(()) => Some(interrupted()),
+            Err(e) => {
+                eprintln!("{}: {e}", tmp.display());
+                None
             }
-            return Err(1);
-        }
-        Ok(())
-    })();
-    if let Err(e) = fs::remove_file(&tmp) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("{}: {e}", tmp.display());
-        }
+        },
+        || {
+            let linked = publish(&tmp, policy);
+            // Match the original post-race -f check, distinct from initial link rejection.
+            (linked, !linked && policy.is_file(), interrupted())
+        },
+        &interrupted,
+    );
+    if report {
+        eprintln!("cannot install {}", policy.display());
+    }
+    let cleanup = fs::remove_file(&tmp).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e));
+    let (result, diagnostic) = finish(result, cleanup);
+    if let Some(e) = diagnostic {
+        eprintln!("{}: {e}", tmp.display());
     }
     result
 }
