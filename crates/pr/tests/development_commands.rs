@@ -24,6 +24,40 @@ mod launcher {
 #[cfg(not(verus_keep_ghost))]
 #[path = "../../../.chrono-harness/setup_check_retention.rs"]
 mod retention;
+
+// Substitute the linked builder at its call boundary. No release binary or cargo runs.
+#[cfg(not(verus_keep_ghost))]
+extern crate self as chrono_host_release;
+#[cfg(not(verus_keep_ghost))]
+mod verified_recipe {
+    pub mod template_build {
+        pub mod host {
+            use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+
+            pub fn run_script_for_bash(args: &[OsString], bash3: bool) -> Result<i32, String> {
+                let raw: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
+                println!("{}", serde_json::json!([raw, bash3]));
+                if args.len() != 5 {
+                    return Err("fixture expects five build arguments".into());
+                }
+                if args[4] == "error" {
+                    return Err("fixture rejected destination".into());
+                }
+                Ok(if args[4] == "failed" {
+                    126
+                } else if bash3 {
+                    37
+                } else {
+                    0
+                })
+            }
+        }
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+#[path = "../../../.github/release/native/src/bin/build-release.rs"]
+mod release_build;
+
 #[cfg(not(verus_keep_ghost))]
 mod cases {
     use std::{
@@ -572,7 +606,55 @@ mod cases {
         }
     }
 
+    fn build_entry() {
+        let fields: [&[u8]; 5] = [
+            b"./build-release.sh",
+            b"crates/pr/Cargo.toml",
+            b"chrono-pr",
+            b"darwin-arm64",
+            b"out \xff3",
+        ];
+        let check = |input: &[&[u8]], forwarded: &[&[u8]], bash3: bool, code: i32| {
+            let out = Command::new(env::current_exe().unwrap())
+                .arg0("release-builder")
+                .args(input.iter().map(|s| OsStr::from_bytes(s)))
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code), "{input:?} {out:?}");
+            let call = serde_json::json!([forwarded, bash3]);
+            assert_eq!(out.stdout, format!("{call}\n").as_bytes(), "{input:?}");
+            let diagnostic = if forwarded.last() == Some(&b"error".as_slice()) {
+                "fixture rejected destination\n"
+            } else if code == 2 {
+                "fixture expects five build arguments\n"
+            } else {
+                ""
+            };
+            assert_eq!(out.stderr, diagnostic.as_bytes());
+        };
+        let mut args = fields.to_vec();
+        args.push(b"3");
+        check(&args, &fields, true, 37);
+        for other in [b"5".as_slice(), b"03", b"3.2", b"", b"\xff"] {
+            args[5] = other;
+            check(&args, &fields, false, 0);
+        }
+        args[4] = b"failed";
+        check(&args, &args[..5], false, 126);
+        args[4] = b"error";
+        check(&args, &args[..5], false, 2);
+        check(&[], &[], false, 2);
+        check(&[b"3"], &[], true, 2);
+        check(&fields, &fields[..4], false, 2);
+        args.push(b"3");
+        check(&args, &args[..6], true, 2);
+    }
+
     pub fn run() -> ExitCode {
+        if env::args_os().next().as_deref() == Some(OsStr::new("release-builder")) {
+            super::release_build::main();
+            unreachable!();
+        }
         if env::args_os().next().as_deref() == Some(OsStr::new("retention-setup")) {
             return super::retention::main();
         }
@@ -606,6 +688,7 @@ mod cases {
             fs::write(suite.join(input), input).unwrap();
         }
         expect(root);
+        build_entry();
         install("", None, 0, true);
         install("missing", None, 127, false);
         install("denied", None, 126, false);
