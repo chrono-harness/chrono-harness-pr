@@ -17,6 +17,45 @@ pub fn public_mode(count: usize, native: bool, linux: bool) -> (out: Entry)
     else if count == 1 && (native || linux) { Entry::Scratch } else { Entry::Usage }
 }
 
+/// A native worker bypasses public dispatch. The caller supplies exact OS comparisons.
+pub(crate) fn route(worker: bool, major: &[u8], count: usize, native: bool, linux: bool)
+    -> (out: (bool, Option<Entry>))
+    ensures
+        out.0 == (major.len() == 1 && major@[0] == 51u8),
+        (out.1 is None) == worker,
+        !worker ==> (out.1 == Some(Entry::Local)) == (count == 0),
+        !worker ==> (out.1 == Some(Entry::Scratch)) == (count == 1 && (native || linux)),
+        !worker ==> (out.1 == Some(Entry::Usage)) == (count > 1 || (count == 1 && !native && !linux)),
+{
+    let legacy = major.len() == 1 && major[0] == b'3';
+    if worker { return (legacy, None); }
+    (legacy, Some(public_mode(count, native, linux)))
+}
+
+/// Do not consult PATH on installer failure, or invoke the checker without PATH.
+pub(crate) fn after_install<T, P: FnOnce() -> Option<T>, C: FnOnce(T) -> u8>(
+    installed: u8, path: P, check: C,
+) -> (result: Result<u8, u8>)
+    requires path.requires(()), forall|p: T| check.requires((p,)),
+    ensures if installed != 0 { result == Ok::<u8,u8>(installed) }
+        else { exists|observed: Option<T>| #[trigger] path.ensures((), observed)
+            && match observed {
+                None => result == Err::<u8,u8>(1),
+                Some(p) => result is Ok && check.ensures((p,), result->Ok_0),
+            }
+        },
+{
+    if installed != 0 { return Ok(installed); }
+    let Some(p) = path() else { return Err(1); };
+    Ok(check(p))
+}
+
+pub(crate) fn check_source<T>(value: Option<T>, empty: bool, local: T) -> (source: T)
+    ensures source == if value is Some && !empty { value->Some_0 } else { local },
+{
+    match value { Some(v) if !empty => v, _ => local }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step { Metadata, Graph, Format, Build, Product, Portable, Test, Select, Sources, Linux, Done }
 

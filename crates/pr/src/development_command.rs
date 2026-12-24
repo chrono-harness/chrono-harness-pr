@@ -97,15 +97,17 @@ pub use self::system::run;
 mod system {
     use super::{Diagnostic, child_environment, child_status, command_failure, portable_receipt};
     use crate::development_check::{
-        Entry, Missing, Progress, Step, after, checked_output, exit_status, first, native_inputs,
-        public_mode,
+        Entry, Missing, Progress, Step, after, after_install, check_source, checked_output,
+        exit_status, first, native_inputs, route,
     };
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    #[cfg(not(test))]
+    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
 
@@ -144,13 +146,12 @@ mod system {
         }
         OsString::from_vec(b)
     }
-    // verus-boundary cdd6a75ad323273dd3091a048de6743d575d560e32b61c9f52520f131af86782 Render the OS error text used by the shell interface.
+    // verus-boundary 33c04b56fa770e621fbc21afad5d2fe34870ff36eb052d9f7a035a9613fca4a9 Render the OS error and truncate at the verified first marker.
     fn reason(e: &io::Error) -> String {
-        e.to_string()
-            .split(" (os error ")
-            .next()
-            .unwrap_or("")
-            .to_owned()
+        let mut text = e.to_string();
+        // A match begins with ASCII space, always a UTF-8 boundary.
+        text.truncate(crate::verified_snapshot::reason_end(text.as_bytes()));
+        text
     }
     struct Site<'a> {
         entry: &'a OsStr,
@@ -194,16 +195,23 @@ mod system {
                 code,
             )
         }
-        // verus-boundary 7ef23f4828c11e9c6ee9e80aac921a78ee9760b4478de261b28817dbf9bce86c Spawn a native command and read its exit status.
+        // verus-boundary 421a7ead295eeba3913af2b8a4f9bd85834b0c269dd3e9104147a0c03df2b5c1 Spawn a native command and read its exit status.
         fn run(&self, line: usize, c: &mut Command) -> u8 {
-            match c.status() {
+            #[cfg(not(test))]
+            let result = c.status();
+            #[cfg(test)]
+            let result = tests::install(c);
+            match result {
                 Ok(s) => status(s),
                 Err(e) => self.error(line, c.get_program(), e, false),
             }
         }
-        // verus-boundary 736d260ff86b0c7d5555420eeb839770ae6b766f2eca843574fa83a7b86e8563 Replace the process image or report the exec error.
+        // verus-boundary 1f870836db2d923fa7f0b1ee0a4f7d555d26016b607bba0958a8838bbafd73c3 Replace the process image or report the exec error.
         fn exec(&self, line: usize, c: &mut Command) -> u8 {
+            #[cfg(not(test))]
             let e = c.exec();
+            #[cfg(test)]
+            let e = tests::check(c);
             self.error(line, c.get_program(), e, true)
         }
         // verus-boundary 2ed311582ee100a255aef3e5b35215f43cc2173cadccc53724d720e1a6ea4576 Create or open the requested file descriptor.
@@ -224,52 +232,58 @@ mod system {
         }
     }
 
-    // verus-boundary b895fa89885d51388f27a7fb098301a0bb6fab42d1dde5afac470d92a2c8e25a Decode shell argv for public_mode and dispatch the selected executable.
+    // verus-boundary a7ccdf170c492aa370728587ae000a00289a1a2b4ec69dbdfc3abf5f15cfeea3 Project OS arguments and environment for route, after_install and check_source.
     pub fn run(kind: &OsStr, entry: &OsStr, major: &OsStr, args: &[OsString]) -> u8 {
-        let site = Site {
-            entry,
-            legacy: major == "3",
-        };
-        if kind == "native" {
-            return native(&site, args);
-        }
-        let native = args.first().is_some_and(|s| s == "--native");
-        let linux = args.first().is_some_and(|s| s == "--linux-process-group");
-        match public_mode(args.len(), native, linux) {
-            Entry::Usage => {
+        let (legacy, mode) = route(
+            kind == "native",
+            major.as_bytes(),
+            args.len(),
+            args.first().is_some_and(|s| s == "--native"),
+            args.first().is_some_and(|s| s == "--linux-process-group"),
+        );
+        let site = Site { entry, legacy };
+        match mode {
+            None => native(&site, args),
+            Some(Entry::Usage) => {
                 eprintln!("usage: ./check.sh [--native|--linux-process-group]");
                 2
             }
-            Entry::Scratch => site.exec(
+            Some(Entry::Scratch) => site.exec(
                 12,
                 Command::new("chrono-host-bootstrap")
                     .args(["native-scratch", "run", "/bin/bash", NATIVE_SCRIPT])
                     .arg(&args[0]),
             ),
-            Entry::Local => {
+            Some(Entry::Local) => {
                 let rc = site.run(
                     5,
                     Command::new("/bin/sh").arg(".chrono-harness/ci/install.sh"),
                 );
-                if rc != 0 {
-                    return rc;
-                }
-                let mut path = env::var_os("PWD").unwrap_or_default();
-                path.push("/.chrono-harness/bin:");
-                match env::var_os("PATH") {
-                    Some(old) => path.push(old),
-                    None => return site.fail(6, "PATH: unbound variable", 1),
-                }
-                let source = env::var_os("CHRONO_CHECK_SOURCE")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "local".into());
-                site.exec(
-                    8,
-                    Command::new(".chrono-harness/bin/chrono-harness")
-                        .arg("check")
-                        .env("PATH", path)
-                        .env("CHRONO_CHECK_SOURCE", source),
+                after_install(
+                    rc,
+                    || {
+                        let mut path = env::var_os("PWD").unwrap_or_default();
+                        path.push("/.chrono-harness/bin:");
+                        path.push(env::var_os("PATH")?);
+                        Some(path)
+                    },
+                    |path| {
+                        let value = env::var_os("CHRONO_CHECK_SOURCE");
+                        let source = check_source(
+                            value.as_deref(),
+                            value.as_ref().is_some_and(|s| s.is_empty()),
+                            OsStr::new("local"),
+                        );
+                        site.exec(
+                            8,
+                            Command::new(".chrono-harness/bin/chrono-harness")
+                                .arg("check")
+                                .env("PATH", path)
+                                .env("CHRONO_CHECK_SOURCE", source),
+                        )
+                    },
                 )
+                .unwrap_or_else(|code| site.fail(6, "PATH: unbound variable", code))
             }
         }
     }
@@ -556,5 +570,155 @@ mod system {
             }
         }
         0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn first_os_marker_delimits_the_reason() {
+            for (message, expected) in [
+                ("", ""),
+                ("plain", "plain"),
+                ("é\0雪 (os error 1) (os error 2)", "é\0雪"),
+                (" (os error ", ""),
+                (" (os error  (os error x", ""),
+                ("雪 (os error ", "雪"),
+                ("x (os error", "x (os error"),
+                ("x (OS error 1)", "x (OS error 1)"),
+                ("🦀\0尾", "🦀\0尾"),
+            ] {
+                assert_eq!(reason(&io::Error::other(message)), expected, "{message:?}");
+            }
+        }
+
+        pub(super) fn install(cmd: &Command) -> io::Result<ExitStatus> {
+            assert_eq!(cmd.get_current_dir(), None);
+            assert_eq!(cmd.get_program(), "/bin/sh");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [".chrono-harness/ci/install.sh"]
+            );
+            assert_eq!(cmd.get_envs().count(), 0);
+            println!("installer");
+            if env::var("CASE").unwrap() == "error" {
+                return Err(io::Error::other("雪\0detail (os error 2) (os error 3)"));
+            }
+            let code = if env::var("CASE").unwrap() == "stop" {
+                37
+            } else {
+                0
+            };
+            Ok(ExitStatus::from_raw(code << 8))
+        }
+
+        pub(super) fn check(cmd: &Command) -> io::Error {
+            assert_eq!(cmd.get_current_dir(), None);
+            assert_eq!(cmd.get_program(), ".chrono-harness/bin/chrono-harness");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["check"]);
+            let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(vars.len(), 2);
+            let (path, source) = match env::var("CASE").unwrap().as_str() {
+                "raw" => (
+                    b"p\xff/.chrono-harness/bin:o\xfe".as_slice(),
+                    b"s\xff".as_slice(),
+                ),
+                "empty" => (b"/.chrono-harness/bin:".as_slice(), b"local".as_slice()),
+                _ => (b"p/.chrono-harness/bin:old".as_slice(), b"local".as_slice()),
+            };
+            assert_eq!(vars[OsStr::new("PATH")].unwrap().as_bytes(), path);
+            assert_eq!(
+                vars[OsStr::new("CHRONO_CHECK_SOURCE")].unwrap().as_bytes(),
+                source
+            );
+            println!("checker");
+            match env::var("CASE").unwrap().as_str() {
+                "success" => std::process::exit(0),
+                "failed-check" => std::process::exit(42),
+                _ => io::Error::from_raw_os_error(libc::ENOENT),
+            }
+        }
+
+        #[test]
+        fn public_local_first_failure() {
+            if let Ok(major) = env::var("PR_TEST_LOCAL_MAJOR") {
+                let code = run(
+                    OsStr::new("public"),
+                    OsStr::new("driver"),
+                    OsStr::new(&major),
+                    &[],
+                );
+                std::process::exit(i32::from(code));
+            }
+            let root = tempfile::tempdir().unwrap();
+            let missing = format!(
+                "driver: line 8: {}/.chrono-harness/bin/chrono-harness: No such file or directory\n",
+                root.path().canonicalize().unwrap().display()
+            );
+            for (case, major, code, stderr, checked) in [
+                ("stop", "5", 37, "", false),
+                (
+                    "error",
+                    "3",
+                    126,
+                    "driver: line 5: /bin/sh: 雪\0detail\n",
+                    false,
+                ),
+                (
+                    "no-path",
+                    "3",
+                    1,
+                    "driver: line 6: PATH: unbound variable\n",
+                    false,
+                ),
+                ("default", "5", 127, missing.as_str(), true),
+                ("empty", "3", 1, missing.as_str(), true),
+                ("raw", "03", 127, missing.as_str(), true),
+                ("success", "3", 0, "", true),
+                ("failed-check", "5", 42, "", true),
+            ] {
+                let mut cmd = Command::new(env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "development_command::system::tests::public_local_first_failure",
+                    "--nocapture",
+                ])
+                .current_dir(root.path())
+                .env_clear()
+                .env("PR_TEST_LOCAL_MAJOR", major)
+                .env("CASE", case);
+                match case {
+                    "default" | "success" | "failed-check" => {
+                        cmd.env("PWD", "p").env("PATH", "old");
+                    }
+                    "empty" => {
+                        cmd.env("PATH", "").env("CHRONO_CHECK_SOURCE", "");
+                    }
+                    "raw" => {
+                        cmd.env("PWD", OsStr::from_bytes(b"p\xff"))
+                            .env("PATH", OsStr::from_bytes(b"o\xfe"))
+                            .env("CHRONO_CHECK_SOURCE", OsStr::from_bytes(b"s\xff"));
+                    }
+                    _ => {}
+                }
+                let out = cmd.output().unwrap();
+                assert_eq!(out.status.code(), Some(code), "{case}: {out:?}");
+                assert_eq!(out.stderr, stderr.as_bytes(), "{case}");
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                if checked {
+                    assert!(
+                        stdout.ends_with("installer\nchecker\n"),
+                        "{case}: {stdout:?}"
+                    );
+                }
+                assert_eq!(stdout.matches("installer").count(), 1, "{case}");
+                assert_eq!(
+                    stdout.matches("checker").count(),
+                    usize::from(checked),
+                    "{case}"
+                );
+            }
+        }
     }
 }

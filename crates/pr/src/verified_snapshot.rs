@@ -1498,6 +1498,30 @@ fn has_prefix_at(bytes: &[u8], offset: usize, prefix: &[u8]) -> (matches: bool)
     true
 }
 
+/// The shell diagnostic stops at the first OS suffix, irrespective of its payload.
+pub(crate) fn reason_end(text: &[u8]) -> (end: usize)
+    ensures
+        end <= text.len(),
+        end < text.len() ==> prefix_at(text@, end as int, " (os error ".spec_bytes()),
+        forall|i: int| 0 <= i < end ==> !(#[trigger] prefix_at(text@, i, " (os error ".spec_bytes())),
+{
+    let marker = " (os error ".as_bytes();
+    let mut i = 0;
+    while i < text.len()
+        invariant
+            i <= text.len(),
+            marker@ == " (os error ".spec_bytes(),
+            forall|j: int| 0 <= j < i ==> !(#[trigger] prefix_at(text@, j, marker@)),
+        decreases text.len() - i,
+    {
+        if has_prefix_at(text, i, marker) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
 // Match only the caller's lowercased error metadata. HTTP codes need
 // ASCII token boundaries. A bare diagnosis must occupy the entire line.
 pub(crate) enum Marker { Text, Http, Line }
