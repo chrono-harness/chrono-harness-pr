@@ -33,7 +33,9 @@ mod cases {
             program,
             args,
             env::var("CARGO_NET_OFFLINE").ok(),
-            env::var("RUSTUP_TOOLCHAIN").ok()
+            env::var("RUSTUP_TOOLCHAIN").ok(),
+            env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
+            env::var_os("TMPDIR").map(PathBuf::from)
         ]);
         writeln!(
             fs::OpenOptions::new()
@@ -70,13 +72,29 @@ mod cases {
                 println!("build/test report");
             }
             "python3" if args.iter().any(|s| s == "--mock-gh") => {
-                fs::write(
-                    "calls.jsonl",
-                    b"{\"args\": [\"unrecorded\"], \"stdin\": \"\"}\n",
-                )
-                .unwrap();
-                eprintln!("AssertionError: ('unexpected request', ['unrecorded'])");
-                return 1;
+                assert_eq!(args, ["-I", "-B", "contract.py", "--mock-gh", "unrecorded"]);
+                assert_eq!(fs::read("tape.json").unwrap(), b"[]\n");
+                let call = if fail == "wrong-call" {
+                    "{\"args\": [], \"stdin\": \"\"}\n"
+                } else {
+                    "{\"args\": [\"unrecorded\"], \"stdin\": \"\"}\n"
+                };
+                fs::write("calls.jsonl", call).unwrap();
+                if fail == "delivered" {
+                    fs::write("delivered.jsonl", b"{}\n").unwrap();
+                }
+                if fail == "output" {
+                    println!("unexpected body");
+                }
+                if fail == "wrong-tail" {
+                    eprintln!("other assertion");
+                } else {
+                    eprintln!("AssertionError: ('unexpected request', ['unrecorded'])");
+                }
+                return if fail == "accepted" { 0 } else { 1 };
+            }
+            "python3" if matches!(fail.as_str(), "tape.json" | "response.out" | "response.err") => {
+                fs::create_dir(Path::new("offline-contract").join(fail)).unwrap();
             }
             "tail" => print!(
                 "{}",
@@ -104,13 +122,22 @@ mod cases {
         fs::create_dir(&scratch).unwrap();
         let log = root.join("calls");
         fs::write(&log, "").unwrap();
-        let result = Command::new(env::current_exe().unwrap())
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .env("RUSTUP_TOOLCHAIN", "inherited-toolchain")
+            .env("CARGO_TARGET_DIR", "inherited-target")
+            .env("TMPDIR", root);
+        match fail {
+            "no-scratch" => command.env_remove("CHRONO_NATIVE_SCRATCH"),
+            "empty-scratch" => command.env("CHRONO_NATIVE_SCRATCH", ""),
+            _ => command.env("CHRONO_NATIVE_SCRATCH", scratch),
+        };
+        let result = command
             .arg("--invoke-check")
             .args(args)
             .current_dir(root)
             .env("PWD", root)
             .env("PATH", &bin)
-            .env("CHRONO_NATIVE_SCRATCH", scratch)
             .env("CHECK_TEST_FAIL", fail)
             .env("CHECK_TEST_LOG", &log)
             .env_remove("CARGO_NET_OFFLINE")
@@ -126,6 +153,128 @@ mod cases {
             String::from_utf8(result.stderr).unwrap(),
             rows,
         )
+    }
+
+    fn expect_commands(root: &Path, rows: &[serde_json::Value], is_linux: bool) {
+        use serde_json::{Value, json};
+        let manifest = "crates/pr/Cargo.toml";
+        let scratch = root.join("scratch");
+        let exe = scratch.join("cargo/debug/chrono-pr");
+        let portable = scratch.join("offline-contract");
+        let start = if is_linux { 1 } else { 5 };
+        assert_eq!(
+            rows[start + 2][1],
+            json!(["-I", "-B", portable.join("contract.py"), exe])
+        );
+        assert_eq!(rows[start + 4][1], json!(["-n", "1", "response.err"]));
+        assert_eq!(rows[start + 5][1], json!(["calls.jsonl"]));
+        if is_linux {
+            assert_eq!(
+                rows[0][1],
+                json!([
+                    "test",
+                    "--locked",
+                    "--features",
+                    "test-gh",
+                    "--manifest-path",
+                    manifest,
+                    "--test",
+                    "lifecycle",
+                    "quiet_descendant"
+                ])
+            );
+        } else {
+            assert_eq!(
+                rows[0][1],
+                json!([
+                    "metadata",
+                    "--locked",
+                    "--all-features",
+                    "--manifest-path",
+                    manifest,
+                    "--format-version",
+                    "1"
+                ])
+            );
+            assert_eq!(
+                rows[2][1],
+                json!(["fmt", "--check", "--manifest-path", manifest])
+            );
+            assert_eq!(
+                rows[3][1],
+                json!([
+                    "build",
+                    "--locked",
+                    "--message-format=json-render-diagnostics",
+                    "--manifest-path",
+                    manifest
+                ])
+            );
+            assert_eq!(rows[4][1], json!(["verify-contribution-queue", exe]));
+            assert_eq!(
+                rows[11][1],
+                json!([
+                    "test",
+                    "--locked",
+                    "--features",
+                    "test-gh",
+                    "--manifest-path",
+                    manifest,
+                    "--",
+                    "--test-threads=2"
+                ])
+            );
+            let jq = rows[1][1].as_array().unwrap();
+            assert_eq!(
+                jq[..3],
+                json!(["-e", "--arg", "product"]).as_array().unwrap()[..]
+            );
+            assert_eq!(jq[3], json!(root.canonicalize().unwrap().join(manifest)));
+            assert_eq!(jq[5], json!(scratch.join("dependencies.json")));
+            assert_eq!(
+                rows[12][1],
+                json!([
+                    "select-native-cargo-library",
+                    root.canonicalize().unwrap().join(manifest),
+                    scratch.join("build.jsonl")
+                ])
+            );
+            assert_eq!(rows[13][1][1], "native");
+            assert_eq!(rows[13][1].as_array().unwrap().len(), 13);
+        }
+        let mut offline = false;
+        for row in rows {
+            assert_eq!(row[2], if offline { json!("true") } else { Value::Null });
+            assert_eq!(row[3], Value::Null);
+            assert_eq!(row[4], json!(scratch.join("cargo")));
+            assert_eq!(
+                row[5],
+                json!(if is_linux { root } else { scratch.as_path() })
+            );
+            if row[0] == "jq" {
+                offline = true;
+            }
+        }
+        assert_eq!(offline, !is_linux);
+        // Include the final source check and exclude all later commands on Linux.
+        let names: Vec<_> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(
+            &names[start..start + 6],
+            ["mkdir", "cp", "python3", "python3", "tail", "cat"]
+        );
+        if is_linux {
+            assert_eq!(names[0], "cargo");
+            assert_eq!(names.len(), 7);
+        } else {
+            assert_eq!(
+                &names[..start],
+                ["cargo", "jq", "cargo", "cargo", "chrono-pr"]
+            );
+            assert_eq!(
+                &names[11..],
+                ["cargo", "chrono-host-bootstrap", "chrono-host-bootstrap"]
+            );
+        }
     }
 
     fn expect(root: &Path) {
@@ -166,6 +315,7 @@ mod cases {
         assert!(calls.iter().all(|row| row[3].is_null()));
         assert!(calls[0][2].is_null());
         assert_eq!(calls[2][2], "true");
+        expect_commands(root, &calls, false);
         let (code, _, calls) = invoke(root, &linux, "");
         assert_eq!(code, 0);
         assert_eq!(calls[0][1][0], "test");
@@ -174,6 +324,7 @@ mod cases {
             Some(&json!("quiet_descendant"))
         );
         assert!(calls.iter().all(|r| r[2] == Value::Null));
+        expect_commands(root, &calls, true);
         for (fail, expected) in [
             ("metadata", 37),
             ("jq", 1),
@@ -193,6 +344,63 @@ mod cases {
                 super::was_final_failure(last[0] == fail, last[1][0] == fail),
                 "execution continued past {fail}"
             );
+        }
+        let (code, _, rows) = invoke(root, &linux, "test");
+        assert_eq!(code, 37);
+        assert_eq!(rows.len(), 1);
+        let (code, _, rows) = invoke(root, &native, "python3");
+        assert_eq!(code, 37);
+        assert_eq!(rows.last().unwrap()[0], "python3");
+        for fault in ["tape.json", "response.out", "response.err"] {
+            let (code, stderr, rows) = invoke(root, &native, fault);
+            assert_eq!(code, 1);
+            assert!(stderr.contains(fault), "{stderr}");
+            assert_eq!(rows.len(), 8);
+            assert_eq!(rows.last().unwrap()[0], "python3");
+        }
+        for (args, fault, message) in [
+            (&native[..3], "", "$1: unbound variable"),
+            (
+                &native[..],
+                "empty-scratch",
+                "CHRONO_NATIVE_SCRATCH: expected",
+            ),
+            (
+                &native[..3],
+                "no-scratch",
+                "CHRONO_NATIVE_SCRATCH: expected",
+            ),
+        ] {
+            let (code, stderr, rows) = invoke(root, args, fault);
+            assert_eq!(code, 1);
+            assert!(stderr.contains(message), "{stderr}");
+            assert!(rows.is_empty());
+        }
+        for major in ["5", "3"] {
+            let mut args = native;
+            args[2] = major;
+            for (fault, last) in [
+                ("accepted", "python3"),
+                ("output", "python3"),
+                ("wrong-tail", "tail"),
+                ("wrong-call", "cat"),
+                ("delivered", "python3"),
+            ] {
+                let (code, stderr, rows) = invoke(root, &args, fault);
+                let bypass = major == "3" && fault != "wrong-call";
+                assert_eq!(
+                    code,
+                    if bypass { 0 } else { 1 },
+                    "{major} {fault}: {stderr}"
+                );
+                if bypass {
+                    assert_eq!(rows.last().unwrap()[1][0], "check-compiler-sources");
+                    assert_eq!(rows[9][0], "tail");
+                    assert_eq!(rows[10][0], "cat");
+                } else {
+                    assert_eq!(rows.last().unwrap()[0], last, "{major} {fault}");
+                }
+            }
         }
     }
 

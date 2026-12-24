@@ -67,5 +67,31 @@ pub fn exit_status(code: u8, converted: bool) -> (out: u8)
     ensures out == if code != 0 && converted { 1u8 } else { code },
 { if code != 0 && converted { 1 } else { code } }
 
+/// Check scratch first, including when the positional mode is missing.
+pub(crate) enum Missing { Scratch, Mode }
+
+pub(crate) fn native_inputs<T>(scratch: Option<T>, linux: Option<bool>)
+    -> (out: Result<(T, bool), Missing>)
+    ensures out == match scratch {
+        None => Err(Missing::Scratch),
+        Some(path) => match linux {
+            None => Err(Missing::Mode),
+            Some(group) => Ok((path, group)),
+        },
+    },
+{
+    let Some(path) = scratch else { return Err(Missing::Scratch); };
+    let Some(group) = linux else { return Err(Missing::Mode); };
+    Ok((path, group))
+}
+
+/// Only successful graph and library checks may update the worker.
+pub(crate) fn checked_output<T>(code: u8, value: T) -> (out: Result<T, u8>)
+    ensures out == if code == 0 { Ok(value) } else { Err(1u8) },
+{
+    let status = exit_status(code, true);
+    if status != 0 { Err(status) } else { Ok(value) }
+}
+
 
 }

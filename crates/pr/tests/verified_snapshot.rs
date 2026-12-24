@@ -1522,6 +1522,35 @@ fn deployed_check_launchers_match_the_replayed_pair() {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn native_command_inputs_and_receipt_checkpoints() {
+    use check_command::{checked_output, native_inputs, Missing};
+    use check_process::{child_environment, portable_receipt};
+    let a = native_inputs(None::<u8>, None);
+    let b = native_inputs(Some(7u8), None);
+    let c = native_inputs(Some(7u8), Some(true));
+    assert(a matches Err(Missing::Scratch));
+    assert(b matches Err(Missing::Mode));
+    assert(c == Ok::<(u8,bool),Missing>((7u8,true)));
+    let linux = child_environment(true, false, 7u8);
+    let offline = child_environment(false, true, 7u8);
+    assert(linux == (None::<u8>, None::<&str>));
+    assert(offline == (Some(7u8), Some("true")));
+    let rejected = checked_output(37, 8u8);
+    let selected = checked_output(0, 7u8);
+    assert(rejected == Err::<u8,u8>(1) && selected == Ok::<u8,u8>(7));
+    let yes = || -> (r:bool) ensures r, { true };
+    let no = || -> (r:bool) ensures !r, { false };
+    let valid = portable_receipt(false, 1, true, no, yes, yes);
+    let sent = portable_receipt(false, 1, true, yes, yes, yes);
+    let output = portable_receipt(false, 1, false, no, yes, yes);
+    let tail = portable_receipt(false, 1, true, no, no, yes);
+    let calls = portable_receipt(false, 1, true, no, yes, no);
+    let legacy = portable_receipt(true, 0, false, yes, no, yes);
+    let legacy_calls = portable_receipt(true, 0, false, yes, no, no);
+    assert(valid == 0 && sent == 1 && output == 1 && tail == 1 && calls == 1);
+    assert(legacy == 0 && legacy_calls == 1);
+}
+
 fn native_check_modes_and_first_failure_are_preserved() {
     use self::check_command::{Entry, Progress, Step};
     let launcher = checkout_launcher::supported(true, false);
