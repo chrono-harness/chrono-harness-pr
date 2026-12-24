@@ -8,6 +8,54 @@ pub fn valid_rejection(status: u8, output_empty: bool, delivered: bool) -> (out:
     ensures out == (status == 1 && output_empty && !delivered),
 { status == 1 && output_empty && !delivered }
 
+/// An exit takes precedence. Keep the low byte even for a synthetic observation.
+pub(crate) fn child_status(code: Option<u8>, signal: Option<u8>) -> (out: u8)
+    ensures out == match code {
+        Some(n) => n,
+        None => match signal {
+            Some(n) => if n < 128 { (128 + n) as u8 } else { (n - 128) as u8 },
+            None => 128u8,
+        },
+    },
+{
+    if let Some(n) = code {
+        return n;
+    }
+    let n = match signal { Some(s) => s, None => 0 };
+    128u8.wrapping_add(n)
+}
+
+pub(crate) enum Diagnostic { Command, Exec, Path, FromCwd }
+
+/// A missing bare name wins even over the Bash 3 exec fallback.
+pub(crate) fn command_failure(name: &[u8], missing: bool, exec: bool, legacy: bool)
+    -> (out: (Diagnostic, u8))
+    ensures
+        if missing && !name@.contains(47u8) {
+            out.1 == 127 && (if exec { out.0 is Exec } else { out.0 is Command })
+        } else {
+            (if exec { out.0 is FromCwd } else { out.0 is Path })
+                && out.1 == (if exec && legacy { 1u8 } else if missing { 127u8 } else { 126u8 })
+        },
+{
+    if missing {
+        let mut i = 0;
+        while i < name.len() && name[i] != b'/'
+            invariant i <= name.len(),
+                forall|j: int| 0 <= j < i ==> #[trigger] name@[j] != 47u8,
+            decreases name.len() - i,
+        {
+            i += 1;
+        }
+        if i == name.len() {
+            return (if exec { Diagnostic::Exec } else { Diagnostic::Command }, 127);
+        }
+        assert(name@.contains(47u8));
+    }
+    let code = if exec && legacy { 1 } else if missing { 127 } else { 126 };
+    (if exec { Diagnostic::FromCwd } else { Diagnostic::Path }, code)
+}
+
 /// None leaves the inherited variable untouched. Only the full native check
 /// redirects temporary files. Cargo goes offline after the graph is accepted.
 pub(crate) fn child_environment<T>(linux: bool, offline: bool, scratch: T)
@@ -47,7 +95,7 @@ pub(crate) fn portable_receipt<D: FnOnce() -> bool, T: FnOnce() -> bool, C: FnOn
 pub use self::system::run;
 #[cfg(not(verus_keep_ghost))]
 mod system {
-    use super::{child_environment, portable_receipt};
+    use super::{Diagnostic, child_environment, child_status, command_failure, portable_receipt};
     use crate::development_check::{
         Entry, Missing, Progress, Step, after, checked_output, exit_status, first, native_inputs,
         public_mode,
@@ -85,9 +133,9 @@ mod system {
     else false end)
 "#;
 
-    // verus-boundary 178fb5fb76c8c090df2809eb4883e80e7458de1dfd6a27f6d89f1f4e89384233 Read the native child exit or signal.
+    // verus-boundary e4408595f0f034e385493d2ab998562a0bf9c6646a1d5a6beb4f27a85eff0583 Pass the low bytes of the OS exit and signal observations to child_status.
     fn status(s: ExitStatus) -> u8 {
-        s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)) as u8
+        child_status(s.code().map(|n| n as u8), s.signal().map(|n| n as u8))
     }
     // verus-boundary 22c9a3f4b39463f909cae239b11f79eaf9e3a1730358e14e937057c32d40e72c Trim captured command bytes into an OS string.
     fn trim_lines(mut b: Vec<u8>) -> OsString {
@@ -114,40 +162,36 @@ mod system {
             eprintln!("{}: line {line}: {text}", self.entry.to_string_lossy());
             code
         }
-        // verus-boundary 5bbb0b9334bd0981fe4bacaef1cbee77f33a2422a633c7a956740109206ac3d5 Map OS lookup and execution errors to shell diagnostics.
+        // verus-boundary e5ce4266eb2721cd479baa136a9b428aa73189687a65557999e3e357d0fc06ac Render the diagnostic and return the status selected by command_failure.
         fn error(&self, line: usize, name: &OsStr, e: io::Error, exec: bool) -> u8 {
-            let search = !name.as_bytes().contains(&b'/');
-            let missing = e.kind() == io::ErrorKind::NotFound;
-            if search && missing {
-                return if exec {
-                    self.fail(
-                        line,
-                        format_args!("exec: {}: not found", name.to_string_lossy()),
-                        127,
-                    )
-                } else {
-                    self.fail(
+            let (diagnostic, code) = command_failure(
+                name.as_bytes(),
+                e.kind() == io::ErrorKind::NotFound,
+                exec,
+                self.legacy,
+            );
+            let file = match diagnostic {
+                Diagnostic::Command => {
+                    return self.fail(
                         line,
                         format_args!("{}: command not found", name.to_string_lossy()),
-                        127,
-                    )
-                };
-            }
-            let file = if exec {
-                env::current_dir().unwrap_or_default().join(name)
-            } else {
-                PathBuf::from(name)
+                        code,
+                    );
+                }
+                Diagnostic::Exec => {
+                    return self.fail(
+                        line,
+                        format_args!("exec: {}: not found", name.to_string_lossy()),
+                        code,
+                    );
+                }
+                Diagnostic::FromCwd => env::current_dir().unwrap_or_default().join(name),
+                Diagnostic::Path => PathBuf::from(name),
             };
             self.fail(
                 line,
                 format_args!("{}: {}", file.display(), reason(&e)),
-                if exec && self.legacy {
-                    1
-                } else if missing {
-                    127
-                } else {
-                    126
-                },
+                code,
             )
         }
         // verus-boundary 7ef23f4828c11e9c6ee9e80aac921a78ee9760b4478de261b28817dbf9bce86c Spawn a native command and read its exit status.
