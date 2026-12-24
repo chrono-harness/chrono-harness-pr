@@ -77,6 +77,24 @@ pub(crate) struct Call {
     pub timed_out: bool,
 }
 
+pub(crate) open spec fn reported(first: Option<String>, cancellation: Option<String>,
+    exit_race: bool, cleanup: Option<String>, failure: Option<String>) -> bool
+{
+    match first {
+        Some(primary) => match failure {
+            Some(message) => {
+                let extra = if exit_race && cleanup.is_none() { None } else { cancellation };
+                message@ == primary@ + suffix(extra) + suffix(cleanup)
+            },
+            None => false,
+        },
+        None => match cancellation {
+            Some(err) => failure matches Some(m) && m@ == err@ + suffix(cleanup),
+            None => failure == cleanup,
+        },
+    }
+}
+
 /// A cancelled command still has a receipt. Only a completed reap followed
 /// by confirmed group absence can resolve a possible exit race.
 pub(crate) fn finish_call(mut call: Call, cancellation: Option<String>, exit_race: bool,
@@ -89,19 +107,7 @@ pub(crate) fn finish_call(mut call: Call, cancellation: Option<String>, exit_rac
         out.signal == call.signal,
         out.timed_out == call.timed_out,
         out.failure.is_none() == (call.failure.is_none() && cancellation.is_none() && cleanup.is_none()),
-        match call.failure {
-            Some(first) => match out.failure {
-                Some(message) => {
-                    let extra = if exit_race && cleanup.is_none() { None } else { cancellation };
-                    message@ == first@ + suffix(extra) + suffix(cleanup)
-                },
-                None => false,
-            },
-            None => match cancellation {
-                Some(err) => out.failure matches Some(m) && m@ == err@ + suffix(cleanup),
-                None => out.failure == cleanup,
-            },
-        },
+        reported(call.failure, cancellation, exit_race, cleanup, out.failure),
 {
     if !exit_race || cleanup.is_some() || call.failure.is_none() {
         call.failure = append_failure(call.failure, cancellation);
@@ -152,6 +158,127 @@ pub(crate) fn possible_exit_race(darwin: bool, denied: bool, missing: bool) -> (
     ensures possible == (missing || (darwin && denied)),
 {
     missing || (darwin && denied)
+}
+
+pub(crate) type Status = (Option<u32>, Option<i32>);
+type Waited = Result<Status, String>;
+type Refusal = (String, bool, bool);
+type Reaped = (Waited, Option<String>, bool);
+type Transfer = Result<(), (bool, String)>;
+
+pub(crate) open spec fn captured(observed: Transfer, out: Call) -> bool {
+    match observed {
+        Ok(()) => !out.timed_out && out.failure.is_none(),
+        Err((timeout, e)) => out.timed_out == timeout && (out.failure matches Some(m)
+            && m@ == (if timeout { "process timed out"@ } else { e@ })),
+    }
+}
+
+/// Communication and group quiescence share the original deadline. A transport
+/// error is final even if a later observation would see an empty group.
+pub(crate) fn capture<D, G: FnOnce(u32, D) -> Transfer>(
+    pid: u32, stdout: Vec<u8>, stderr: Vec<u8>, transfer: Transfer, deadline: D, group: G,
+) -> (out: Call)
+    requires transfer.is_ok() ==> group.requires((pid, deadline)),
+    ensures
+        out.child_pid == pid, out.stdout@ == stdout@, out.stderr@ == stderr@,
+        out.exit_code.is_none(), out.signal.is_none(),
+        if transfer.is_err() { captured(transfer, out) } else { exists|observed: Transfer|
+            #[trigger] group.ensures((pid, deadline), observed) && captured(observed, out) },
+{
+    let observed = match transfer {
+        Ok(()) => group(pid, deadline),
+        Err(e) => Err(e),
+    };
+    let (timed_out, failure) = match observed {
+        Ok(()) => (false, None),
+        Err((true, _)) => (true, Some("process timed out".to_string())),
+        Err((false, reason)) => (false, Some(reason)),
+    };
+    Call { child_pid: pid, stdout, stderr, exit_code: None, signal: None, failure, timed_out }
+}
+
+/// The job is threaded through one-shot callbacks. The leader pins the group
+/// until a wait succeeds. Never send a second signal after a refused attempt.
+pub(crate) fn reap<J, D, C, W, I, R>(
+    call: &Call, job: J, deadline: D, darwin: bool, cancel: C, wait: W, immediate: I, remaining: R,
+) -> (out: Reaped)
+    where C: FnOnce(J) -> (J, Option<Refusal>),
+          W: FnOnce(J) -> Waited,
+          I: FnOnce(J) -> (J, Result<Option<Status>, String>),
+          R: FnOnce(J, D) -> Waited,
+    requires
+        call.failure.is_some() ==> cancel.requires((job,)),
+        forall|j: J| wait.requires((j,)),
+        forall|j: J| immediate.requires((j,)),
+        forall|j: J| remaining.requires((j, deadline)),
+    ensures
+        if call.failure.is_none() {
+            wait.ensures((job,), out.0) && out.1.is_none() && !out.2
+        } else {
+            exists|attempt: (J, Option<Refusal>)|
+                #[trigger] cancel.ensures((job,), attempt) && match attempt.1 {
+                    None => wait.ensures((attempt.0,), out.0) && out.1.is_none() && !out.2,
+                    Some((message, denied, missing)) => out.1 == Some(message)
+                        && exists|seen: (J, Result<Option<Status>, String>)|
+                            #[trigger] immediate.ensures((attempt.0,), seen) && match seen.1 {
+                                Ok(Some(status)) => out.0 == Ok::<Status, String>(status)
+                                    && out.2 == (missing || (darwin && denied)),
+                                Ok(None) => !out.2 && remaining.ensures((seen.0, deadline), out.0),
+                                Err(e) => out.0 == Err::<Status, String>(e) && !out.2,
+                            },
+                }
+        },
+{
+    if call.failure.is_none() { return (wait(job), None, false); }
+    let attempt = cancel(job);
+    assert(cancel.ensures((job,), attempt));
+    let (leader, refused) = attempt;
+    let Some((message, denied, missing)) = refused else {
+        return (wait(leader), None, false);
+    };
+    let seen = immediate(leader);
+    assert(immediate.ensures((leader,), seen));
+    let (child, observation) = seen;
+    let pending = || -> (result: Waited)
+        ensures remaining.ensures((child, deadline), result),
+        { remaining(child, deadline) };
+    let (status, race) = after_denial(observation, darwin, denied, missing, pending);
+    (status, Some(message), race)
+}
+
+/// Only a successful reap admits a group probe. Never synthesize a status on
+/// a wait error, or discard a cancellation error on the basis of a late exit.
+pub(crate) fn receipt<V: FnOnce(u32) -> Option<String>>(
+    mut call: Call, result: Reaped, verify_empty: V,
+) -> (out: Call)
+    requires result.0.is_ok() ==> verify_empty.requires((call.child_pid,)),
+    ensures
+        out.child_pid == call.child_pid, out.stdout@ == call.stdout@, out.stderr@ == call.stderr@,
+        out.timed_out == call.timed_out,
+        match result.0 {
+            Ok((exit, signal)) => out.exit_code == exit && out.signal == signal
+                && exists|cleanup: Option<String>|
+                    #[trigger] verify_empty.ensures((call.child_pid,), cleanup)
+                    && reported(call.failure, result.1, result.2, cleanup, out.failure),
+            Err(e) => out.exit_code.is_none() && out.signal.is_none()
+                && reported(call.failure, result.1, false, Some(e), out.failure),
+        },
+{
+    let (waited, cancellation, exit_race) = result;
+    let cleanup = match waited {
+        Ok((code, signal)) => {
+            call.exit_code = code;
+            call.signal = signal;
+            verify_empty(call.child_pid)
+        },
+        Err(error) => {
+            call.exit_code = None;
+            call.signal = None;
+            Some(error)
+        },
+    };
+    finish_call(call, cancellation, exit_race, cleanup)
 }
 
 pub(crate) fn is_run_watch(args: &[String]) -> (watch: bool)
@@ -219,7 +346,7 @@ pub(crate) fn launch_window(remaining: u128) -> (result: Result<u64, &'static st
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0e964933df7790535cbd9a615137a246edad2f0b858696e1e689c93c8e73f1ce Run the process group, report immediate and bounded waits to after_denial and retain the status and streams in finish_call.
+// verus-boundary 4cd1ce4c7d8fc65d1038072cb239c467b96799a5e5d0b16f13f3c3afe7f3886c Start the external job and supply IO, clock, errno and status observations to capture, reap and receipt.
 pub(crate) fn run(
     root: &Path,
     executable: &Path,
@@ -252,65 +379,65 @@ pub(crate) fn run(
         bytes: Vec::new(),
         limit,
     };
-    let result = (|| {
-        job.communicate()?
-            .limit_time(timeout.saturating_sub(started.elapsed()))
-            .read_to(&mut stdout, &mut stderr)?;
-        group::wait(job.pid(), started + timeout)
-    })();
-    let timed_out = result
-        .as_ref()
-        .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
-    let failure = result.err().map(|error| {
-        if timed_out {
-            "process timed out".to_string()
-        } else {
-            error.to_string()
-        }
-    });
-
-    // Signal at most once, while the unreaped leader still pins the group.
-    // Darwin can return EPERM for a group containing only the exited child.
-    let cancellation = failure
-        .as_ref()
-        .and_then(|_| job.send_signal_group(libc::SIGKILL).err());
-    // Observe once, without extending the deadline. A still-running child
-    // cannot turn a denied signal into an exit race by exiting later.
-    let (waited, exit_race) = if let Some(error) = &cancellation {
-        after_denial(
-            job.wait_timeout(Duration::ZERO),
-            cfg!(target_os = "macos"),
-            error.raw_os_error() == Some(libc::EPERM),
-            error.raw_os_error() == Some(libc::ESRCH),
-            || {
-                job.wait_timeout(timeout.saturating_sub(started.elapsed()))
-                    .and_then(|status| status.ok_or_else(|| io::ErrorKind::TimedOut.into()))
-            },
-        )
-    } else {
-        (job.wait(), false)
-    };
-    let (status, cleanup) = match waited {
-        Ok(status) => (
-            Some(status),
-            group::verify_empty(job.pid()).err().map(|e| e.to_string()),
-        ),
-        Err(e) => (None, Some(format!("wait for child: {e}"))),
-    };
-    Ok(finish_call(
-        Call {
-            child_pid: job.pid(),
-            stdout: stdout.bytes,
-            stderr: stderr.bytes,
-            exit_code: status.and_then(|status| status.code()),
-            signal: status.and_then(|status| status.signal()),
-            failure,
-            timed_out,
+    let pid = job.pid();
+    let window = (started, timeout);
+    let failure = |e: io::Error| (e.kind() == io::ErrorKind::TimedOut, e.to_string());
+    let transfer = job
+        .communicate()
+        .and_then(|communication| {
+            communication
+                .limit_time(timeout.saturating_sub(started.elapsed()))
+                .read_to(&mut stdout, &mut stderr)
+        })
+        .map_err(failure);
+    let call = capture(
+        pid,
+        stdout.bytes,
+        stderr.bytes,
+        transfer,
+        window,
+        |group, (start, limit)| group::wait(group, start + limit).map_err(failure),
+    );
+    let wait_error = |e: io::Error| format!("wait for child: {e}");
+    let result = reap(
+        &call,
+        &mut job,
+        window,
+        cfg!(target_os = "macos"),
+        |leader| {
+            let refused = leader.send_signal_group(libc::SIGKILL).err().map(|e| {
+                (
+                    format!("cancel process group: {e}"),
+                    e.raw_os_error() == Some(libc::EPERM),
+                    e.raw_os_error() == Some(libc::ESRCH),
+                )
+            });
+            (leader, refused)
         },
-        cancellation.map(|e| format!("cancel process group: {e}")),
-        exit_race,
-        cleanup,
-    ))
+        |leader| {
+            leader
+                .wait()
+                .map(|s| (s.code(), s.signal()))
+                .map_err(wait_error)
+        },
+        |leader| {
+            let observed = leader
+                .wait_timeout(Duration::ZERO)
+                .map(|status| status.map(|s| (s.code(), s.signal())))
+                .map_err(wait_error);
+            (leader, observed)
+        },
+        |leader, (start, limit)| {
+            leader
+                .wait_timeout(limit.saturating_sub(start.elapsed()))
+                .and_then(|status| status.ok_or_else(|| io::ErrorKind::TimedOut.into()))
+                .map(|s| (s.code(), s.signal()))
+                .map_err(wait_error)
+        },
+    );
+    Ok(receipt(call, result, |group| {
+        group::verify_empty(group).err().map(|e| e.to_string())
+    }))
 }
 
 #[cfg(test)]
@@ -332,4 +459,122 @@ fn flushing_a_bounded_memory_stream_preserves_short_writes_and_the_limit() {
         stream.write(&[1]).unwrap_err().kind(),
         io::ErrorKind::FileTooLarge
     );
+}
+
+#[cfg(test)]
+#[test]
+fn late_exit_preserves_the_refused_cancellation_and_both_streams() {
+    let call = capture(
+        19,
+        vec![255, 0],
+        vec![42],
+        Err((true, "io".into())),
+        71,
+        |_, _| panic!("group wait after communication error"),
+    );
+    let reaped = reap(
+        &call,
+        1,
+        71,
+        true,
+        |job| {
+            assert_eq!(job, 1);
+            (2, Some(("denied".into(), true, false)))
+        },
+        |_| panic!("unbounded wait after refusal"),
+        |job| {
+            assert_eq!(job, 2);
+            (3, Ok(None))
+        },
+        |job, deadline| {
+            assert_eq!((job, deadline), (3, 71));
+            Ok((Some(0), None))
+        },
+    );
+    let mut probed = false;
+    let out = receipt(call, reaped, |pid| {
+        assert_eq!(pid, 19);
+        probed = true;
+        None
+    });
+    assert!(probed && out.timed_out);
+    assert_eq!(out.failure.as_deref(), Some("process timed out; denied"));
+    assert_eq!(
+        (out.child_pid, out.exit_code, out.signal),
+        (19, Some(0), None)
+    );
+    assert_eq!(out.stdout, [255, 0]);
+    assert_eq!(out.stderr, [42]);
+}
+
+#[cfg(test)]
+#[test]
+fn probe_only_a_reaped_leader_and_require_immediate_exit_for_a_race() {
+    for (transfer, cancel, immediate, waited, cleanup, expected) in [
+        (None, false, false, true, false, None),
+        (None, false, false, false, false, Some("wait")),
+        (Some("group"), false, false, true, false, Some("group")),
+        (Some("group"), true, true, true, false, Some("group")),
+        (
+            Some("group"),
+            true,
+            true,
+            true,
+            true,
+            Some("group; denied; live"),
+        ),
+        (
+            Some("group"),
+            true,
+            true,
+            false,
+            false,
+            Some("group; denied; wait"),
+        ),
+    ] {
+        let group = transfer.map_or(Ok(()), |e| Err((false, e.to_string())));
+        let call = capture(7, vec![], vec![], Ok(()), 99, |pid, deadline| {
+            assert_eq!((pid, deadline), (7, 99));
+            group
+        });
+        let status = if waited {
+            Ok((None, Some(9)))
+        } else {
+            Err("wait".to_string())
+        };
+        let mut cancelled = false;
+        let mut checked = false;
+        let result = reap(
+            &call,
+            0,
+            99,
+            true,
+            |job| {
+                assert_eq!(job, 0);
+                cancelled = true;
+                (1, cancel.then(|| ("denied".to_string(), true, false)))
+            },
+            |job| {
+                assert!(!immediate);
+                assert_eq!(job, i32::from(transfer.is_some()));
+                status.clone()
+            },
+            |job| {
+                assert!(immediate);
+                assert_eq!(job, 1);
+                (2, status.clone().map(Some))
+            },
+            |_, _| panic!("second observation after terminal wait"),
+        );
+        let out = receipt(call, result, |pid| {
+            assert_eq!(pid, 7);
+            checked = true;
+            cleanup.then(|| "live".to_string())
+        });
+        assert_eq!(cancelled, transfer.is_some());
+        assert_eq!(checked, waited);
+        assert_eq!(out.failure.as_deref(), expected);
+        assert_eq!((out.exit_code, out.signal), (None, waited.then_some(9)));
+        assert!(!out.timed_out);
+    }
 }

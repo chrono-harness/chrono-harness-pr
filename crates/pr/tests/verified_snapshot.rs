@@ -390,6 +390,47 @@ fn group_loop_uses_the_next_member_and_stops_on_its_first_error() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn delayed_exit_keeps_the_timeout_and_denial_together() {
+    use policy::gh_process::{Status, capture, reap, receipt};
+    let group = |_p: u32, _d: u64| -> (r: Result<(),(bool,String)>)
+        ensures r == Ok::<(),(bool,String)>(()), { Ok(()) };
+    let call = capture(19, vec![255u8, 0u8], vec![42u8], Err((true, "io".to_string())), 71u64, group);
+    assert(call.timed_out && (call.failure matches Some(f) && f@ == "process timed out"@));
+    let cancel = |_j: u8| -> (r: (u8, Option<(String, bool, bool)>))
+        ensures r.0 == 2 && (r.1 matches Some((s, true, false)) && s@ == "denied"@),
+    { (2, Some(("denied".to_string(), true, false))) };
+    let ordinary = |_j: u8| -> (r: Result<Status, String>)
+        ensures r.is_err(), { Err("unexpected".to_string()) };
+    let immediate = |j: u8| -> (r: (u8, Result<Option<Status>, String>))
+        ensures j == 2 ==> r == (3u8, Ok::<Option<Status>,String>(None)),
+    { (3, Ok(None)) };
+    let later = |j: u8, d: u64| -> (r: Result<Status, String>)
+        ensures j == 3 && d == 71 ==> r == Ok::<Status,String>((Some(0u32), None)),
+    { Ok((Some(0), None)) };
+    let status = reap(&call, 1u8, 71u64, true, cancel, ordinary, immediate, later);
+    assert(!status.2 && status.0 == Ok::<Status,String>((Some(0u32), None)));
+    let empty = |pid: u32| -> (r: Option<String>) ensures pid == 19 ==> r.is_none(), { None };
+    let out = receipt(call, status, empty);
+    assert(out.child_pid == 19 && out.stdout@ == seq![255u8, 0u8] && out.stderr@ == seq![42u8]);
+    assert(out.timed_out && out.exit_code == Some(0u32) && out.signal.is_none());
+    assert(out.failure matches Some(m) && m@ == "process timed out"@ + "; "@ + "denied"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn group_failure_and_unknown_status_remain_distinct() {
+    use policy::gh_process::{capture, receipt};
+    let group = |pid: u32, d: u64| -> (r: Result<(),(bool,String)>)
+        ensures pid == 7 && d == 91 ==> (r matches Err((false, s)) && s@ == "group"@),
+    { Err((false, "group".to_string())) };
+    let call = capture(7, vec![], vec![], Ok(()), 91u64, group);
+    let live = |_pid: u32| -> (r: Option<String>)
+        ensures r matches Some(s) && s@ == "live"@, { Some("live".to_string()) };
+    let out = receipt(call, (Err("wait".to_string()), None, false), live);
+    assert(!out.timed_out && out.exit_code.is_none() && out.signal.is_none());
+    assert(out.failure matches Some(m) && m@ == "group"@ + "; "@ + "wait"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_later_successful_wait_cannot_erase_a_refused_cancellation() {
     use policy::gh_process::{Call, after_denial, finish_call};
     let late = || -> (r:Result<u32,u8>) ensures r == Ok(0u32), { Ok(0) };
