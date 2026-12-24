@@ -128,6 +128,26 @@ fn append_failure(first: Option<String>, next: Option<String>) -> (out: Option<S
     Some(message)
 }
 
+/// A later exit is not evidence that the child had already exited when
+/// cancellation failed. Only the immediate observation can resolve the race.
+/// The caller supplies the wait bounded by the remainder of the same deadline.
+pub(crate) fn after_denial<S,E,F: FnOnce() -> Result<S,E>>(
+    immediate: Result<Option<S>,E>, darwin: bool, denied: bool, missing: bool, wait_remaining: F,
+) -> (out: (Result<S,E>,bool))
+    requires immediate matches Ok(None) ==> wait_remaining.requires(()),
+    ensures match immediate {
+        Ok(Some(status)) => out == (Ok::<S,E>(status), missing || (darwin && denied)),
+        Ok(None) => !out.1 && wait_remaining.ensures((), out.0),
+        Err(e) => out == (Err::<S,E>(e), false),
+    },
+{
+    match immediate {
+        Ok(Some(status)) => (Ok(status), possible_exit_race(darwin, denied, missing)),
+        Ok(None) => (wait_remaining(), false),
+        Err(e) => (Err(e), false),
+    }
+}
+
 pub(crate) fn possible_exit_race(darwin: bool, denied: bool, missing: bool) -> (possible: bool)
     ensures possible == (missing || (darwin && denied)),
 {
@@ -199,7 +219,7 @@ pub(crate) fn launch_window(remaining: u128) -> (result: Result<u64, &'static st
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e647651837c6c6e4f5caff5d056027a6186ca38800f42d09b6a4a3b34f33c38 Spawn gh in a process group and retain bounded streams and kernel status.
+// verus-boundary 0e964933df7790535cbd9a615137a246edad2f0b858696e1e689c93c8e73f1ce Run the process group, report immediate and bounded waits to after_denial and retain the status and streams in finish_call.
 pub(crate) fn run(
     root: &Path,
     executable: &Path,
@@ -257,22 +277,16 @@ pub(crate) fn run(
     // Observe once, without extending the deadline. A still-running child
     // cannot turn a denied signal into an exit race by exiting later.
     let (waited, exit_race) = if let Some(error) = &cancellation {
-        match job.wait_timeout(Duration::ZERO) {
-            Ok(Some(status)) => (
-                Ok(status),
-                possible_exit_race(
-                    cfg!(target_os = "macos"),
-                    error.raw_os_error() == Some(libc::EPERM),
-                    error.raw_os_error() == Some(libc::ESRCH),
-                ),
-            ),
-            Ok(None) => (
+        after_denial(
+            job.wait_timeout(Duration::ZERO),
+            cfg!(target_os = "macos"),
+            error.raw_os_error() == Some(libc::EPERM),
+            error.raw_os_error() == Some(libc::ESRCH),
+            || {
                 job.wait_timeout(timeout.saturating_sub(started.elapsed()))
-                    .and_then(|status| status.ok_or_else(|| io::ErrorKind::TimedOut.into())),
-                false,
-            ),
-            Err(e) => (Err(e), false),
-        }
+                    .and_then(|status| status.ok_or_else(|| io::ErrorKind::TimedOut.into()))
+            },
+        )
     } else {
         (job.wait(), false)
     };

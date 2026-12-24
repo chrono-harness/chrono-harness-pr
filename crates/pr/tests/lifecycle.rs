@@ -7049,13 +7049,28 @@ fn head_query(refs: &str) -> Value {
 
 #[cfg(not(verus_keep_ghost))]
 fn bootstrap_failure(host: &Host, expected: &str, count: usize) {
+    assert_eq!(bootstrap_error(host, count), expected);
+}
+
+// For a fast producer the signal can race with exit. A Darwin denial that
+// was not resolved by an immediate reap must follow the original error.
+#[cfg(not(verus_keep_ghost))]
+fn fast_overflow(error: &str, primary: &str) {
+    if error != primary {
+        assert!(cfg!(target_os = "macos"), "{error}");
+        let denied = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert_eq!(error, format!("{primary}; cancel process group: {denied}"));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn bootstrap_error(host: &Host, count: usize) -> String {
     let (code, result) = host.run(&open_args());
     assert_eq!(code, 2, "{result}");
     assert_eq!(result["command_exit_code"], 2);
     assert_eq!(result["outcome"], "unknown");
     assert!(!result.to_string().contains("private-marker"));
     assert!(!result.to_string().contains("private diagnostic"));
-    assert_eq!(result["error"], expected, "{result}");
     assert_eq!(result["receipts"], json!([]));
     assert!(!host.root.path().join(".chrono-harness/pr.json").exists());
     let calls = host.calls();
@@ -7066,6 +7081,7 @@ fn bootstrap_failure(host: &Host, expected: &str, count: usize) {
     ]) {
         assert_eq!(call, &json!({"args":argv,"stdin":""}));
     }
+    result["error"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -7238,12 +7254,14 @@ fn bootstrap_checks_git_and_generated_byte_limits_separately() {
     let limit = 1048576;
     let mut step = origin_query(&"x".repeat(limit + 1));
     step["exit"] = json!(9);
+    let expected = "git config --get remote.origin.url: gh output limit exceeded";
+    let fast = bootstrap(vec![step.clone()], json!({}));
+    fast_overflow(&bootstrap_error(&fast, 1), expected);
+
+    // Keep the writer live after flushing, so cancellation must kill it.
+    step["sleep_ms"] = json!(6000);
     let overflow = bootstrap(vec![step], json!({}));
-    bootstrap_failure(
-        &overflow,
-        "git config --get remote.origin.url: gh output limit exceeded",
-        1,
-    );
+    bootstrap_failure(&overflow, expected, 1);
 
     let steps = || {
         vec![
@@ -7436,6 +7454,10 @@ fn origin_failure_precedes_valid_output_and_never_creates() {
             "worktree origin process: process timed out",
         ),
         (
+            json!({"stderr":"x".repeat(4097), "sleep_ms":1800}),
+            "worktree origin process: gh output limit exceeded",
+        ),
+        (
             json!({"stderr":"x".repeat(4097)}),
             "worktree origin process: gh output limit exceeded",
         ),
@@ -7456,10 +7478,6 @@ fn origin_failure_precedes_valid_output_and_never_creates() {
         let (code, result) = run_origin(&h);
         assert_eq!(code, 2, "{result}");
         assert_eq!(result["outcome"], "unknown");
-        assert_eq!(
-            result["error"],
-            format!("{diagnostic}; see original receipt")
-        );
         assert!(result["pr"].is_null());
         assert_eq!(h.calls().len(), 3);
         let receipts = result["receipts"].as_array().unwrap();
@@ -7467,8 +7485,26 @@ fn origin_failure_precedes_valid_output_and_never_creates() {
         let receipt = &receipts[2];
         if settings.get("stderr").is_some() {
             assert_eq!(receipt["stderr_bytes"], json!(vec![b'x'; 4096]));
-            assert_eq!(receipt["failure"], "gh output limit exceeded");
+            assert_eq!(receipt["timed_out"], false);
+            let failure = receipt["failure"].as_str().unwrap();
+            assert_eq!(
+                result["error"],
+                format!("worktree origin process: {failure}; see original receipt")
+            );
+            if settings.get("sleep_ms").is_some() || receipt["exit_signal"] == libc::SIGKILL {
+                assert_eq!(receipt["exit_signal"], libc::SIGKILL);
+                assert!(receipt["exit_code"].is_null());
+                assert_eq!(failure, "gh output limit exceeded");
+            } else {
+                assert_eq!(receipt["exit_code"], 0);
+                assert!(receipt["exit_signal"].is_null());
+                fast_overflow(failure, "gh output limit exceeded");
+            }
         } else {
+            assert_eq!(
+                result["error"],
+                format!("{diagnostic}; see original receipt")
+            );
             assert_eq!(receipt["stdout_bytes"], json!(line.as_bytes()));
             assert_eq!(receipt["stderr_bytes"], json!(b"producer note"));
             if settings.get("exit").is_some() {
