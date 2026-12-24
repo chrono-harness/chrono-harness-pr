@@ -7,13 +7,51 @@ verus! {
 pub fn valid_rejection(status: u8, output_empty: bool, delivered: bool) -> (out: bool)
     ensures out == (status == 1 && output_empty && !delivered),
 { status == 1 && output_empty && !delivered }
+
+/// None leaves the inherited variable untouched. Only the full native check
+/// redirects temporary files. Cargo goes offline after the graph is accepted.
+pub(crate) fn child_environment<T>(linux: bool, offline: bool, scratch: T)
+    -> (vars: (Option<T>, Option<&'static str>))
+    ensures vars.0 == if linux { None } else { Some(scratch) },
+        vars.1 == if offline { Some("true") } else { None },
+{
+    (if linux { None } else { Some(scratch) }, if offline { Some("true") } else { None })
+}
+
+/// Bash 3 still captures the last line and checks the call record. A modern
+/// shell stops on a bad rejection before reading either subsequent receipt.
+pub(crate) fn portable_receipt<D: FnOnce() -> bool, T: FnOnce() -> bool, C: FnOnce() -> bool>(
+    legacy: bool, status: u8, empty: bool, delivered: D, tail: T, calls: C,
+) -> (code: u8)
+    requires delivered.requires(()), tail.requires(()), calls.requires(()),
+    ensures if legacy { code <= 1 && calls.ensures((), code == 0) }
+        else { exists|sent:bool| #[trigger] delivered.ensures((), sent)
+            && if status != 1 || !empty || sent { code == 1 }
+            else { exists|expected:bool| #[trigger] tail.ensures((), expected)
+                && if !expected { code == 1 }
+                   else { code <= 1 && calls.ensures((), code == 0) }
+            }
+        },
+{
+    if !legacy && !valid_rejection(status, empty, delivered()) {
+        return 1;
+    }
+    let expected = tail();
+    if !legacy && !expected {
+        return 1;
+    }
+    if calls() { 0 } else { 1 }
+}
 }
 #[cfg(not(verus_keep_ghost))]
 pub use self::system::run;
 #[cfg(not(verus_keep_ghost))]
 mod system {
-    use super::valid_rejection;
-    use crate::development_check::{Entry, Progress, Step, after, exit_status, first, public_mode};
+    use super::{child_environment, portable_receipt};
+    use crate::development_check::{
+        Entry, Missing, Progress, Step, after, checked_output, exit_status, first, native_inputs,
+        public_mode,
+    };
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
@@ -202,20 +240,21 @@ mod system {
         stem: OsString,
     }
     impl Native<'_> {
-        // verus-boundary 9722a8f60be1ed994e028d3020ca889b303a9e4c9295ed71e035defd9aae5044 Set host paths and offline environment on a child command.
+        // verus-boundary ca34bbaabbc00d324df90ee188a79ed57929b711dd3468e0d488b40af21dddb8 Apply child_environment and set the fixed toolchain and target overrides.
         fn cmd(&self, n: impl AsRef<OsStr>) -> Command {
             let mut c = Command::new(n);
             c.env_remove("RUSTUP_TOOLCHAIN")
                 .env("CARGO_TARGET_DIR", &self.target);
-            if !self.linux {
-                c.env("TMPDIR", &self.scratch);
+            let (tmp, offline) = child_environment(self.linux, self.offline, &self.scratch);
+            if let Some(dir) = tmp {
+                c.env("TMPDIR", dir);
             }
-            if self.offline {
-                c.env("CARGO_NET_OFFLINE", "true");
+            if let Some(value) = offline {
+                c.env("CARGO_NET_OFFLINE", value);
             }
             c
         }
-        // verus-boundary 8c06d988da49dc856c540cbebdd47bdec2167d10c5ae9bc69097fcd71f2beea0 Run the portable fixture and check its filesystem receipt with valid_rejection.
+        // verus-boundary aca68143f8a29edcc8dac5011486151fefdb5a30a6321d81db90edbde0a3192d Run the portable fixture and pass its file and command observations to portable_receipt.
         fn portable(&self) -> u8 {
             let offline = self.scratch.join("offline-contract");
             let suite = self.pwd.join("crates/pr/tests/contribution_queue_contract");
@@ -276,30 +315,34 @@ mod system {
                     .stderr(stderr),
             );
             let empty = fs::metadata(offline.join("response.out")).map_or(true, |m| m.len() == 0);
-            if !site.legacy && !valid_rejection(rc, empty, offline.join("delivered.jsonl").exists())
-            {
-                return 1;
-            }
-            let (_rc, last) = site.capture(
-                19,
-                self.cmd("tail")
-                    .args(["-n", "1", "response.err"])
-                    .current_dir(&offline)
-                    .env("PWD", &offline),
-            );
-            if !site.legacy && last != "AssertionError: ('unexpected request', ['unrecorded'])" {
-                return 1;
-            }
-            let (_rc, calls) = site.capture(
-                20,
-                self.cmd("cat")
-                    .arg("calls.jsonl")
-                    .current_dir(&offline)
-                    .env("PWD", &offline),
-            );
-            u8::from(calls != r#"{"args": ["unrecorded"], "stdin": ""}"#)
+            portable_receipt(
+                site.legacy,
+                rc,
+                empty,
+                || offline.join("delivered.jsonl").exists(),
+                || {
+                    let (_rc, last) = site.capture(
+                        19,
+                        self.cmd("tail")
+                            .args(["-n", "1", "response.err"])
+                            .current_dir(&offline)
+                            .env("PWD", &offline),
+                    );
+                    last == "AssertionError: ('unexpected request', ['unrecorded'])"
+                },
+                || {
+                    let (_rc, calls) = site.capture(
+                        20,
+                        self.cmd("cat")
+                            .arg("calls.jsonl")
+                            .current_dir(&offline)
+                            .env("PWD", &offline),
+                    );
+                    calls == r#"{"args": ["unrecorded"], "stdin": ""}"#
+                },
+            )
         }
-        // verus-boundary 515162fbf87072e91530e3c42ed29c9b9498b4d58e1a6b9c0e481c90f4949f82 Execute the selected development_check step with actual processes and files.
+        // verus-boundary e0ba924e340b5b5cf6f4ab547234113331e6567a976dfce9240469a9517268f3 Execute the selected development_check step and consume checked_output from the graph and library tools.
         fn step(&mut self, step: Step) -> u8 {
             let s = self.site;
             let deps = self.scratch.join("dependencies.json");
@@ -347,12 +390,16 @@ mod system {
                             .arg(deps)
                             .stdout(Stdio::null()),
                     );
-                    if rc != 0 {
-                        eprintln!("unexpected source in the product or test dependency graph")
-                    } else {
-                        self.offline = true;
+                    match checked_output(rc, true) {
+                        Ok(offline) => {
+                            self.offline = offline;
+                            0
+                        }
+                        Err(code) => {
+                            eprintln!("unexpected source in the product or test dependency graph");
+                            code
+                        }
                     }
-                    exit_status(rc, true)
                 }
                 Step::Format => s.run(
                     43,
@@ -400,12 +447,16 @@ mod system {
                             .arg(env::current_dir().unwrap_or_default().join(PRODUCT))
                             .arg(build),
                     );
-                    if rc != 0 {
-                        eprintln!("E_VERUS_COVERAGE: native library was not identified");
-                    } else {
-                        self.stem = stem;
+                    match checked_output(rc, stem) {
+                        Ok(stem) => {
+                            self.stem = stem;
+                            0
+                        }
+                        Err(code) => {
+                            eprintln!("E_VERUS_COVERAGE: native library was not identified");
+                            code
+                        }
                     }
-                    exit_status(rc, true)
                 }
                 Step::Sources => {
                     let rc = s.run(
@@ -425,22 +476,21 @@ mod system {
         }
     }
 
-    // verus-boundary 76149a11c4e7bfc49f9fea4ade5c8b4dbc8c30e654fb5c8c7f9b1512765f0b1a Allocate the scratch tree and run steps selected by first and after.
+    // verus-boundary 1dc7c719b072b4331c9efe755d17220c4c92ef9dc8cfe0099a182d6d17b1a747 Apply native_inputs to the assigned path and mode, then follow first and after.
     fn native(site: &Site<'_>, args: &[OsString]) -> u8 {
-        let Some(scratch) = env::var_os("CHRONO_NATIVE_SCRATCH")
+        let scratch = env::var_os("CHRONO_NATIVE_SCRATCH")
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-        else {
-            return site.fail(
+            .map(PathBuf::from);
+        let mode = args.first().map(|arg| arg == "--linux-process-group");
+        let (scratch, linux) = match native_inputs(scratch, mode) {
+            Ok(inputs) => inputs,
+            Err(Missing::Scratch) => return site.fail(
                 5,
                 "CHRONO_NATIVE_SCRATCH: expected the directory allocated by chrono-host-bootstrap",
                 1,
-            );
+            ),
+            Err(Missing::Mode) => return site.fail(23, "$1: unbound variable", 1),
         };
-        let Some(mode) = args.first() else {
-            return site.fail(23, "$1: unbound variable", 1);
-        };
-        let linux = mode == "--linux-process-group";
         let target = scratch.join("cargo");
         let pwd = env::var_os("PWD")
             .map(PathBuf::from)
