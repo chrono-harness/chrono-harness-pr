@@ -325,6 +325,34 @@ fn retention_stops_at_each_barrier_and_preserves_the_primary_result() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn wait_for_the_observed_pid_before_refreshing_the_original_group() {
+    use policy::gh_process::group::wait_round;
+    let leader = |pid: i32, group: i32, deadline: u64| -> (r: Result<u8, u8>)
+        ensures r == if pid == 7 && group == 7 && deadline == 99 { Ok(5u8) } else { Err(1u8) },
+    { if pid == 7 && group == 7 && deadline == 99 { Ok(5u8) } else { Err(1) } };
+    let member = |pid: i32, group: i32, deadline: u64| -> (r: Result<u8, u8>)
+        ensures r == if pid == 11 && group == 7 && deadline == 99 { Ok(5u8) } else { Err(2u8) },
+    { if pid == 11 && group == 7 && deadline == 99 { Ok(5u8) } else { Err(2) } };
+    let scan = |observed: u8, group: i32, deadline: u64| -> (r: Result<Option<i32>, u8>)
+        ensures r == if observed == 5 && group == 7 && deadline == 99 { Ok(Some(11i32)) } else { Err(3u8) },
+    { if observed == 5 && group == 7 && deadline == 99 { Ok(Some(11)) } else { Err(3) } };
+    let failed = |_exit: u8, _g: i32, _d: u64| -> (r: Result<Option<i32>, u8>) ensures r == Err(4u8),
+    { Err(4) };
+    let empty = |_exit: u8, _g: i32, _d: u64| -> (r: Result<Option<i32>, u8>) ensures r == Ok(None::<i32>),
+    { Ok(None) };
+
+    let first = wait_round(7, None, 99u64, leader, scan);
+    assert(first == Ok::<Option<i32>, u8>(Some(11i32)));
+    let next = first.unwrap();
+    let done = wait_round(7, next, 99u64, member, empty);
+    assert(done == Ok::<Option<i32>, u8>(None));
+    let denied = wait_round(7, next, 99u64, member, failed);
+    let earlier = wait_round(7, next, 99u64, leader, failed);
+    assert(denied == Err::<Option<i32>, u8>(4u8));
+    assert(earlier == Err::<Option<i32>, u8>(1u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_later_successful_wait_cannot_erase_a_refused_cancellation() {
     use policy::gh_process::{Call, after_denial, finish_call};
     let late = || -> (r:Result<u32,u8>) ensures r == Ok(0u32), { Ok(0) };
