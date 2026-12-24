@@ -823,6 +823,61 @@ fn only_verified_progress_ends_an_ordinary_wait() {
     expect_snapshot_true(policy::finish_watch_mode(true, "failed", false, false));
 }
 
+#[cfg(verus_keep_ghost)]
+fn pidfd_open_and_membership_gate_the_original_descriptor() {
+    use policy::gh_process::group::pidfd::with_pidfd;
+    let member = |pid: i32, group: i32| -> (r: Result<bool, u8>)
+        ensures r == if group != 7 { Err(6u8) } else { Ok(pid == 11) },
+    { if group != 7 { Err(6) } else { Ok(pid == 11) } };
+    let wait = |fd: u32| -> (r: Result<(), u8>)
+        ensures r == if fd == 19 { Err(9u8) } else { Ok(()) },
+    { if fd == 19 { Err(9) } else { Ok(()) } };
+    let gone = with_pidfd(11, 7, Err((Some(3), 4u8)), 3, member, wait);
+    let denied = with_pidfd(11, 7, Err((None, 5u8)), 3, member, wait);
+    let moved = with_pidfd(12, 7, Ok(19u32), 3, member, wait);
+    let failed = with_pidfd(11, 8, Ok(19u32), 3, member, wait);
+    let waited = with_pidfd(11, 7, Ok(19u32), 3, member, wait);
+    assert(gone.is_ok() && moved.is_ok());
+    assert(denied matches Err(5u8));
+    assert(failed matches Err(6u8));
+    assert(waited matches Err(9u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn pidfd_poll_preserves_timeout_error_and_event_identity() {
+    use policy::gh_process::group::pidfd::{poll_millis, poll_until, PollFailure};
+    let a = poll_millis(0);
+    let b = poll_millis(2147483646);
+    let c = poll_millis(u128::MAX);
+    assert(a == 1 && b == i32::MAX && c == i32::MAX);
+    let remaining = |end: u64| -> (r: Result<u128, u8>)
+        ensures r == if end == 99 { Ok(5u128) } else { Err(7u8) },
+    { if end == 99 { Ok(5) } else { Err(7) } };
+    let poll = |event: i16, ms: i32| -> (r: Result<(i32, i16), (Option<i32>, u8)>)
+        ensures r == if ms != 6 { Err((None, 1u8)) }
+            else if event == 8 { Err((Some(5i32), 2u8)) }
+            else if event == 4 { Ok((0i32, 16i16)) }
+            else { Ok((1i32, 1i16)) },
+    {
+        if ms != 6 { Err((None, 1)) }
+        else if event == 8 { Err((Some(5), 2)) }
+        else if event == 4 { Ok((0, 16)) }
+        else { Ok((1, 1)) }
+    };
+    let expired = poll_until(0u64, 1, 16, 4, remaining, poll);
+    let failed = poll_until(99u64, 8, 16, 4, remaining, poll);
+    let timeout = poll_until(99u64, 4, 16, 4, remaining, poll);
+    let wrong = poll_until(99u64, 16, 16, 4, remaining, poll);
+    let exit = poll_until(99u64, 1, 16, 4, remaining, poll);
+    assert((1i16 & (16i16 | 16i16)) == 0i16) by(bit_vector);
+    assert((1i16 & (1i16 | 16i16)) == 1i16) by(bit_vector);
+    assert(expired matches Err(PollFailure::System(7u8)));
+    assert(failed matches Err(PollFailure::System(2u8)));
+    assert(timeout matches Err(PollFailure::Timeout));
+    assert(wrong matches Err(PollFailure::Unexpected));
+    assert(exit.is_ok());
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn group_exit_requires_observed_absence_or_the_requested_pidfd_event() {
     if !policy::confirmed_absent(-1, true) { panic!(); }
