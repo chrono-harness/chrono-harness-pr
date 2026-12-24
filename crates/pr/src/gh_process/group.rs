@@ -140,6 +140,124 @@ pub fn observed_pidfd_event(count: i32, returned: i16, requested: i16, hangup: i
     count > 0 && (returned & (requested | hangup)) != 0
 }
 }
+
+// Both proof roots and the Rust tests exercise this Linux policy on macOS.
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
+pub(crate) mod pidfd {
+    use super::observed_pidfd_event;
+    #[cfg(not(verus_keep_ghost))]
+    use verus_builtin_macros::verus;
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::*;
+
+    verus! {
+    /// Keep the opened descriptor alive during the group lookup and the entire wait.
+    pub(crate) fn with_pidfd<F, E, M, W>(
+        pid: i32, group: i32, opened: Result<F, (Option<i32>, E)>, missing: i32, member: M, wait: W,
+    ) -> (out: Result<(), E>)
+        where M: FnOnce(i32, i32) -> Result<bool, E>,
+              W: FnOnce(F) -> Result<(), E>,
+        requires member.requires((pid, group)), forall|fd: F| wait.requires((fd,)),
+        ensures match opened {
+            Err((code, error)) => out == if code == Some(missing) { Ok(()) } else { Err(error) },
+            Ok(fd) => exists|lookup: Result<bool, E>|
+                #[trigger] member.ensures((pid, group), lookup)
+                && match lookup {
+                    Err(e) => out == Err::<(), E>(e),
+                    Ok(false) => out == Ok::<(), E>(()),
+                    Ok(true) => wait.ensures((fd,), out),
+                },
+        },
+    {
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err((code, error)) => return if code == Some(missing) { Ok(()) } else { Err(error) },
+        };
+        match member(pid, group) {
+            Err(e) => Err(e),
+            Ok(false) => Ok(()),
+            Ok(true) => wait(fd),
+        }
+    }
+
+    /// The kernel takes a signed millisecond count. Round up without overflowing.
+    pub(crate) fn poll_millis(ms: u128) -> (timeout: i32)
+        ensures timeout as int == if ms < i32::MAX as u128 { ms + 1 } else { i32::MAX as int },
+    {
+        if ms < i32::MAX as u128 { (ms as i32) + 1 } else { i32::MAX }
+    }
+
+    #[cfg_attr(test, derive(Debug, PartialEq))]
+    pub(crate) enum PollFailure<E> {
+        Timeout,
+        Unexpected,
+        System(E),
+    }
+
+    type PollResult<E> = Result<(i32, i16), (Option<i32>, E)>;
+
+    pub(crate) open spec fn poll_outcome<E>(
+        result: PollResult<E>, requested: i16, hangup: i16, interrupted: i32,
+    ) -> Option<Result<(), PollFailure<E>>> {
+        match result {
+            Err((code, error)) => if code == Some(interrupted) { None }
+                else { Some(Err(PollFailure::System(error))) },
+            Ok((count, flags)) => if count == 0 { Some(Err(PollFailure::Timeout)) }
+                else if count > 0 && (flags & (requested | hangup)) != 0 { Some(Ok(())) }
+                else { Some(Err(PollFailure::Unexpected)) },
+        }
+    }
+
+    /// Interrupted polls recalculate the remaining budget against the same deadline.
+    #[verifier::exec_allows_no_decreases_clause]
+    pub(crate) fn poll_until<D: Copy, E, R, P>(
+        deadline: D, requested: i16, hangup: i16, interrupted: i32, remaining_ms: R, poll: P,
+    ) -> (out: Result<(), PollFailure<E>>)
+        where R: Fn(D) -> Result<u128, E>, P: Fn(i16, i32) -> PollResult<E>,
+        requires
+            remaining_ms.requires((deadline,)),
+            forall|ms: i32| poll.requires((requested, ms)),
+        ensures
+            exists|time: Result<u128, E>| #[trigger] remaining_ms.ensures((deadline,), time)
+                && match time {
+                    Err(e) => out == Err::<(), PollFailure<E>>(PollFailure::System(e)),
+                    Ok(ms) => exists|timeout: i32, result: PollResult<E>|
+                        #[trigger] poll.ensures((requested, timeout), result)
+                        && timeout as int == (if ms < i32::MAX as u128 { ms + 1 } else { i32::MAX as int })
+                        && poll_outcome(result, requested, hangup, interrupted) == Some(out),
+                },
+    {
+        let ghost mut may_retry = true;
+        loop
+            invariant
+                remaining_ms.requires((deadline,)),
+                forall|ms: i32| poll.requires((requested, ms)),
+                may_retry,
+        {
+            // A clock error ends this wait. Only an interrupted poll permits another read.
+            proof { may_retry = false; }
+            let ms = match remaining_ms(deadline) {
+                Err(e) => return Err(PollFailure::System(e)),
+                Ok(ms) => ms,
+            };
+            let timeout = poll_millis(ms);
+            let result = poll(requested, timeout);
+            proof { may_retry = poll_outcome(result, requested, hangup, interrupted).is_none(); }
+            match result {
+                Err((code, e)) => {
+                    if code != Some(interrupted) { return Err(PollFailure::System(e)); }
+                }
+                Ok((count, flags)) => {
+                    if observed_pidfd_event(count, flags, requested, hangup) { return Ok(()); }
+                    if count == 0 { return Err(PollFailure::Timeout); }
+                    return Err(PollFailure::Unexpected);
+                }
+            }
+        }
+    }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 use std::io;
 #[cfg(not(verus_keep_ghost))]
@@ -366,49 +484,53 @@ fn linux_wait_exit(pid: libc::pid_t, group: libc::pid_t, deadline: Instant) -> i
 }
 
 #[cfg(all(target_os = "linux", not(verus_keep_ghost)))]
-// verus-boundary 038d131d6eb2089ce7b282c4ee2237152a44174a259e79e86fd543278530e683 Poll the kernel descriptor and apply observed_pidfd_event.
+// verus-boundary 455238f2c1e58a43bd0d79761de46fec410969fc5e18fdbaf97e667ff1746691 Supply the Linux pidfd, clock and poll observations to with_pidfd and poll_until.
 fn wait_pidfd(
     pid: libc::pid_t,
     group: libc::pid_t,
     deadline: Instant,
     event: libc::c_short,
 ) -> io::Result<()> {
+    use pidfd::{PollFailure, poll_until, with_pidfd};
+
+    // SAFETY: pidfd_open takes a PID and zero flags and returns a new descriptor on success.
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
-    if raw < 0 {
+    let opened = if raw < 0 {
         let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(error)
-        };
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    if !belongs_to_group(pid, group)? {
-        return Ok(());
-    }
-    let mut ev = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: event,
-        revents: 0,
+        Err((error.raw_os_error(), error))
+    } else {
+        // SAFETY: the new descriptor has no other owner.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
     };
-    loop {
-        let timeout = remaining(deadline)?;
-        let millis = i32::try_from(timeout.as_millis().saturating_add(1)).unwrap_or(i32::MAX);
-        let n = unsafe { libc::poll(&mut ev, 1, millis) };
-        if observed_pidfd_event(n, ev.revents, event, libc::POLLHUP) {
-            return Ok(());
-        }
-        if n > 0 {
-            return Err(io::Error::other("unexpected pidfd event"));
-        }
-        if n == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
+    with_pidfd(pid, group, opened, libc::ESRCH, belongs_to_group, |fd| {
+        poll_until(
+            deadline,
+            event,
+            libc::POLLHUP,
+            libc::EINTR,
+            |end| remaining(end).map(|duration| duration.as_millis()),
+            |events, millis| {
+                let mut ev = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events,
+                    revents: 0,
+                };
+                // SAFETY: ev is writable for one pollfd and fd is alive throughout the call.
+                let count = unsafe { libc::poll(&mut ev, 1, millis) };
+                if count < 0 {
+                    let error = io::Error::last_os_error();
+                    Err((error.raw_os_error(), error))
+                } else {
+                    Ok((count, ev.revents))
+                }
+            },
+        )
+        .map_err(|failure| match failure {
+            PollFailure::System(error) => error,
+            PollFailure::Timeout => io::ErrorKind::TimedOut.into(),
+            PollFailure::Unexpected => io::Error::other("unexpected pidfd event"),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -492,5 +614,122 @@ mod tests {
             ],
             Err(libc::EINTR),
         );
+    }
+
+    #[test]
+    fn pidfd_lookup_and_wait_only_run_for_an_open_member() {
+        use super::pidfd::with_pidfd;
+        use std::cell::Cell;
+
+        for (opened, lookup, expected, calls) in [
+            (Err((Some(3), 10)), Ok(true), Ok(()), 0),
+            (Err((Some(1), 11)), Ok(true), Err(11), 0),
+            (Err((None, 12)), Ok(true), Err(12), 0),
+            (Ok(42), Err(13), Err(13), 1),
+            (Ok(42), Ok(false), Ok(()), 1),
+            (Ok(42), Ok(true), Err(14), 2),
+        ] {
+            let step = Cell::new(0);
+            let observed = with_pidfd(
+                11,
+                7,
+                opened,
+                3,
+                |pid, group| {
+                    assert_eq!((step.replace(1), pid, group), (0, 11, 7));
+                    lookup
+                },
+                |fd| {
+                    assert_eq!((step.replace(2), fd), (1, 42));
+                    Err(14)
+                },
+            );
+            assert_eq!((observed, step.get()), (expected, calls));
+        }
+    }
+
+    #[test]
+    fn interrupted_pidfd_wait_rechecks_the_original_deadline() {
+        use super::pidfd::{PollFailure, poll_millis, poll_until};
+        use std::cell::Cell;
+
+        assert_eq!(poll_millis(0), 1);
+        assert_eq!(poll_millis(2147483645), 2147483646);
+        assert_eq!(poll_millis(2147483646), i32::MAX);
+        assert_eq!(poll_millis(2147483647), i32::MAX);
+        assert_eq!(poll_millis(u128::MAX), i32::MAX);
+
+        for (terminal, expected) in [
+            (Ok((1, 16)), Ok(())),
+            (Ok((1, 1)), Err(PollFailure::Unexpected)),
+            (Ok((1, 8)), Err(PollFailure::Unexpected)),
+            (Ok((0, 16)), Err(PollFailure::Timeout)),
+            (Err((Some(5), 41)), Err(PollFailure::System(41))),
+            (Err((None, 42)), Err(PollFailure::System(42))),
+        ] {
+            let step = Cell::new(0);
+            let result = poll_until(
+                99,
+                16,
+                16,
+                4,
+                |end| {
+                    assert_eq!(end, 99);
+                    let index = step.get();
+                    step.set(index + 1);
+                    match index {
+                        0 => Ok(15),
+                        2 => Ok(4),
+                        4 => Ok(0),
+                        _ => panic!("unexpected clock read"),
+                    }
+                },
+                |event, millis| {
+                    assert_eq!(event, 16);
+                    let index = step.get();
+                    step.set(index + 1);
+                    match (index, millis) {
+                        (1, 16) | (3, 5) => Err((Some(4), 40)),
+                        (5, 1) => terminal,
+                        _ => panic!("unexpected poll"),
+                    }
+                },
+            );
+            assert_eq!((result, step.get()), (expected, 6));
+        }
+        let hangup = poll_until(
+            99,
+            1,
+            16,
+            4,
+            |_| Ok::<_, i32>(0),
+            |event, millis| {
+                assert_eq!((event, millis), (1, 1));
+                Ok((1, 16))
+            },
+        );
+        assert_eq!(hangup, Ok(()));
+
+        let step = Cell::new(0);
+        let expired = poll_until(
+            99,
+            1,
+            16,
+            4,
+            |end| {
+                assert_eq!(end, 99);
+                match step.replace(step.get() + 1) {
+                    0 => Ok(2),
+                    2 => Err(43),
+                    _ => panic!("read the clock after its first error"),
+                }
+            },
+            |event, millis| {
+                assert_eq!((event, millis), (1, 3));
+                assert_eq!(step.replace(2), 1);
+                Err((Some(4), 40))
+            },
+        );
+        assert_eq!((expired, step.get()), (Err(PollFailure::System(43)), 3));
     }
 }
