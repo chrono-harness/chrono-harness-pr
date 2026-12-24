@@ -22,19 +22,37 @@ mod launcher {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+#[path = "../../../.chrono-harness/setup_check_retention.rs"]
+mod retention;
+#[cfg(not(verus_keep_ghost))]
 mod cases {
     use std::{
         env,
         ffi::OsStr,
         fs,
-        io::Write,
-        os::unix::{ffi::OsStrExt, fs::symlink, process::CommandExt},
+        io::{Read, Write},
+        os::{
+            fd::{AsFd, OwnedFd},
+            unix::{ffi::OsStrExt, fs::symlink, net::UnixStream, process::CommandExt},
+        },
         path::{Path, PathBuf},
-        process::{Command, ExitCode},
+        process::{Command, ExitCode, Stdio},
     };
 
     fn name(path: &Path) -> &str {
         path.file_name().unwrap().to_str().unwrap()
+    }
+
+    const STAGE: &str = ".chrono-harness/.check-retention.stage ";
+    const POLICY: &str = ".chrono-harness/retention.json";
+
+    // Only mktemp's stderr and ln's stdout pass through the installer unchanged.
+    fn barrier(channel: impl AsFd) {
+        let mut pipe = fs::File::from(channel.as_fd().try_clone_to_owned().unwrap());
+        pipe.write_all(b"!").unwrap();
+        let mut ack = [0];
+        pipe.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, *b"+");
     }
 
     fn fixture(program: &str, args: &[String]) -> u8 {
@@ -62,6 +80,26 @@ mod cases {
             return 37;
         }
         match program {
+            "mktemp" => {
+                assert_eq!(args, [".chrono-harness/.check-retention.XXXXXXXX"]);
+                if fail == "killed" {
+                    // SAFETY: terminate only this Rust fixture, without a core dump.
+                    unsafe { libc::raise(libc::SIGKILL) };
+                    unreachable!();
+                }
+                fs::File::create_new(STAGE).unwrap();
+                if fail == "stop-stage" {
+                    barrier(std::io::stderr());
+                }
+                println!("{STAGE}\n");
+            }
+            "ln" => {
+                assert_eq!(args, [STAGE, POLICY]);
+                fs::hard_link(STAGE, POLICY).unwrap();
+                if fail == "stop-link" {
+                    barrier(std::io::stdout());
+                }
+            }
             "mkdir" => fs::create_dir(&args[0]).unwrap(),
             "cp" => {
                 let dir = Path::new(args.last().unwrap());
@@ -447,7 +485,97 @@ mod cases {
         }
     }
 
+    fn install(fault: &str, signal: Option<i32>, code: i32, published: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".chrono-harness")).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let exe = env::current_exe().unwrap();
+        match fault {
+            "missing" => {}
+            "denied" => fs::write(bin.join("mktemp"), b"").unwrap(),
+            _ => symlink(&exe, bin.join("mktemp")).unwrap(),
+        }
+        symlink(&exe, bin.join("ln")).unwrap();
+        let log = root.join("calls");
+        fs::write(&log, b"").unwrap();
+        let mut cmd = Command::new(&exe);
+        cmd.arg0("retention-setup")
+            .current_dir(&root)
+            .env("PATH", &bin)
+            .env("CHECK_TEST_LOG", &log)
+            .env("CHECK_TEST_FAIL", fault)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = if let Some(sig) = signal {
+            let (mut channel, peer) = UnixStream::pair().unwrap();
+            let fd = Stdio::from(OwnedFd::from(peer));
+            if fault == "stop-stage" {
+                cmd.stderr(fd);
+            } else {
+                cmd.stdout(fd);
+            }
+            let child = cmd.spawn().unwrap();
+            drop(cmd);
+            let mut ready = [0];
+            let waiting = channel.read_exact(&mut ready).is_ok() && ready == *b"!";
+            let pid = i32::try_from(child.id()).unwrap();
+            // SAFETY: the helper is blocked and this is our own unreaped child.
+            let sent = waiting && pid > 1 && unsafe { libc::kill(pid, sig) } == 0;
+            if waiting {
+                channel.write_all(b"+").unwrap();
+            }
+            channel.shutdown(std::net::Shutdown::Write).unwrap();
+            let result = child.wait_with_output().unwrap();
+            let mut extra = Vec::new();
+            channel.read_to_end(&mut extra).unwrap();
+            assert!(
+                sent && extra.is_empty(),
+                "{fault} {sig} {extra:?} {result:?}"
+            );
+            result
+        } else {
+            cmd.output().unwrap()
+        };
+        assert_eq!(out.status.code(), Some(code), "{fault} {signal:?} {out:?}");
+        assert!(out.stdout.is_empty());
+        match fault {
+            "missing" | "denied" => assert!(out.stderr.starts_with(b"mktemp: ")),
+            "mktemp" => assert_eq!(out.stderr, b"fixture rejected mktemp\n"),
+            "ln" => assert_eq!(
+                out.stderr,
+                b"cannot install .chrono-harness/retention.json\n"
+            ),
+            _ => assert!(out.stderr.is_empty()),
+        }
+        let calls = fs::read_to_string(log).unwrap();
+        let expected: &[&str] = match fault {
+            "missing" | "denied" => &[],
+            "mktemp" | "killed" | "stop-stage" => &["mktemp"],
+            _ => &["mktemp", "ln"],
+        };
+        let names: Vec<_> = calls
+            .lines()
+            .map(|row| {
+                let entry: serde_json::Value = serde_json::from_str(row).unwrap();
+                entry[0].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(names, expected);
+        assert!(!root.join(STAGE).exists());
+        assert_eq!(root.join(POLICY).exists(), published);
+        if published {
+            let policy: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join(POLICY)).unwrap()).unwrap();
+            assert_eq!(policy["schema"], "chrono-output-retention/v2");
+        }
+    }
+
     pub fn run() -> ExitCode {
+        if env::args_os().next().as_deref() == Some(OsStr::new("retention-setup")) {
+            return super::retention::main();
+        }
         if env::args_os().next().as_deref() == Some(OsStr::new("development-check")) {
             return super::launcher::invoke();
         }
@@ -478,6 +606,16 @@ mod cases {
             fs::write(suite.join(input), input).unwrap();
         }
         expect(root);
+        install("", None, 0, true);
+        install("missing", None, 127, false);
+        install("denied", None, 126, false);
+        install("mktemp", None, 37, false);
+        install("killed", None, 1, false);
+        install("ln", None, 1, false);
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            install("stop-stage", Some(signal), 1, false);
+            install("stop-link", Some(signal), 1, true);
+        }
         ExitCode::SUCCESS
     }
 }

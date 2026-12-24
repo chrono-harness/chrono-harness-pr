@@ -1,5 +1,6 @@
 //! Pull request check and snapshot outcome classification with a single Verus owner.
 #![allow(unexpected_cfgs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -88,7 +89,7 @@ pub use client::contribution_queue::{
 
 /// Bind the standard UTF-8 and whitespace observations to the creation policy.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5722265084d72ee43a6344857206d87c208405c85164ce85cdbc9a0712ba36f9 Apply Rust UTF-8 and whitespace decoding before creation_number.
+// verus-boundary a0a72f1699e72300de0c89dc9cd07d3d958f02051dc138357c2859f382d2dd5a Apply Rust UTF-8 and whitespace decoding before creation_number.
 pub fn decode_creation_receipt(stdout: &[u8], repository: &str) -> Result<u64, &'static str> {
     let url = std::str::from_utf8(stdout)
         .ok()

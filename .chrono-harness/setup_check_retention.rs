@@ -174,10 +174,59 @@ pub fn setup(
     result
 }
 
+/// Process creation distinguishes a missing program from a failed exec.
+/// A child terminated by a signal has no exit code.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == match observed {
+    Err(true) => Err(127i32),
+    Err(false) => Err(126i32),
+    Ok((None, _)) => Err(1i32),
+    Ok((Some(code), bytes)) => if code == 0 { Ok(bytes) } else { Err(code) },
+}))]
+pub(crate) fn stage_output<T>(observed: Result<(Option<i32>, T), bool>) -> Result<T, i32> {
+    match observed {
+        Err(missing) => Err(if missing { 127 } else { 126 }),
+        Ok((Some(0), bytes)) => Ok(bytes),
+        Ok((Some(code), _)) => Err(code),
+        Ok((None, _)) => Err(1),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (code == Some(0i32))))]
+pub(crate) fn link_success(code: Option<i32>) -> bool {
+    matches!(code, Some(0))
+}
+
+/// Command substitution removes trailing line feeds only, even on non-UTF-8 paths.
+#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures n <= bytes.len(),
+    n > 0 ==> bytes@[n - 1] != 10,
+    forall|j:int| n <= j < bytes.len() ==> #[trigger] bytes@[j] == 10,
+))]
+pub(crate) fn path_len(bytes: &[u8]) -> usize {
+    let mut n = bytes.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant n <= bytes.len(),
+        forall|j:int| n <= j < bytes.len() ==> #[trigger] bytes@[j] == 10,
+        decreases n
+    ))]
+    while n > 0 && bytes[n - 1] == b'\n' {
+        n -= 1;
+    }
+    n
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    code == match result { Ok(()) => 0u8, Err(e) => e },
+))]
+pub(crate) fn setup_exit(result: Result<(), u8>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[allow(dead_code)]
-// verus-boundary d513d0a7fca3abe689f0a32f9f6390b1104fc65dbd60b360a17c734edf774013 Install signal handlers and invoke filesystem staging helpers.
-fn main() -> std::process::ExitCode {
+// verus-boundary e46e71c97c5b16660f306c5d7e2c2b9ee374a3a1d53368f1e457f9127756f03f Install handlers and pass process results to stage_output, path_len, link_success and setup_exit.
+pub(crate) fn main() -> std::process::ExitCode {
     use std::{
         ffi::OsString,
         os::unix::ffi::OsStringExt,
@@ -206,32 +255,24 @@ fn main() -> std::process::ExitCode {
                 .arg(parent.join(".check-retention.XXXXXXXX"))
                 .stderr(Stdio::inherit())
                 .output()
+                .map(|out| (out.status.code(), out.stdout))
                 .map_err(|e| {
                     eprintln!("mktemp: {e}");
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        127u8
-                    } else {
-                        126u8
-                    }
-                })?;
-            if !out.status.success() {
-                return Err(out.status.code().unwrap_or(1) as u8);
-            }
-            let mut name = out.stdout;
-            while name.last() == Some(&b'\n') {
-                name.pop();
-            }
+                    e.kind() == std::io::ErrorKind::NotFound
+                });
+            let mut name = stage_output(out).map_err(|code| code as u8)?;
+            name.truncate(path_len(&name));
             Ok(PathBuf::from(OsString::from_vec(name)))
         },
         |tmp, path| {
-            Command::new("ln")
+            let status = Command::new("ln")
                 .arg(tmp)
                 .arg(path)
                 .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+                .status();
+            link_success(status.ok().and_then(|s| s.code()))
         },
         || STOP.load(Ordering::Relaxed),
     );
-    ExitCode::from(result.err().unwrap_or(0))
+    ExitCode::from(setup_exit(result))
 }
