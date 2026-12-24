@@ -1551,6 +1551,42 @@ fn deployed_check_launchers_match_the_replayed_pair() {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn first_marker_wins(text: &[u8], first: usize, second: usize)
+    requires
+        first < second,
+        policy::prefix_at(text@, first as int, " (os error ".spec_bytes()),
+        policy::prefix_at(text@, second as int, " (os error ".spec_bytes()),
+        forall|i: int| 0 <= i < first ==> !(#[trigger] policy::prefix_at(text@, i, " (os error ".spec_bytes())),
+{
+    let end = policy::reason_end(text);
+    assert(end == first && end < second);
+}
+
+fn public_check_failures_and_source() {
+    use check_command::{route, after_install, check_source, Entry};
+    let worker = route(true, &[51u8], 0, false, false);
+    let scratch = route(false, &[48u8,51u8], 1, true, false);
+    let local = route(false, &[], 0, false, false);
+    let usage = route(false, &[53u8], 2, false, true);
+    assert(worker.0 && worker.1 is None);
+    assert(!scratch.0 && scratch.1 == Some(Entry::Scratch));
+    assert(!local.0 && local.1 == Some(Entry::Local));
+    assert(!usage.0 && usage.1 == Some(Entry::Usage));
+    let absent = || -> (o: Option<u8>) ensures o is None, { None };
+    let present = || -> (o: Option<u8>) ensures o == Some(42u8), { Some(42u8) };
+    let check = |path: u8| -> (code: u8) ensures code == path, { path };
+    let stopped = after_install(37, absent, check);
+    let missing = after_install(0, absent, check);
+    let checked = after_install(0, present, check);
+    assert(stopped == Ok::<u8,u8>(37));
+    assert(missing == Err::<u8,u8>(1));
+    assert(checked == Ok::<u8,u8>(42));
+    let default = check_source(None, false, 7u8);
+    let empty = check_source(Some(0u8), true, 7u8);
+    let explicit = check_source(Some(8u8), false, 7u8);
+    assert(default == 7 && empty == 7 && explicit == 8);
+}
+
 fn child_exit_and_command_failure_checkpoints() {
     use check_process::{child_status, command_failure};
     let normal = child_status(Some(37), Some(9));
