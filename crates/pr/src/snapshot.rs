@@ -281,42 +281,56 @@ struct Events {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e6b17baef910d2739d91fb56e43c305de39c94f1613cc37b29a115a31ec377f7 Project repository-local reusable workflow paths and merge refs into event_ref.
+// verus-boundary c522cad3bc6922faac7c2daf0a4274689935d3e69ea20f458212eb8761df822b Decode reusable workflow pins and project repository-local merge refs into event_ref.
 fn merge_evidence<'a>(run: &'a Value, repo: &str) -> Result<Option<(u64, &'a str)>, String> {
     let mut evidence = None;
-    let prefix = format!("{repo}/.github/workflows/");
     let references = run["referenced_workflows"]
         .as_array()
         .ok_or("missing Actions merge evidence")?;
-    if references.is_empty() {
-        return Ok(None);
-    }
     for item in references {
-        let Some(reference) = text_at(item, "/ref").and_then(|s| s.strip_prefix("refs/pull/"))
-        else {
+        let invalid = "invalid Actions workflow reference";
+        let oid = field(item, "/sha")?;
+        let (owner_repo, workflow) = field(item, "/path")?
+            .split_once("/.github/workflows/")
+            .ok_or(invalid)?;
+        let (file, version) = workflow.split_once('@').ok_or(invalid)?;
+        if !crate::valid_repository(owner_repo)
+            || file.contains('/')
+            || !(file.ends_with(".yml") || file.ends_with(".yaml"))
+        {
+            return Err(invalid.into());
+        }
+        let raw = item
+            .get("ref")
+            .map(|value| value.as_str().ok_or(invalid))
+            .transpose()?;
+        let Some(reference) = raw.and_then(|s| s.strip_prefix("refs/pull/")) else {
+            let named = raw
+                .map(|s| {
+                    s.strip_prefix("refs/tags/")
+                        .or_else(|| s.strip_prefix("refs/heads/"))
+                        .filter(|name| crate::branch(name))
+                        .map(|name| (s, name))
+                        .ok_or(invalid)
+                })
+                .transpose()?;
+            if !verified_snapshot::workflow_pin(oid, version, named) {
+                return Err(invalid.into());
+            }
             continue;
         };
         let number = reference
             .strip_suffix("/merge")
             .and_then(|s| verified_snapshot::parse_pr_number(s.as_bytes(), 0))
             .ok_or("invalid Actions merge reference")?;
-        let oid = field(item, "/sha")?;
-        let local = field(item, "/path")?
-            .strip_prefix(&prefix)
-            .and_then(|s| s.split_once('@'))
-            .is_some_and(|(file, version)| {
-                !file.is_empty() && !file.contains('/') && version == oid
-            });
         evidence = Some(verified_snapshot::event_ref(
             evidence,
             number,
             oid,
-            local && reference == format!("{number}/merge"),
+            owner_repo == repo && version == oid && reference == format!("{number}/merge"),
         )?);
     }
-    evidence
-        .map(Some)
-        .ok_or_else(|| "missing Actions merge evidence".into())
+    Ok(evidence)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -350,7 +364,7 @@ fn action_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ab0ba176222668e16a006536f0cf2fbb0c16ab4d530a068f0b5684543d20c05a Decode run sources, UTC seconds and merge_evidence for source_event or target_event.
+// verus-boundary 215da14679fb5b25c560428c080906f4dcd5dddb8ba6482eb83238c415fd4506 Decode run sources, UTC seconds and merge_evidence for source_event or target_event.
 fn run_target(
     pr: &Value,
     result: &Snapshot,
@@ -380,16 +394,23 @@ fn run_target(
     let links = run["pull_requests"]
         .as_array()
         .ok_or("missing Actions associations")?;
-    let matches = match links.as_slice() {
-        [] => result.head_repository != repo,
-        [link] => {
+    let link = match links.as_slice() {
+        [] => None,
+        [link] => Some(
             link["number"] == result.number
                 && link["head"]["ref"] == result.branch
                 && link["head"]["sha"] == result.head
-                && link["base"]["ref"] == pr["baseRefName"]
-        }
-        _ => false,
+                && link["base"]["ref"] == pr["baseRefName"],
+        ),
+        _ => Some(false),
     };
+    let unique = verified_snapshot::source_association(
+        shared,
+        link,
+        result.head_repository != repo,
+        result.merge_commit.is_some(),
+        pr.get("potentialMergeCommit").is_some_and(Value::is_null),
+    );
     let opened = field(pr, "/createdAt")?;
     let created = field(run, "/created_at")?;
     let utc =
@@ -398,7 +419,7 @@ fn run_target(
         repo_head,
         event == "pull_request",
         source,
-        !shared && matches,
+        unique,
         utc(opened) && utc(created) && created >= opened,
     )?)
 }
@@ -467,7 +488,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 83aa20800ce10909719f3d7d2526cb1834b2bc640dd63b66055db27094857acf Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
+// verus-boundary b9d504bd5bf501fa252cfe6034a835889f7f8b72ffd000d6731de485a994c367 Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -786,6 +807,7 @@ pub(crate) fn evaluate_checks(
         listing = Some(rows);
     }
     let mut attempts = BTreeMap::new();
+    let mut unresolved = BTreeSet::new();
     for (name, state, node, empty, workflow, origin) in selected {
         let suite = &node["checkSuite"];
         if let verified_snapshot::Origin::PullRequest = origin {
@@ -798,7 +820,7 @@ pub(crate) fn evaluate_checks(
                 workflow,
                 run["runAttempt"].as_u64().ok_or("missing run attempt")?,
             );
-            if !verified_snapshot::current_run(
+            match verified_snapshot::current_run(
                 expected,
                 (event.suite, event.workflow, event.attempt),
                 event.sequence,
@@ -806,7 +828,12 @@ pub(crate) fn evaluate_checks(
                 event.target,
                 event.completed,
             )? {
-                continue;
+                LatestCheck::Superseded => continue,
+                LatestCheck::Unresolved if !empty => {
+                    unresolved.insert(name);
+                    continue;
+                }
+                LatestCheck::Current | LatestCheck::Unresolved => {}
             }
             if event.attempt > 1 && !empty {
                 let key = (id, event.attempt);
@@ -832,6 +859,7 @@ pub(crate) fn evaluate_checks(
                 };
                 let check = node["databaseId"].as_u64().ok_or("missing check ID")?;
                 let Some(job) = jobs.get(&check) else {
+                    unresolved.insert(name);
                     continue;
                 };
                 if job["name"] != name
@@ -867,10 +895,11 @@ pub(crate) fn evaluate_checks(
     result.empty_latest = !empty_names.is_empty();
     let mut states = Vec::with_capacity(required.len());
     for name in required {
+        let waiting = unresolved.contains(name.as_str());
         let state = verified_snapshot::required_check_state(
             current.get(name.as_str()).copied(),
-            result.empty_latest,
-            empty_names.contains(name.as_str()),
+            result.empty_latest || waiting,
+            empty_names.contains(name.as_str()) || waiting,
             legacy_receipt,
         );
         if let CheckClass::Unknown = verified_snapshot::classify_check(state) {
@@ -887,6 +916,7 @@ pub(crate) fn evaluate_checks(
         result.outcome,
         shared,
         events.runs.values().any(|event| !event.target),
+        !unresolved.is_empty(),
         listing.is_some(),
         args.values.contains_key("--run"),
     );

@@ -459,7 +459,7 @@ verus! {
 
 #[cfg(verus_keep_ghost)]
 fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: &str, attempt: u64) {
-    use policy::{check_origin, current_run, target_event, Origin};
+    use policy::{check_origin, current_run, target_event, LatestCheck, Origin};
     let app = Some(15368u64);
     let shared = check_origin(app, app, false, true, true, true, true);
     let foreign = check_origin(app, Some(17), false, false, false, true, false);
@@ -476,8 +476,9 @@ fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: 
     assert(status == Ok::<Origin,&str>(Origin::Commit));
     assert((target == Ok::<bool,&str>(true)) == (merge@ == other@));
     assert(sibling == Ok::<bool,&str>(false));
-    assert((latest == Ok::<bool,&str>(true)) == (attempt == 2));
-    assert(old == Ok::<bool,&str>(false) && running == Ok::<bool,&str>(false));
+    assert((latest == Ok::<LatestCheck,&str>(LatestCheck::Current)) == (attempt == 2));
+    assert(old == Ok::<LatestCheck,&str>(LatestCheck::Superseded));
+    assert(running == Ok::<LatestCheck,&str>(LatestCheck::Unresolved));
     assert(page == Ok::<bool,&str>(false) && lost.is_err());
 }
 
@@ -489,11 +490,42 @@ fn pending_shared_pr_defers_merge_and_terminal_results_skip_extra_runs(
     let states = [missing];
     let checks = policy::fold_required_checks(&states);
     let outcome = policy::snapshot_outcome_label(checks);
-    let waiting = policy::pending_actions(outcome, true, false, false, requested);
-    let green = policy::pending_actions("passed", shared, foreign, listed, requested);
-    let red = policy::pending_actions("failed", shared, foreign, listed, requested);
+    let waiting = policy::pending_actions(outcome, true, false, false, false, requested);
+    let green = policy::pending_actions("passed", shared, foreign, true, listed, requested);
+    let red = policy::pending_actions("failed", shared, foreign, true, listed, requested);
     assert(waiting.0 && waiting.1 == requested);
     assert(!green.0 && !green.1 && !red.0 && !red.1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn unresolved_target_blocks_a_same_name_success(shared: bool, legacy: bool) {
+    let state = policy::required_check_state(Some("SUCCESS"), true, true, legacy);
+    let outcome = policy::snapshot_outcome_label(policy::fold_required_checks(&[state]));
+    let actions = policy::pending_actions(outcome, shared, false, true, true, false);
+    assert(state@ == "MISSING"@ && outcome@ == "pending"@);
+    assert(actions.0 && !actions.1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn reusable_pins_check_the_revision_and_named_version(sha: &str, other: &str) {
+    let tag = Some(("refs/tags/v2", "v2"));
+    let pinned = policy::workflow_pin(sha, sha, None);
+    let wrong = policy::workflow_pin(sha, other, None);
+    let named = policy::workflow_pin(sha, "v2", tag);
+    let valid = policy::valid_sha_text(sha);
+    assert(pinned == valid && named == valid);
+    assert(wrong == (valid && sha@ == other@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn empty_links_need_a_unique_fork_or_recorded_merge(shared: bool, fork: bool,
+    merged: bool, absent: bool, since_open: bool) {
+    let empty = policy::source_association(shared, None, fork, merged, absent);
+    let wrong = policy::source_association(shared, Some(false), fork, merged, absent);
+    let target = policy::source_event(true, true, true, empty, since_open);
+    assert(!wrong);
+    assert((target == Ok::<bool,&str>(true)) ==
+        (!shared && since_open && (fork || (merged && absent))));
 }
 
 #[cfg(verus_keep_ghost)]

@@ -3013,6 +3013,22 @@ pub(crate) fn run_page(total: Option<u64>, prior: Option<u64>, seen: usize, rows
     Ok(left > rows)
 }
 
+/// Named dependencies carry a tag or branch. Without a ref the version
+/// must be the exact revision. Neither identifies the triggering PR.
+pub(crate) fn workflow_pin(oid: &str, version: &str, named: Option<(&str, &str)>)
+    -> (valid: bool)
+    ensures valid == (sha_format(oid.spec_bytes()) && (version@ == oid@ ||
+        match named {
+            Some((reference, name)) => version@ == name@ || version@ == reference@,
+            None => false,
+        })),
+{
+    valid_sha_text(oid) && (same_text(version, oid) || match named {
+        Some((reference, name)) => same_text(version, name) || same_text(version, reference),
+        None => false,
+    })
+}
+
 /// A run may call multiple reusable workflows. Every local merge reference
 /// must describe the same PR and revision. Other refs supply no evidence.
 pub(crate) fn event_ref<'a>(prior: Option<(u64, &'a str)>, number: u64, oid: &'a str,
@@ -3047,6 +3063,21 @@ pub(crate) fn target_event(
     else { Ok(true) }
 }
 
+/// An empty run list of PRs is permitted on a fork or after an actual merge.
+/// A reported link must still match and shared heads always need a merge ref.
+pub(crate) fn source_association(shared: bool, link: Option<bool>, fork: bool,
+    recorded_merge: bool, no_potential_merge: bool) -> (accepted: bool)
+    ensures accepted == (!shared && match link {
+        Some(matches) => matches,
+        None => fork || (recorded_merge && no_potential_merge),
+    }),
+{
+    !shared && match link {
+        Some(matches) => matches,
+        None => fork || (recorded_merge && no_potential_merge),
+    }
+}
+
 /// Without a merge reference the run's own source and creation time must
 /// corroborate a unique PR. A different source cannot supply this PR's job.
 pub(crate) fn source_event(repo_head: bool, pr_event: bool, source: bool,
@@ -3066,14 +3097,18 @@ pub(crate) fn source_event(repo_head: bool, pr_event: bool, source: bool,
 /// expose a previous job until its new attempt has completed.
 pub(crate) fn current_run(expected: (u64,u64,u64), observed: (u64,u64,u64),
     number: u64, latest: Option<u64>, target: bool, completed: bool)
-    -> (result: Result<bool, &'static str>)
+    -> (result: Result<LatestCheck, &'static str>)
     ensures result == if observed != expected {
         Err("Actions suite or attempt mismatch")
-    } else { Ok(target && latest == Some(number) && (expected.2 == 1 || completed)) },
+    } else if !target || latest != Some(number) { Ok(LatestCheck::Superseded) }
+    else if expected.2 > 1 && !completed { Ok(LatestCheck::Unresolved) }
+    else { Ok(LatestCheck::Current) },
 {
     if observed.0 != expected.0 || observed.1 != expected.1 || observed.2 != expected.2 {
         Err("Actions suite or attempt mismatch")
-    } else { Ok(target && latest == Some(number) && (expected.2 == 1 || completed)) }
+    } else if !target || latest != Some(number) { Ok(LatestCheck::Superseded) }
+    else if expected.2 > 1 && !completed { Ok(LatestCheck::Unresolved) }
+    else { Ok(LatestCheck::Current) }
 }
 
 /// A completed rerun needs a job from that exact attempt, even if the
@@ -3101,12 +3136,12 @@ pub(crate) fn next_sequence(previous: Option<u64>, number: u64) -> (next: u64)
 /// An absent required job is pending even before its workflow is known.
 /// The optional wake-up run has no bearing on a terminal PR result.
 pub(crate) fn pending_actions(outcome: &str, shared: bool, foreign: bool,
-    listed: bool, requested: bool) -> (actions: (bool,bool))
-    ensures actions.0 == (outcome@ == "pending"@ && (shared || foreign)),
+    unresolved: bool, listed: bool, requested: bool) -> (actions: (bool,bool))
+    ensures actions.0 == (outcome@ == "pending"@ && (shared || foreign || unresolved)),
         actions.1 == (outcome@ == "pending"@ && requested && (shared || listed)),
 {
     let pending = wait_for_pr(outcome);
-    (pending && (shared || foreign), pending && requested && (shared || listed))
+    (pending && (shared || foreign || unresolved), pending && requested && (shared || listed))
 }
 
 pub fn compatible_required_success(

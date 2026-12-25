@@ -1993,6 +1993,102 @@ mod pr_event {
         }
     }
 
+    fn same_name_rerun(completed: bool) -> (Value, Value, Value) {
+        let mut raw = observation(false);
+        raw["data"]["repository"]["pullRequest"]["id"] = json!("PR_42");
+        let nodes = raw
+            .pointer_mut(CONTEXT_NODES)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        let mut other = nodes[0].clone();
+        other["databaseId"] = json!(101);
+        other["checkSuite"]["databaseId"] = json!(201);
+        other["checkSuite"]["workflowRun"]["databaseId"] = json!(501);
+        other["checkSuite"]["workflowRun"]["workflow"]["databaseId"] = json!(8);
+        other["checkSuite"]["checkRuns"]["nodes"] = json!([{"databaseId":101}]);
+        nodes[0]["checkSuite"]["workflowRun"]["runAttempt"] = json!(2);
+        nodes.push(other);
+        let mut current = run(42, 500);
+        current["run_attempt"] = json!(2);
+        if !completed {
+            current["status"] = json!("in_progress");
+            current["conclusion"] = Value::Null;
+        }
+        let mut green = run(42, 501);
+        green["workflow_id"] = json!(8);
+        (raw, current, green)
+    }
+
+    fn unresolved_name_defers_both_open_paths(completed: bool) {
+        let (mut raw, current, green) = same_name_rerun(completed);
+        if completed {
+            raw.pointer_mut(CONTEXT_NODES)
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+        let mut snapshot = vec![api(raw), runs(vec![current, green])];
+        if completed {
+            snapshot.push(jobs(2, 99));
+        }
+        let host = Host::new(snapshot.clone());
+        let (exit, result) = host.status();
+        assert_eq!(
+            (exit, result["checks"][0]["state"].as_str()),
+            (3, Some("MISSING"))
+        );
+        assert_eq!(host.calls().len(), snapshot.len());
+
+        let mut args = open_args();
+        args.push("--auto-merge");
+        let mut steps = vec![resolve(), list(json!([{"number":42}]))];
+        steps.extend(snapshot.clone());
+        let host = Host::new(steps.clone());
+        let (code, result) = host.run(&args);
+        assert!(host.calls().iter().all(|call| !is_auto_merge_call(call)));
+        assert_eq!((code, result["outcome"].as_str()), (3, Some("pending")));
+        assert_eq!(host.calls().len(), steps.len());
+
+        args.push("--watch-receipt");
+        steps.push(policy(15368));
+        steps.extend(snapshot);
+        let count = steps.len();
+        let host = Host::new(steps);
+        let (code, line) = host.receipt(&args, b"");
+        assert!(host.calls().iter().all(|call| !is_auto_merge_call(call)));
+        assert_eq!((code, host.calls().len()), (124, count), "{line}");
+        assert!(line.contains("missing=1"));
+    }
+
+    #[test]
+    fn a_running_rerun_blocks_another_workflows_same_name_success() {
+        unresolved_name_defers_both_open_paths(false);
+    }
+
+    #[test]
+    fn a_missing_attempt_job_blocks_another_workflows_same_name_success() {
+        unresolved_name_defers_both_open_paths(true);
+    }
+
+    #[test]
+    fn foreign_or_superseded_reruns_leave_the_current_success_intact() {
+        for foreign in [true, false] {
+            let (mut raw, mut old, mut green) = same_name_rerun(false);
+            if foreign {
+                old["referenced_workflows"] = run(43, 500)["referenced_workflows"].clone();
+            } else {
+                green["workflow_id"] = json!(7);
+                raw.pointer_mut(CONTEXT_NODES).unwrap()[1]["checkSuite"]["workflowRun"]["workflow"]
+                    ["databaseId"] = json!(7);
+            }
+            let host = Host::new(vec![api(raw), runs(vec![old, green])]);
+            assert_eq!(host.status().0, 0);
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
     #[test]
     fn rerun_jobs_share_one_paged_attempt_read_across_required_checks() {
         let mut raw = observation(true);
@@ -2457,6 +2553,132 @@ mod pr_event {
         let host = Host::new(vec![api(observation(false)), runs(vec![sole])]);
         assert_eq!(host.status().0, 0);
         assert_eq!(host.calls().len(), 2);
+    }
+
+    fn dependency(version: &str) -> Value {
+        json!({"path":format!("other/repo/.github/workflows/build.yml@{version}"),"sha":OTHER})
+    }
+
+    #[test]
+    fn external_reusable_workflows_preserve_a_unique_sources_result() {
+        let mut tag = dependency("v2");
+        tag["ref"] = json!("refs/tags/v2");
+        let mut branch = dependency("main");
+        branch["ref"] = json!("refs/heads/main");
+        for reference in [tag, dependency(OTHER), branch] {
+            let mut sole = run(42, 500);
+            sole["pull_requests"].as_array_mut().unwrap().truncate(1);
+            sole["referenced_workflows"] = json!([reference]);
+            for (state, code) in [("SUCCESS", 0), ("FAILURE", 1)] {
+                let mut raw = observation(false);
+                raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["conclusion"] = json!(state);
+                sole["conclusion"] = json!(state.to_ascii_lowercase());
+                let host = Host::new(vec![api(raw), runs(vec![sole.clone()])]);
+                let (exit, result) = host.status();
+                assert_eq!(
+                    (exit, result["checks"][0]["state"].as_str()),
+                    (code, Some(state)),
+                    "{reference}"
+                );
+                assert_eq!(host.calls().len(), 2);
+            }
+            let host = Host::new(vec![api(observation(true)), runs(vec![sole])]);
+            assert_eq!(host.status().0, 2);
+        }
+    }
+
+    #[test]
+    fn a_dependency_cannot_erase_explicit_merge_evidence() {
+        for (number, code) in [(42, 0), (43, 3)] {
+            let mut row = run(number, 500);
+            row["referenced_workflows"]
+                .as_array_mut()
+                .unwrap()
+                .push(dependency(OTHER));
+            let host = Host::new(vec![api(observation(true)), runs(vec![row])]);
+            assert_eq!(host.status().0, code);
+        }
+    }
+
+    #[test]
+    fn invalid_or_conflicting_references_cannot_fall_back_to_a_single_link() {
+        let mut sole = run(42, 500);
+        sole["pull_requests"].as_array_mut().unwrap().truncate(1);
+        let local = sole["referenced_workflows"][0].clone();
+        for (key, invalid) in [
+            ("sha", json!("bad")),
+            ("path", json!("bad")),
+            ("ref", json!(7)),
+            ("ref", json!("refs/pull/42/head")),
+            ("ref", json!("refs/pull/42/merge")),
+            ("ref", json!("refs/tags/")),
+            ("path", dependency(MERGE)["path"].clone()),
+        ] {
+            let mut bad = dependency(OTHER);
+            bad[key] = invalid;
+            sole["referenced_workflows"] = json!([bad]);
+            let host = Host::new(vec![api(observation(false)), runs(vec![sole.clone()])]);
+            assert_eq!(host.status().0, 2, "{key}");
+        }
+        sole["referenced_workflows"] = json!([
+            dependency(OTHER),
+            local,
+            run(43, 500)["referenced_workflows"][0]
+        ]);
+        let host = Host::new(vec![api(observation(false)), runs(vec![sole])]);
+        assert_eq!(host.status().0, 2);
+    }
+
+    #[test]
+    fn empty_same_repository_links_need_a_confirmed_unique_merge() {
+        let mut merged = observation(false);
+        let pr = &mut merged["data"]["repository"]["pullRequest"];
+        pr["state"] = json!("MERGED");
+        pr["mergeable"] = json!("UNKNOWN");
+        pr["mergeCommit"] = json!({"oid":MERGE});
+        pr["potentialMergeCommit"] = Value::Null;
+        let mut row = run(42, 500);
+        row["referenced_workflows"] = json!([]);
+        row["pull_requests"] = json!([]);
+        let host = Host::new(vec![api(merged.clone()), runs(vec![row.clone()])]);
+        let (code, result) = host.status();
+        assert_eq!(
+            (code, result["checks"][0]["state"].as_str()),
+            (0, Some("SUCCESS"))
+        );
+        assert_eq!(host.calls().len(), 2);
+        let (code, line) = receipt_case(
+            "--protected-receipt",
+            vec![
+                policy(15368),
+                api(merged.clone()),
+                runs(vec![row.clone()]),
+                policy(15368),
+            ],
+            HEAD,
+            "10",
+        );
+        assert_eq!(code, 0, "{line}");
+        let mut shared = merged.clone();
+        shared["data"]["repository"]["object"]["associatedPullRequests"]["totalCount"] = json!(2);
+        let mut open = observation(false);
+        open["data"]["repository"]["pullRequest"]["potentialMergeCommit"] = Value::Null;
+        let mut unconfirmed = merged.clone();
+        unconfirmed["data"]["repository"]["pullRequest"]["mergeCommit"] = Value::Null;
+        let mut conflicting = merged.clone();
+        conflicting["data"]["repository"]["pullRequest"]["potentialMergeCommit"] =
+            json!({"oid":OTHER});
+        for raw in [open, shared, unconfirmed, conflicting] {
+            let host = Host::new(vec![api(raw), runs(vec![row.clone()])]);
+            assert_eq!(host.status().0, 2);
+        }
+        let mut wrong = row.clone();
+        wrong["pull_requests"] = json!([run(42, 500)["pull_requests"][1]]);
+        let host = Host::new(vec![api(merged.clone()), runs(vec![wrong])]);
+        assert_eq!(host.status().0, 2);
+        row["created_at"] = json!("2026-01-01T23:59:59Z");
+        let host = Host::new(vec![api(merged), runs(vec![row])]);
+        assert_eq!(host.status().0, 2);
     }
 
     #[test]
