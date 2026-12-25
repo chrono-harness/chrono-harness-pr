@@ -86,7 +86,11 @@ chrono-pr pr-watch --pr 42 --head-sha "$head_sha" --protected-receipt --base dev
 
 等待到期时设置 `watch_deadline_reached`。查询失败或超时保留未知结果。若 GitHub 拒绝访问，核实当前凭据，请仓库负责人或 App 管理员核对安装范围和失败操作所需的权限。限流时按 GitHub 给出的恢复时间处理。恢复前保留 PR 编号和原始回执。
 
-`--protected-receipt` 从指定受保护分支读取必需检查，并在绿色结果前复核检查集合。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查返回 69，已观察到待定检查后到达等待截止时间返回 124。
+当源分支和提交无法唯一确定 PR 时，必需的 Actions 检查需要 Actions 读取权限。每次快照按 head 查询一次 PR 运行列表，每页 100 条，沿用原有截止时间和输出上限。同仓可复用工作流须指明该 PR 的合并引用和当前 SHA。证据缺失或冲突时返回未知，包括共享提交且 GitHub 已不再提供测试合并提交的情形。
+
+各工作流只采用对应 PR 的最新运行。重跑尚未完成或缺少必需作业时结果待定。共享 head 的这些检查待定时，工具暂缓请求自动合并。提交状态和其他 App 的检查无需查询 Actions。
+
+`--protected-receipt` 从指定受保护分支读取必需检查，并在绿色结果前复核检查集合及分支保护指定的 App ID。可用 `--repository`、`--base`、`--timeout-seconds` 和 `--api-timeout-seconds` 指定本次查询。该模式输出单行 `PR_WATCH_RESULT`。全部必需检查成功返回 0，失败或冲突返回 1，关闭或 head 变化返回 4，证据不足、无必需检查返回 69，已观察到待定检查后到达等待截止时间返回 124。
 
 `pr-watch --legacy-receipt` 供接受 GitHub 中性或跳过结论的旧调用方选择。它在指定 head 上接受 SUCCESS、NEUTRAL 和 SKIPPED，并复核受保护分支的完整必需集合。观察到其他 head 时沿用原时限和间隔继续核实。待定后到期返回 124。
 

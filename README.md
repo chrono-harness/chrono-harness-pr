@@ -108,6 +108,10 @@ Wait expiry sets `watch_deadline_reached`. Query errors and timeouts leave uncon
 
 ### Protected receipts and merge verification
 
+When the source ref and commit do not uniquely identify the PR, required Actions checks need Actions read access. Chrono PR reads the head's pull request runs once per snapshot, in pages of 100 under the existing deadline and output limit. A repository-local reusable workflow must identify the PR merge ref and its current SHA. Missing or conflicting evidence yields unknown. This includes shared commits for which GitHub no longer exposes the test merge commit.
+
+Only the latest matching run of each workflow contributes checks. An unfinished rerun or a missing required job keeps the result pending. Chrono PR defers automatic merge while those shared-head checks are pending. Protected receipts also match and recheck App IDs supplied by branch protection. Commit statuses and other Apps need no Actions query.
+
 `--protected-receipt` reads required checks from the protected branch and rechecks the set before success. Override `--repository`, `--base`, `--timeout-seconds` or `--api-timeout-seconds` for this query. The single line `PR_WATCH_RESULT` accompanies exit 0 for success, 1 for failure or conflict, 4 for closure or changed head, 69 for missing evidence, no required checks, and 124 for a wait deadline after pending.
 
 `pr-watch --legacy-receipt` also accepts NEUTRAL and SKIPPED alongside SUCCESS on the expected head. It rechecks the entire protected set. Another head keeps the original deadline and the same read interval. Expiry after pending returns 124.

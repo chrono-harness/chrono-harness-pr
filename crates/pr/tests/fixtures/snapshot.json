@@ -11,7 +11,11 @@
         "baseRefName": "dev",
         "baseRefOid": "cccccccccccccccccccccccccccccccccccccccc",
         "mergeable": "MERGEABLE",
-        "headRef": {"target":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+        "headRef": {
+          "target":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+          "associatedPullRequests":{"totalCount":1,"pageInfo":{"hasNextPage":false},
+            "nodes":[{"number":42,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRefName":"dev","repository":{"nameWithOwner":"example/host"}}]}
+        },
         "baseRef": {"target":{"oid":"cccccccccccccccccccccccccccccccccccccccc"}},
         "isDraft": false,
         "autoMergeRequest": null,
@@ -20,6 +24,8 @@
       },
       "object": {
         "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "associatedPullRequests":{"totalCount":1,"pageInfo":{"hasNextPage":false},
+          "nodes":[{"number":42,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRefName":"dev","repository":{"nameWithOwner":"example/host"}}]},
         "statusCheckRollup": {
           "contexts": {
             "pageInfo": {"hasNextPage": false},
@@ -32,6 +38,8 @@
                 "conclusion": "SUCCESS",
                 "checkSuite": {
                   "databaseId": 200,
+                  "app": {"databaseId": 123},
+                  "workflowRun": null,
                   "commit": {"oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
                   "checkRuns": {
                     "pageInfo": {"hasNextPage": false},

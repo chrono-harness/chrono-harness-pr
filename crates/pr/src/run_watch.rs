@@ -311,15 +311,19 @@ fn record(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f83ee46b98142bdbe7692a36915567c968f547bf19d14d53fa4ef5af0b28702e Supply the first gh observation, blocking wait and pinned readback to observe_attempt.
+// verus-boundary a36ca7eedb6ccfcf06d72d1b7f7dc43ed10e526914a02223fbb57bc953724b80 Supply the first gh observation, blocking wait and pinned readback to observe_attempt.
 pub(crate) fn watch(
     client: &mut Client,
     id: u64,
     expected: Option<&str>,
     pr_branch: Option<&str>,
+    pin: Option<(u64, u64)>,
 ) -> Result<(), String> {
     client.result["run_id"] = json!(id);
     let initial = read(client, id, None)?;
+    if !verified_snapshot::matches_attempt(pin, initial.workflow_database_id, initial.attempt) {
+        return Err("selected Actions workflow or attempt changed".into());
+    }
     observe_attempt(
         client,
         id,
@@ -354,8 +358,16 @@ pub(crate) fn watch(
             (client, result)
         },
         |client, run, attempt, head| {
-            let result = read(client, run, attempt)
-                .and_then(|finished| record(client, &finished, head, pr_branch));
+            let result = read(client, run, attempt).and_then(|finished| {
+                if !verified_snapshot::matches_attempt(
+                    pin,
+                    finished.workflow_database_id,
+                    finished.attempt,
+                ) {
+                    return Err("selected Actions workflow or attempt changed".into());
+                }
+                record(client, &finished, head, pr_branch)
+            });
             (client, result)
         },
     )

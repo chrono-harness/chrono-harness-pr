@@ -458,6 +458,30 @@ mod publication;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: &str, attempt: u64) {
+    use policy::{check_origin, current_run, target_event, Origin};
+    let app = Some(15368u64);
+    let shared = check_origin(app, app, false, true, true, true, true);
+    let foreign = check_origin(app, Some(17), false, false, false, true, false);
+    let status = check_origin(None, None, true, false, false, true, false);
+    let target = target_event(42, merge, 42, other, true, true, "pull_request");
+    let sibling = target_event(42, merge, 43, merge, true, true, "pull_request");
+    let latest = current_run((2,3,attempt),(2,3,2),7,Some(7),true,true);
+    let old = current_run((2,3,2),(2,3,2),6,Some(7),true,true);
+    let running = current_run((2,3,2),(2,3,2),7,Some(7),true,false);
+    let page = policy::run_page(Some(101),Some(101),100,1);
+    let lost = policy::run_page(Some(101),Some(101),100,0);
+    assert(shared == Ok::<Origin,&str>(Origin::PullRequest));
+    assert(foreign == Ok::<Origin,&str>(Origin::Ignore));
+    assert(status == Ok::<Origin,&str>(Origin::Commit));
+    assert((target == Ok::<bool,&str>(true)) == (merge@ == other@));
+    assert(sibling == Ok::<bool,&str>(false));
+    assert((latest == Ok::<bool,&str>(true)) == (attempt == 2));
+    assert(old == Ok::<bool,&str>(false) && running == Ok::<bool,&str>(false));
+    assert(page == Ok::<bool,&str>(false) && lost.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
 fn retention_observes_child_and_install_exit_codes() {
     use retention::{link_success, path_len, setup_exit, stage_output};
     let missing = stage_output::<u8>(Err(true));
