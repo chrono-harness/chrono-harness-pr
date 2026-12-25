@@ -485,6 +485,23 @@ fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: 
 }
 
 #[cfg(verus_keep_ghost)]
+fn only_fresh_target_runs_can_supersede_a_required_job(older: u64, newer: u64, target: bool)
+    requires older < newer,
+{
+    let duplicate = policy::target_sequence(newer, false, target);
+    let foreign = policy::target_sequence(newer, true, false);
+    let current = policy::target_sequence(newer, true, true);
+    assert(duplicate.is_err());
+    assert(foreign == Ok::<Option<u64>,&str>(None));
+    assert(current == Ok::<Option<u64>,&str>(Some(newer)));
+    let first = policy::next_sequence(None, current.unwrap().unwrap());
+    let latest = policy::next_sequence(Some(first), older);
+    let identity = (200u64, 7u64, 1u64);
+    let old = policy::current_run(identity, identity, older, Some(latest), true, true);
+    assert(old == Ok::<_,&str>(Some(policy::LatestCheck::Superseded)));
+}
+
+#[cfg(verus_keep_ghost)]
 fn pending_shared_pr_defers_merge_and_terminal_results_skip_extra_runs(
     shared: bool, foreign: bool, listed: bool, requested: bool,
 ) {
