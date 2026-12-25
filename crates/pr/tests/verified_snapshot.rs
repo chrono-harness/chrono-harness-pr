@@ -468,6 +468,7 @@ fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: 
     let sibling = target_event(42, merge, 43, merge, true, true, "pull_request");
     let latest = current_run((2,3,attempt),(2,3,2),7,Some(7),true,true);
     let old = current_run((2,3,2),(2,3,2),6,Some(7),true,true);
+    let outside = current_run((2,3,2),(2,3,2),6,Some(7),false,true);
     let running = current_run((2,3,2),(2,3,2),7,Some(7),true,false);
     let page = policy::run_page(Some(101),Some(101),100,1);
     let lost = policy::run_page(Some(101),Some(101),100,0);
@@ -476,9 +477,10 @@ fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: 
     assert(status == Ok::<Origin,&str>(Origin::Commit));
     assert((target == Ok::<bool,&str>(true)) == (merge@ == other@));
     assert(sibling == Ok::<bool,&str>(false));
-    assert((latest == Ok::<LatestCheck,&str>(LatestCheck::Current)) == (attempt == 2));
-    assert(old == Ok::<LatestCheck,&str>(LatestCheck::Superseded));
-    assert(running == Ok::<LatestCheck,&str>(LatestCheck::Unresolved));
+    assert((latest == Ok::<_,&str>(Some(LatestCheck::Current))) == (attempt == 2));
+    assert(old == Ok::<_,&str>(Some(LatestCheck::Superseded)));
+    assert(outside == Ok::<Option<LatestCheck>,&str>(None));
+    assert(running == Ok::<_,&str>(Some(LatestCheck::Unresolved)));
     assert(page == Ok::<bool,&str>(false) && lost.is_err());
 }
 

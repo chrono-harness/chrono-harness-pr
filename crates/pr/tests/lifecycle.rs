@@ -2033,6 +2033,10 @@ mod pr_event {
         if completed {
             snapshot.push(jobs(2, 99));
         }
+        assert_missing_without_auto_merge(snapshot);
+    }
+
+    fn assert_missing_without_auto_merge(snapshot: Vec<Value>) {
         let host = Host::new(snapshot.clone());
         let (exit, result) = host.status();
         assert_eq!(
@@ -2073,15 +2077,81 @@ mod pr_event {
     }
 
     #[test]
+    fn a_new_run_without_its_required_job_cannot_borrow_another_workflows_success() {
+        for (rerun, completed) in [(true, false), (false, false), (false, true)] {
+            let (mut raw, mut old, green) = same_name_rerun(false);
+            if !rerun {
+                old = run(42, 500);
+                raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+                    json!(1);
+            }
+            let mut latest = run(42, 502);
+            if !completed {
+                latest["status"] = json!("in_progress");
+                latest["conclusion"] = Value::Null;
+            } else {
+                raw.pointer_mut(CONTEXT_NODES)
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap()
+                    .reverse();
+            }
+            assert_missing_without_auto_merge(vec![api(raw), runs(vec![old, green, latest])]);
+        }
+    }
+
+    #[test]
+    fn a_new_run_must_supply_the_same_required_name_before_folding_workflows() {
+        for (name, expected) in [("optional", 3), (NAME, 2)] {
+            let (mut raw, old, green) = same_name_rerun(true);
+            let nodes = raw
+                .pointer_mut(CONTEXT_NODES)
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            let mut latest = nodes[0].clone();
+            latest["databaseId"] = json!(102);
+            latest["name"] = json!(name);
+            latest["checkSuite"]["databaseId"] = json!(202);
+            latest["checkSuite"]["workflowRun"]["databaseId"] = json!(502);
+            latest["checkSuite"]["workflowRun"]["runAttempt"] = json!(1);
+            latest["checkSuite"]["checkRuns"]["nodes"] = json!([{"databaseId":102}]);
+            nodes.insert(0, latest);
+            let host = Host::new(vec![api(raw), runs(vec![old, green, run(42, 502)])]);
+            assert_eq!(host.status().0, expected, "{name}");
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_old_required_job_from_another_pr_creates_no_local_requirement() {
+        let (raw, mut old, green) = same_name_rerun(false);
+        old["referenced_workflows"] = run(43, 500)["referenced_workflows"].clone();
+        let host = Host::new(vec![api(raw), runs(vec![old, green, run(42, 502)])]);
+        assert_eq!(host.status().0, 0);
+        assert_eq!(host.calls().len(), 2);
+    }
+
+    #[test]
     fn foreign_or_superseded_reruns_leave_the_current_success_intact() {
-        for foreign in [true, false] {
+        for (foreign, latest_first) in [(true, false), (false, false), (false, true)] {
             let (mut raw, mut old, mut green) = same_name_rerun(false);
             if foreign {
                 old["referenced_workflows"] = run(43, 500)["referenced_workflows"].clone();
             } else {
                 green["workflow_id"] = json!(7);
+                // The required job has completed, even if another job is still running.
+                green["status"] = json!("in_progress");
+                green["conclusion"] = Value::Null;
                 raw.pointer_mut(CONTEXT_NODES).unwrap()[1]["checkSuite"]["workflowRun"]["workflow"]
                     ["databaseId"] = json!(7);
+            }
+            if latest_first {
+                raw.pointer_mut(CONTEXT_NODES)
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap()
+                    .reverse();
             }
             let host = Host::new(vec![api(raw), runs(vec![old, green])]);
             assert_eq!(host.status().0, 0);

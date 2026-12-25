@@ -3093,22 +3093,24 @@ pub(crate) fn source_event(repo_head: bool, pr_event: bool, source: bool,
     else { Ok(true) }
 }
 
-/// Run numbers are ordered within one workflow only. A rerun may still
-/// expose a previous job until its new attempt has completed.
+/// A foreign run supplies no evidence. An older target run identifies a
+/// required workflow and name but cannot supply the latest job's result.
 pub(crate) fn current_run(expected: (u64,u64,u64), observed: (u64,u64,u64),
     number: u64, latest: Option<u64>, target: bool, completed: bool)
-    -> (result: Result<LatestCheck, &'static str>)
+    -> (result: Result<Option<LatestCheck>, &'static str>)
     ensures result == if observed != expected {
         Err("Actions suite or attempt mismatch")
-    } else if !target || latest != Some(number) { Ok(LatestCheck::Superseded) }
-    else if expected.2 > 1 && !completed { Ok(LatestCheck::Unresolved) }
-    else { Ok(LatestCheck::Current) },
+    } else if !target { Ok(None) }
+    else if latest != Some(number) { Ok(Some(LatestCheck::Superseded)) }
+    else if expected.2 > 1 && !completed { Ok(Some(LatestCheck::Unresolved)) }
+    else { Ok(Some(LatestCheck::Current)) },
 {
     if observed.0 != expected.0 || observed.1 != expected.1 || observed.2 != expected.2 {
         Err("Actions suite or attempt mismatch")
-    } else if !target || latest != Some(number) { Ok(LatestCheck::Superseded) }
-    else if expected.2 > 1 && !completed { Ok(LatestCheck::Unresolved) }
-    else { Ok(LatestCheck::Current) }
+    } else if !target { Ok(None) }
+    else if latest != Some(number) { Ok(Some(LatestCheck::Superseded)) }
+    else if expected.2 > 1 && !completed { Ok(Some(LatestCheck::Unresolved)) }
+    else { Ok(Some(LatestCheck::Current)) }
 }
 
 /// A completed rerun needs a job from that exact attempt, even if the

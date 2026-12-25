@@ -488,7 +488,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b9d504bd5bf501fa252cfe6034a835889f7f8b72ffd000d6731de485a994c367 Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
+// verus-boundary 5cb3e0a1fca41289e04ceebc1991cbe7728dcae18bbd972c23c09909fd51b79d Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -808,6 +808,7 @@ pub(crate) fn evaluate_checks(
     }
     let mut attempts = BTreeMap::new();
     let mut unresolved = BTreeSet::new();
+    let mut target_jobs = BTreeMap::new();
     for (name, state, node, empty, workflow, origin) in selected {
         let suite = &node["checkSuite"];
         if let verified_snapshot::Origin::PullRequest = origin {
@@ -820,14 +821,20 @@ pub(crate) fn evaluate_checks(
                 workflow,
                 run["runAttempt"].as_u64().ok_or("missing run attempt")?,
             );
-            match verified_snapshot::current_run(
+            let Some(selection) = verified_snapshot::current_run(
                 expected,
                 (event.suite, event.workflow, event.attempt),
                 event.sequence,
                 events.latest.get(&workflow).copied(),
                 event.target,
                 event.completed,
-            )? {
+            )?
+            else {
+                continue;
+            };
+            // A different workflow's success cannot fill a gap in this one's latest run.
+            let visible = target_jobs.entry((name, workflow)).or_insert(false);
+            match selection {
                 LatestCheck::Superseded => continue,
                 LatestCheck::Unresolved if !empty => {
                     unresolved.insert(name);
@@ -869,6 +876,7 @@ pub(crate) fn evaluate_checks(
                     return Err("Actions job conclusion mismatch".into());
                 }
             }
+            *visible = !empty;
         }
         if empty {
             empty_names.insert(name);
@@ -890,6 +898,11 @@ pub(crate) fn evaluate_checks(
             }
         } else {
             *first_workflow = workflow;
+        }
+    }
+    for ((name, _), visible) in target_jobs {
+        if !visible {
+            unresolved.insert(name);
         }
     }
     result.empty_latest = !empty_names.is_empty();
