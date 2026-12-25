@@ -26,7 +26,7 @@ runs:
     - id: component-judge-registration
       uses: chrono-harness/chrono-harness-judge-registration@395019c118bfec95facc880d27c6417f69b92d79
     - id: component-judge-projects
-      uses: chrono-harness/chrono-harness-judge-projects@38700c73e9f595033d6eb4f7e69a3f469a5c9371
+      uses: chrono-harness/chrono-harness-judge-projects@ca20d58997512c8f4f4b94e8bc16b3c84ff55202
     - shell: bash
       env:
         CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE: ${{ steps.component-host-bootstrap.outputs.executable }}
