@@ -108,6 +108,12 @@ Wait expiry sets `watch_deadline_reached`. Query errors and timeouts leave uncon
 
 ### Protected receipts and merge verification
 
+Required Actions checks triggered by `pull_request` need Actions read access. Chrono PR lists the head's PR runs once per snapshot and checks the run's repository, branch, commit, workflow, suite and attempt. A shared head requires a repository-local reusable workflow with the PR's merge ref and current merge SHA. A dependency pinned to a tag, branch or commit supplies no merge evidence.
+
+Without a merge ref, the source ref and commit must identify a single PR and the matching run must have been created no earlier than PR creation. The run's PR list may be empty for a fork or a merged PR with a recorded merge commit and no potential merge commit. Missing or conflicting evidence yields unknown.
+
+Only the latest matching run of each workflow contributes checks. For completed reruns, Chrono PR also lists jobs once per selected attempt. Both lists use pages of 100 under the existing deadline and output limit. If a workflow supplied a required check for this PR, its latest run must supply that check. A missing job or unfinished rerun keeps the check pending and defers automatic merge even if another workflow reports success under the same name. With a shared head, Chrono PR defers automatic merge even before the first required job appears. Protected receipts also match and recheck App IDs supplied by branch protection. Commit statuses and other Apps need no Actions query.
+
 `--protected-receipt` reads required checks from the protected branch and rechecks the set before success. Override `--repository`, `--base`, `--timeout-seconds` or `--api-timeout-seconds` for this query. The single line `PR_WATCH_RESULT` accompanies exit 0 for success, 1 for failure or conflict, 4 for closure or changed head, 69 for missing evidence, no required checks, and 124 for a wait deadline after pending.
 
 `pr-watch --legacy-receipt` also accepts NEUTRAL and SKIPPED alongside SUCCESS on the expected head. It rechecks the entire protected set. Another head keeps the original deadline and the same read interval. Expiry after pending returns 124.

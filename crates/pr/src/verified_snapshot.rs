@@ -49,7 +49,11 @@ pub use client::{record_pr_observation, snapshot::pull_request_merged};
 #[path = "gh_process.rs"]
 pub(crate) mod gh_process;
 #[cfg(not(verus_keep_ghost))]
+use crate::contribution_queue::evidence::from_actions;
+#[cfg(not(verus_keep_ghost))]
 use crate::gh_process;
+#[cfg(verus_keep_ghost)]
+use client::contribution_queue::evidence::from_actions;
 #[cfg(verus_keep_ghost)]
 #[path = "notification.rs"]
 mod watch_timer;
@@ -142,7 +146,7 @@ pub(crate) fn checked_response<'a, T, D, I>(bytes: &'a [u8], decode: D, inspect:
     }
 }
 
-/// Charge the actual two-stream byte count once across root, context and suite reads.
+/// Charge both streams once across root, context, suite and Actions reads.
 /// A successful last read may consume the remaining budget exactly.
 pub(crate) fn fetch_page<T, F: FnOnce(usize) -> Result<(T, usize), String>>(remaining: usize, read: F)
     -> (result: Result<(T, usize), String>)
@@ -1732,16 +1736,16 @@ pub(crate) fn diagnose_github(code: u32, body: &str, message: &[u8])
     (status, github_failure(limited, auth, app, denied))
 }
 
-/// Only the endpoint after the full configured repository identifies protection.
+/// Identify the endpoint after the full configured repository.
 /// A repository or owner named "branches" is ordinary path data.
-pub open spec fn protection_route(path: Seq<u8>, repo: Seq<u8>) -> bool {
+pub open spec fn repo_endpoint(path: Seq<u8>, repo: Seq<u8>, suffix: Seq<u8>) -> bool {
     let root = "repos/".spec_bytes();
     prefix_at(path, 0, root) && prefix_at(path, root.len() as int, repo)
-        && prefix_at(path, root.len() as int + repo.len(), "/branches/".spec_bytes())
+        && prefix_at(path, root.len() as int + repo.len(), suffix)
 }
 
-fn is_protection(path: &[u8], repo: &[u8]) -> (yes: bool)
-    ensures yes == protection_route(path@, repo@),
+fn is_endpoint(path: &[u8], repo: &[u8], suffix: &[u8]) -> (yes: bool)
+    ensures yes == repo_endpoint(path@, repo@, suffix@),
 {
     let root = "repos/".as_bytes();
     if !has_prefix_at(path, 0, root) || !has_prefix_at(path, root.len(), repo) {
@@ -1749,7 +1753,7 @@ fn is_protection(path: &[u8], repo: &[u8]) -> (yes: bool)
     }
     let _length = path.len();
     assert(root@.len() + repo@.len() <= _length);
-    has_prefix_at(path, root.len() + repo.len(), "/branches/".as_bytes())
+    has_prefix_at(path, root.len() + repo.len(), suffix)
 }
 
 /// Generated gh calls carry a fork repository only on a GraphQL ref read.
@@ -1771,8 +1775,12 @@ pub(crate) fn request_identity<'a>(
             else if graphql && mutation { "gh api graphql (enable auto-merge)"@ }
             else if graphql && has_ref { "gh api graphql (read head branch)"@ }
             else if graphql { "gh api graphql (read PR and checks)"@ }
-            else if command@ == "api"@ && protection_route(action.spec_bytes(), repo@) {
+            else if command@ == "api"@ && repo_endpoint(action.spec_bytes(), repo@, "/branches/".spec_bytes()) {
                 "gh api (read branch protection)"@
+            } else if command@ == "api"@ && repo_endpoint(action.spec_bytes(), repo@, "/actions/runs?".spec_bytes()) {
+                "gh api (read Actions runs)"@
+            } else if command@ == "api"@ && repo_endpoint(action.spec_bytes(), repo@, "/actions/runs/".spec_bytes()) {
+                "gh api (read Actions attempt jobs)"@
             } else { "gh api (read PR merge state)"@ }
         )
     }),
@@ -1792,8 +1800,14 @@ pub(crate) fn request_identity<'a>(
             if has_ref { return ("gh api graphql (read head branch)", fork); }
             return ("gh api graphql (read PR and checks)", None);
         }
-        if is_protection(action.as_bytes(), repo) {
+        if is_endpoint(action.as_bytes(), repo, "/branches/".as_bytes()) {
             return ("gh api (read branch protection)", None);
+        }
+        if is_endpoint(action.as_bytes(), repo, "/actions/runs?".as_bytes()) {
+            return ("gh api (read Actions runs)", None);
+        }
+        if is_endpoint(action.as_bytes(), repo, "/actions/runs/".as_bytes()) {
+            return ("gh api (read Actions attempt jobs)", None);
         }
     }
     ("gh api (read PR merge state)", None)
@@ -2922,6 +2936,214 @@ pub fn latest_members_belong(suite: u64, observed_suites: &[Option<u64>]) -> (co
         i += 1;
     }
     true
+}
+
+/// Branch protection permits an unspecified App or -1 for any source.
+pub(crate) fn app_binding(absent: bool, raw: Option<i64>, prior: Option<Option<u64>>)
+    -> (result: Result<Option<u64>, &'static str>)
+    ensures ({
+        let any = absent || raw == Some(-1i64);
+        let id = if any { None } else { Some(raw.unwrap() as u64) };
+        result == if !any && (raw.is_none() || raw.unwrap() <= 0) {
+            Err("invalid required App ID")
+        } else if prior.is_some() && prior.unwrap() != id {
+            Err("conflicting required App IDs")
+        } else { Ok(id) }
+    }),
+{
+    let id = match raw {
+        _ if absent => None,
+        Some(-1) => None,
+        Some(n) if n > 0 => Some(n as u64),
+        _ => return Err("invalid required App ID"),
+    };
+    if matches!(prior, Some(previous) if previous != id) { return Err("conflicting required App IDs"); }
+    Ok(id)
+}
+
+/// Association alone never identifies the triggering run. A fork can
+/// have an empty commit connection even when its source ref identifies the PR.
+pub(crate) fn unique_association(
+    count: Option<u64>, more: Option<bool>, rows: Option<usize>, matches: bool, allow_empty: bool,
+) -> (yes: bool)
+    ensures yes == (more == Some(false) && (
+        (count == Some(1u64) && rows == Some(1usize) && matches)
+        || (allow_empty && count == Some(0u64) && rows == Some(0usize)))),
+{
+    more == Some(false) && ((count == Some(1) && rows == Some(1) && matches)
+        || (allow_empty && count == Some(0) && rows == Some(0)))
+}
+
+pub(crate) enum Origin { Ignore, Commit, PullRequest }
+
+/// A shared commit cannot attribute a push or an unidentified Actions check to a PR.
+pub(crate) fn check_origin(required: Option<u64>, app: Option<u64>, status: bool,
+    has_run: bool, valid_run: bool, shared: bool, pr_event: bool) -> (decision: Result<Origin, &'static str>)
+    ensures decision == if !status && app.is_none() {
+        Err("missing required check App")
+    } else if required.is_some() && (status || required != app) { Ok(Origin::Ignore) }
+    else if has_run != (app == Some(15368u64)) || (has_run && !valid_run) { Err("inconsistent Actions identity") }
+    else if shared && has_run && !pr_event { Err("ambiguous Actions event") }
+    else if has_run && pr_event { Ok(Origin::PullRequest) }
+    else { Ok(Origin::Commit) },
+{
+    if !status && app.is_none() { return Err("missing required check App"); }
+    if required.is_some() && (status || required != app) { return Ok(Origin::Ignore); }
+    if has_run != from_actions(app) || (has_run && !valid_run) { return Err("inconsistent Actions identity"); }
+    if shared && has_run && !pr_event { return Err("ambiguous Actions event"); }
+    if has_run && pr_event { Ok(Origin::PullRequest) } else { Ok(Origin::Commit) }
+}
+
+/// The filtered Actions endpoint returns at most 1,000 results, 100 per page.
+pub(crate) fn run_page(total: Option<u64>, prior: Option<u64>, seen: usize, rows: usize)
+    -> (result: Result<bool, &'static str>)
+    ensures result == if total.is_none() || total.unwrap() > 1000
+        || (prior.is_some() && total != prior) || seen > total.unwrap()
+        || rows != if total.unwrap() - seen > 100 { 100 } else { total.unwrap() - seen }
+        { Err("incomplete Actions runs") }
+        else { Ok(seen + rows < total.unwrap()) },
+{
+    let invalid = "incomplete Actions runs";
+    let Some(n) = total else { return Err(invalid); };
+    if n > 1000 || (prior.is_some() && total != prior) || seen > n as usize {
+        return Err(invalid);
+    }
+    let left = n as usize - seen;
+    if rows != (if left > 100 { 100 } else { left }) { return Err(invalid); }
+    Ok(left > rows)
+}
+
+/// Named dependencies carry a tag or branch. Without a ref the version
+/// must be the exact revision. Neither identifies the triggering PR.
+pub(crate) fn workflow_pin(oid: &str, version: &str, named: Option<(&str, &str)>)
+    -> (valid: bool)
+    ensures valid == (sha_format(oid.spec_bytes()) && (version@ == oid@ ||
+        match named {
+            Some((reference, name)) => version@ == name@ || version@ == reference@,
+            None => false,
+        })),
+{
+    valid_sha_text(oid) && (same_text(version, oid) || match named {
+        Some((reference, name)) => same_text(version, name) || same_text(version, reference),
+        None => false,
+    })
+}
+
+/// A run may call multiple reusable workflows. Every local merge reference
+/// must describe the same PR and revision. Other refs supply no evidence.
+pub(crate) fn event_ref<'a>(prior: Option<(u64, &'a str)>, number: u64, oid: &'a str,
+    local: bool) -> (result: Result<(u64, &'a str), &'static str>)
+    ensures result == if local && sha_format(oid.spec_bytes()) &&
+        (prior.is_none() || (prior.unwrap().0 == number && prior.unwrap().1@ == oid@))
+        { Ok((number, oid)) } else { Err("ambiguous Actions merge reference") },
+{
+    if local && valid_sha_text(oid) {
+        match prior {
+            Some((n, sha)) if n != number || !same_text(sha, oid) => {},
+            _ => return Ok((number, oid)),
+        }
+    }
+    Err("ambiguous Actions merge reference")
+}
+
+pub(crate) fn target_event(
+    pr: u64, merge: &str, event_pr: u64, event_sha: &str,
+    repo_head: bool, source: bool, event: &str,
+) -> (result: Result<bool, &'static str>)
+    ensures result == if !repo_head || (event_pr == pr && !source) || event@ != "pull_request"@ {
+        Err("Actions run identity mismatch")
+    } else if event_pr != pr { Ok(false) }
+    else if merge@ != event_sha@ { Err("Actions merge revision mismatch") }
+    else { Ok(true) },
+{
+    if !repo_head || (event_pr == pr && !source) || !same_text(event, "pull_request") {
+        Err("Actions run identity mismatch")
+    } else if event_pr != pr { Ok(false) }
+    else if !same_text(merge, event_sha) { Err("Actions merge revision mismatch") }
+    else { Ok(true) }
+}
+
+/// An empty run list of PRs is permitted on a fork or after an actual merge.
+/// A reported link must still match and shared heads always need a merge ref.
+pub(crate) fn source_association(shared: bool, link: Option<bool>, fork: bool,
+    recorded_merge: bool, no_potential_merge: bool) -> (accepted: bool)
+    ensures accepted == (!shared && match link {
+        Some(matches) => matches,
+        None => fork || (recorded_merge && no_potential_merge),
+    }),
+{
+    !shared && match link {
+        Some(matches) => matches,
+        None => fork || (recorded_merge && no_potential_merge),
+    }
+}
+
+/// Without a merge reference the run's own source and creation time must
+/// corroborate a unique PR. A different source cannot supply this PR's job.
+pub(crate) fn source_event(repo_head: bool, pr_event: bool, source: bool,
+    unique: bool, since_open: bool) -> (result: Result<bool, &'static str>)
+    ensures result == if !repo_head || !pr_event { Err("Actions run identity mismatch") }
+        else if !source { Ok(false) }
+        else if !unique || !since_open { Err("missing Actions merge evidence") }
+        else { Ok(true) },
+{
+    if !repo_head || !pr_event { Err("Actions run identity mismatch") }
+    else if !source { Ok(false) }
+    else if !unique || !since_open { Err("missing Actions merge evidence") }
+    else { Ok(true) }
+}
+
+/// A foreign run supplies no evidence. An older target run identifies a
+/// required workflow and name but cannot supply the latest job's result.
+pub(crate) fn current_run(expected: (u64,u64,u64), observed: (u64,u64,u64),
+    number: u64, latest: Option<u64>, target: bool, completed: bool)
+    -> (result: Result<Option<LatestCheck>, &'static str>)
+    ensures result == if observed != expected {
+        Err("Actions suite or attempt mismatch")
+    } else if !target { Ok(None) }
+    else if latest != Some(number) { Ok(Some(LatestCheck::Superseded)) }
+    else if expected.2 > 1 && !completed { Ok(Some(LatestCheck::Unresolved)) }
+    else { Ok(Some(LatestCheck::Current)) },
+{
+    if observed.0 != expected.0 || observed.1 != expected.1 || observed.2 != expected.2 {
+        Err("Actions suite or attempt mismatch")
+    } else if !target { Ok(None) }
+    else if latest != Some(number) { Ok(Some(LatestCheck::Superseded)) }
+    else if expected.2 > 1 && !completed { Ok(Some(LatestCheck::Unresolved)) }
+    else { Ok(Some(LatestCheck::Current)) }
+}
+
+/// A completed rerun needs a job from that exact attempt, even if the
+/// suite's latest checks still include jobs from an earlier attempt.
+pub(crate) fn attempt_job(expected: (u64,u64), observed: (Option<u64>,Option<u64>),
+    head: bool) -> (valid: bool)
+    ensures valid == (head && observed == (Some(expected.0), Some(expected.1))),
+{
+    head && observed.0 == Some(expected.0) && observed.1 == Some(expected.1)
+}
+
+/// The PR snapshot may supply a pinned workflow and attempt.
+pub(crate) fn matches_attempt(pin: Option<(u64,u64)>, workflow: u64, attempt: u64) -> (ok: bool)
+    ensures ok == (pin.is_none() || pin == Some((workflow,attempt))),
+{
+    match pin { None => true, Some((w,a)) => w == workflow && a == attempt }
+}
+
+pub(crate) fn next_sequence(previous: Option<u64>, number: u64) -> (next: u64)
+    ensures next == if previous.is_some() && previous.unwrap() > number { previous.unwrap() } else { number },
+{
+    match previous { Some(n) if n > number => n, _ => number }
+}
+
+/// An absent required job is pending even before its workflow is known.
+/// The optional wake-up run has no bearing on a terminal PR result.
+pub(crate) fn pending_actions(outcome: &str, shared: bool, foreign: bool,
+    unresolved: bool, listed: bool, requested: bool) -> (actions: (bool,bool))
+    ensures actions.0 == (outcome@ == "pending"@ && (shared || foreign || unresolved)),
+        actions.1 == (outcome@ == "pending"@ && requested && (shared || listed)),
+{
+    let pending = wait_for_pr(outcome);
+    (pending && (shared || foreign || unresolved), pending && requested && (shared || listed))
 }
 
 pub fn compatible_required_success(

@@ -10,15 +10,24 @@ pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int
   repository(owner:$owner,name:$name) {
     nameWithOwner
     pullRequest(number:$number) {
-      id number url state headRefOid headRefName baseRefOid baseRefName mergeable isDraft
+      id number url state createdAt headRefOid headRefName baseRefOid baseRefName mergeable isDraft
       headRepository { nameWithOwner }
       baseRef { target { oid } }
-      headRef { target { oid } }
+      headRef {
+        target { oid }
+        associatedPullRequests(first:1,states:[OPEN,CLOSED,MERGED]) {
+          totalCount pageInfo { hasNextPage } nodes { number headRefOid baseRefName repository { nameWithOwner } }
+        }
+      }
+      potentialMergeCommit { oid }
       mergeCommit { oid }
       autoMergeRequest { enabledAt }
     }
     object(oid:$head) { ... on Commit {
-      oid statusCheckRollup { contexts(first:100,after:$cursor) {
+      oid associatedPullRequests(first:1) {
+        totalCount pageInfo { hasNextPage } nodes { number headRefOid baseRefName repository { nameWithOwner } }
+      }
+      statusCheckRollup { contexts(first:100,after:$cursor) {
         totalCount pageInfo { hasNextPage endCursor }
         nodes {
           __typename
@@ -26,7 +35,8 @@ pub(crate) const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int
             databaseId name status conclusion
             checkSuite {
               id databaseId
-              workflowRun { workflow { databaseId } }
+              app { databaseId }
+              workflowRun { databaseId event runAttempt workflow { databaseId } }
               commit { oid }
               checkRuns(first:100,filterBy:{checkType:LATEST}) {
                 totalCount pageInfo { hasNextPage endCursor }
@@ -46,11 +56,20 @@ const SUITE_QUERY: &str = r#"query($owner:String!,$name:String!,$suite:ID!,$curs
   repository(owner:$owner,name:$name) { nameWithOwner }
   node(id:$suite) { ... on CheckSuite {
     id databaseId commit { oid repository { nameWithOwner } }
+    app { databaseId }
+    workflowRun { databaseId event runAttempt workflow { databaseId } }
     checkRuns(first:100,after:$cursor,filterBy:{checkType:LATEST}) {
       totalCount pageInfo { hasNextPage endCursor } nodes { databaseId }
     }
   } }
 }"#;
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) enum Query {
+    Graphql(&'static str, Vec<(&'static str, String)>),
+    Runs(usize),
+    Jobs(u64, u64, usize),
+}
 
 /// Concatenate a GitHub connection only after all pages agree on its size.
 #[cfg(not(verus_keep_ghost))]
@@ -162,11 +181,13 @@ pub(crate) struct Snapshot {
     pub merge_commit: Option<String>,
     pub checks: Vec<Value>,
     pub empty_latest: bool,
+    pub defer_queue: bool,
+    pub run_pin: Option<(u64, u64)>,
     pub outcome: &'static str,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 470802a6ebe8d4085b53d0878cb8fcc9ecb0dfaaec2a8f6910d7f5ed05a04b0b Decode PR JSON for state, SHA, repository and mergeability validators.
+// verus-boundary b4b67b4045159ca6ea90acbdcfda5f896bf8186a62cc85389b2dd1b775070bc9 Decode PR JSON for state, SHA, repository and mergeability validators.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
@@ -236,24 +257,253 @@ pub(crate) fn pull_request(
         auto_merge_enabled,
         checks: vec![],
         empty_latest: false,
+        defer_queue: false,
+        run_pin: None,
         outcome: "pending",
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7921973b08836d86d35158e5c7d3914e9d7e152234439d5c0b72e00cf6da568c Project JSON, page cache and name indexes into suite_page_key, latest_check and required_check_state before folding checks.
+struct Event {
+    suite: u64,
+    workflow: u64,
+    sequence: u64,
+    attempt: u64,
+    target: bool,
+    completed: bool,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Default)]
+struct Events {
+    runs: BTreeMap<u64, Event>,
+    latest: BTreeMap<u64, u64>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary c522cad3bc6922faac7c2daf0a4274689935d3e69ea20f458212eb8761df822b Decode reusable workflow pins and project repository-local merge refs into event_ref.
+fn merge_evidence<'a>(run: &'a Value, repo: &str) -> Result<Option<(u64, &'a str)>, String> {
+    let mut evidence = None;
+    let references = run["referenced_workflows"]
+        .as_array()
+        .ok_or("missing Actions merge evidence")?;
+    for item in references {
+        let invalid = "invalid Actions workflow reference";
+        let oid = field(item, "/sha")?;
+        let (owner_repo, workflow) = field(item, "/path")?
+            .split_once("/.github/workflows/")
+            .ok_or(invalid)?;
+        let (file, version) = workflow.split_once('@').ok_or(invalid)?;
+        if !crate::valid_repository(owner_repo)
+            || file.contains('/')
+            || !(file.ends_with(".yml") || file.ends_with(".yaml"))
+        {
+            return Err(invalid.into());
+        }
+        let raw = item
+            .get("ref")
+            .map(|value| value.as_str().ok_or(invalid))
+            .transpose()?;
+        let Some(reference) = raw.and_then(|s| s.strip_prefix("refs/pull/")) else {
+            let named = raw
+                .map(|s| {
+                    s.strip_prefix("refs/tags/")
+                        .or_else(|| s.strip_prefix("refs/heads/"))
+                        .filter(|name| crate::branch(name))
+                        .map(|name| (s, name))
+                        .ok_or(invalid)
+                })
+                .transpose()?;
+            if !verified_snapshot::workflow_pin(oid, version, named) {
+                return Err(invalid.into());
+            }
+            continue;
+        };
+        let number = reference
+            .strip_suffix("/merge")
+            .and_then(|s| verified_snapshot::parse_pr_number(s.as_bytes(), 0))
+            .ok_or("invalid Actions merge reference")?;
+        evidence = Some(verified_snapshot::event_ref(
+            evidence,
+            number,
+            oid,
+            owner_repo == repo && version == oid && reference == format!("{number}/merge"),
+        )?);
+    }
+    Ok(evidence)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary ff6169cbe23c0c41b5634e84be38f4a2bb381cb39f6ec6050d3995f3babe62e5 Decode bounded Actions lists using run_page and positive_id, rejecting duplicate IDs.
+fn action_rows(
+    key: &str,
+    query: impl Fn(usize) -> Query,
+    fetch: &mut impl FnMut(Query) -> Result<Value, String>,
+) -> Result<BTreeMap<u64, Value>, String> {
+    let mut entries = BTreeMap::new();
+    let mut total = None;
+    let mut page = 1;
+    loop {
+        let mut reply = fetch(query(page))?;
+        let count = reply["total_count"].as_u64();
+        let rows = reply[key].as_array_mut().ok_or("missing Actions list")?;
+        let more = verified_snapshot::run_page(count, total, entries.len(), rows.len())?;
+        total = count;
+        for row in rows.drain(..) {
+            let id =
+                verified_snapshot::positive_id(row["id"].as_u64()).ok_or("invalid Actions ID")?;
+            if entries.insert(id, row).is_some() {
+                return Err("duplicate Actions ID".into());
+            }
+        }
+        if !more {
+            return Ok(entries);
+        }
+        page += 1;
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 215da14679fb5b25c560428c080906f4dcd5dddb8ba6482eb83238c415fd4506 Decode run sources, UTC seconds and merge_evidence for source_event or target_event.
+fn run_target(
+    pr: &Value,
+    result: &Snapshot,
+    repo: &str,
+    shared: bool,
+    run: &Value,
+) -> Result<bool, String> {
+    let repo_head = run["repository"]["full_name"] == repo && run["head_sha"] == result.head;
+    let source = field(run, "/head_repository/full_name")? == result.head_repository
+        && field(run, "/head_branch")? == result.branch;
+    let event = field(run, "/event")?;
+    if let Some((number, oid)) = merge_evidence(run, repo)? {
+        let merge = field(pr, "/potentialMergeCommit/oid")?;
+        if !sha(merge) {
+            return Err("missing current merge revision".into());
+        }
+        return Ok(verified_snapshot::target_event(
+            result.number,
+            merge,
+            number,
+            oid,
+            repo_head,
+            source,
+            event,
+        )?);
+    }
+    let links = run["pull_requests"]
+        .as_array()
+        .ok_or("missing Actions associations")?;
+    let link = match links.as_slice() {
+        [] => None,
+        [link] => Some(
+            link["number"] == result.number
+                && link["head"]["ref"] == result.branch
+                && link["head"]["sha"] == result.head
+                && link["base"]["ref"] == pr["baseRefName"],
+        ),
+        _ => Some(false),
+    };
+    let unique = verified_snapshot::source_association(
+        shared,
+        link,
+        result.head_repository != repo,
+        result.merge_commit.is_some(),
+        pr.get("potentialMergeCommit").is_some_and(Value::is_null),
+    );
+    let opened = field(pr, "/createdAt")?;
+    let created = field(run, "/created_at")?;
+    let utc =
+        |time: &str| time.len() == 20 && crate::offline_contract::timestamp_shape(time.as_bytes());
+    Ok(verified_snapshot::source_event(
+        repo_head,
+        event == "pull_request",
+        source,
+        unique,
+        utc(opened) && utc(created) && created >= opened,
+    )?)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 157da42bfb695d9898d26ac673e7fe064860580a5754d32d7f3b34cf271c31a1 Apply run_target, workflow_outcome and next_sequence to the requested workflows in one complete listing.
+fn action_events(
+    pr: &Value,
+    result: &Snapshot,
+    repo: &str,
+    shared: bool,
+    workflows: &BTreeSet<u64>,
+    runs: &BTreeMap<u64, Value>,
+) -> Result<Events, String> {
+    let id = |row: &Value, key: &str| {
+        verified_snapshot::positive_id(row[key].as_u64()).ok_or("invalid Actions run ID")
+    };
+    let mut events = Events::default();
+    let mut sequences = BTreeSet::new();
+    for (&run_id, run) in runs {
+        let workflow = id(run, "workflow_id")?;
+        if !workflows.contains(&workflow) {
+            continue;
+        }
+        let target = run_target(pr, result, repo, shared, run)?;
+        let conclusion = match run.get("conclusion") {
+            Some(Value::Null) => "",
+            _ => field(run, "/conclusion")?,
+        };
+        let outcome = verified_snapshot::workflow_outcome(
+            field(run, "/status")?,
+            conclusion,
+            field(run, "/head_sha")?,
+            &result.head,
+        )?;
+        let sequence = id(run, "run_number")?;
+        if !sequences.insert((workflow, sequence)) {
+            return Err("duplicate Actions run number".into());
+        }
+        if target {
+            let last =
+                verified_snapshot::next_sequence(events.latest.get(&workflow).copied(), sequence);
+            events.latest.insert(workflow, last);
+        }
+        events.runs.insert(
+            run_id,
+            Event {
+                suite: id(run, "check_suite_id")?,
+                workflow,
+                sequence,
+                attempt: id(run, "run_attempt")?,
+                target,
+                completed: !verified_snapshot::wait_for_pr(outcome),
+            },
+        );
+    }
+    Ok(events)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) struct CheckPolicy<'a> {
+    pub required: &'a [String],
+    pub apps: &'a BTreeMap<String, u64>,
+    pub protected: bool,
+    pub args: &'a crate::Args,
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 5cb3e0a1fca41289e04ceebc1991cbe7728dcae18bbd972c23c09909fd51b79d Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
     head: &str,
-    required: &[String],
-    allow_conflict: bool,
-    legacy_receipt: bool,
-    protected: bool,
-    auto_merge: bool,
+    policy: CheckPolicy<'_>,
     repo: &str,
-    fetch: &mut impl FnMut(&str, Vec<(&'static str, String)>) -> Result<Value, String>,
+    fetch: &mut impl FnMut(Query) -> Result<Value, String>,
 ) -> Result<(), String> {
+    let CheckPolicy {
+        required,
+        apps,
+        protected,
+        args,
+    } = policy;
+    let legacy_receipt = args.legacy_receipt;
     let observed = result.head.as_str();
     let state = result.state.as_str();
     if verified_snapshot::observed_head_is_stale(observed, head) {
@@ -264,7 +514,7 @@ pub(crate) fn evaluate_checks(
         result.outcome = "closed";
         return Ok(());
     }
-    if verified_snapshot::open_conflict(state, &result.mergeable, allow_conflict) {
+    if verified_snapshot::open_conflict(state, &result.mergeable, args.allow_conflict) {
         result.outcome = "conflict";
         return Ok(());
     }
@@ -280,20 +530,52 @@ pub(crate) fn evaluate_checks(
     let mut required_suites: BTreeMap<&str, (Option<u64>, BTreeSet<u64>)> = BTreeMap::new();
     let mut suites_by_check = BTreeMap::new();
     let mut suites: BTreeMap<u64, (Option<&str>, Vec<u64>)> = BTreeMap::new();
+    let pr = &value["data"]["repository"]["pullRequest"];
+    let base = field(pr, "/baseRefName")?;
+    let unique = |connection: &Value, allow_empty| {
+        let row = &connection["nodes"][0];
+        verified_snapshot::unique_association(
+            connection["totalCount"].as_u64(),
+            connection["pageInfo"]["hasNextPage"].as_bool(),
+            connection["nodes"].as_array().map(Vec::len),
+            row["number"] == result.number
+                && row["repository"]["nameWithOwner"] == repo
+                && row["headRefOid"] == head
+                && row["baseRefName"] == base,
+            allow_empty,
+        )
+    };
+    let shared = !unique(&pr["headRef"]["associatedPullRequests"], false)
+        || !unique(
+            &commit["associatedPullRequests"],
+            result.head_repository != repo,
+        );
+    let mut selected = Vec::new();
+    let mut workflows = BTreeSet::new();
     let nodes;
     if !rollup.is_null() {
         let contexts = &rollup["contexts"];
         nodes = read_pages(contexts, |cursor| {
-            let mut raw = fetch(
+            let mut raw = fetch(Query::Graphql(
                 QUERY,
                 vec![
                     ("number", result.number.to_string()),
                     ("head", head.into()),
                     ("cursor", cursor.into()),
                 ],
-            )?;
+            ))?;
             let base = field(value, "/data/repository/pullRequest/baseRefName")?;
             let pr = &raw["data"]["repository"]["pullRequest"];
+            let initial = &value["data"]["repository"]["pullRequest"];
+            if pr["createdAt"] != initial["createdAt"]
+                || pr["potentialMergeCommit"] != initial["potentialMergeCommit"]
+                || pr["headRef"]["associatedPullRequests"]
+                    != initial["headRef"]["associatedPullRequests"]
+                || raw["data"]["repository"]["object"]["associatedPullRequests"]
+                    != commit["associatedPullRequests"]
+            {
+                return Err("check continuation identity mismatch".into());
+            }
             if verified_snapshot::context_page(
                 field(&raw, "/data/repository/object/oid")?,
                 head,
@@ -304,7 +586,7 @@ pub(crate) fn evaluate_checks(
                 text_at(pr, "/baseRefName"),
                 base,
                 protected,
-                auto_merge,
+                args.auto_merge,
             )? {
                 let page = pull_request(&raw, repo, base, result.number)?;
                 verified_snapshot::continuation(
@@ -319,6 +601,7 @@ pub(crate) fn evaluate_checks(
             }
             Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
         })?;
+        let mut origins = BTreeMap::new();
         let mut suite_pages: BTreeMap<u64, (&Value, Vec<Value>)> = BTreeMap::new();
         for node in &nodes {
             let mut empty_suite = false;
@@ -356,6 +639,13 @@ pub(crate) fn evaluate_checks(
                     let suite = &node["checkSuite"];
                     let suite_id = verified_snapshot::positive_id(suite["databaseId"].as_u64())
                         .ok_or("invalid check suite ID")?;
+                    let origin = (&suite["app"], &suite["workflowRun"]);
+                    if origins
+                        .insert(suite_id, origin)
+                        .is_some_and(|seen| seen != origin)
+                    {
+                        return Err("inconsistent check suite origin".into());
+                    }
                     let key = text_at(suite, "/id");
                     let previous = suites.get(&suite_id);
                     let page_key = verified_snapshot::suite_page_key(
@@ -373,11 +663,14 @@ pub(crate) fn evaluate_checks(
                             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                             std::collections::btree_map::Entry::Vacant(entry) => {
                                 let all = read_pages(latest, |cursor| {
-                                    let mut reply = fetch(
+                                    let mut reply = fetch(Query::Graphql(
                                         SUITE_QUERY,
                                         vec![("suite", key.into()), ("cursor", cursor.into())],
-                                    )?;
+                                    ))?;
                                     let page = &mut reply["data"]["node"];
+                                    if (&page["app"], &page["workflowRun"]) != origin {
+                                        return Err("check suite origin changed".into());
+                                    }
                                     verified_snapshot::suite_page(
                                         field(page, "/id")?,
                                         key,
@@ -455,39 +748,38 @@ pub(crate) fn evaluate_checks(
             if !verified_snapshot::nonempty_check_name(name) {
                 return Err("empty or ambiguous check name".into());
             }
-            if empty_suite {
-                empty_names.insert(name);
-                continue;
-            }
-            if !required
-                .iter()
-                .any(|required_name| verified_snapshot::same_text(required_name, name))
+            if !empty_suite
+                && !required
+                    .iter()
+                    .any(|required_name| verified_snapshot::same_text(required_name, name))
             {
                 continue;
             }
             let suite = &node["checkSuite"];
-            let workflow = verified_snapshot::positive_id(
-                suite
-                    .pointer("/workflowRun/workflow/databaseId")
-                    .and_then(Value::as_u64),
-            );
-            let (first_workflow, sources) = required_suites.entry(name).or_default();
-            let new_suite = suite["databaseId"]
-                .as_u64()
-                .is_some_and(|id| sources.insert(id));
-            if let Some(previous) = current.insert(name, state) {
-                if !verified_snapshot::compatible_required_success(
-                    previous,
-                    state,
-                    *first_workflow,
-                    workflow,
-                    new_suite,
-                ) {
-                    return Err("empty or ambiguous check name".into());
+            let run = &suite["workflowRun"];
+            let app = verified_snapshot::positive_id(suite["app"]["databaseId"].as_u64());
+            let workflow = verified_snapshot::positive_id(run["workflow"]["databaseId"].as_u64());
+            let valid_run = workflow.is_some()
+                && verified_snapshot::positive_id(run["databaseId"].as_u64()).is_some()
+                && verified_snapshot::positive_id(run["runAttempt"].as_u64()).is_some()
+                && text_at(run, "/event").is_some_and(|event| !event.is_empty());
+            let origin = verified_snapshot::check_origin(
+                apps.get(name).copied(),
+                app,
+                suite.is_null(),
+                !run.is_null(),
+                valid_run,
+                shared,
+                run["event"] == "pull_request",
+            )?;
+            match origin {
+                verified_snapshot::Origin::Ignore => continue,
+                verified_snapshot::Origin::Commit => {}
+                verified_snapshot::Origin::PullRequest => {
+                    workflows.insert(workflow.ok_or("missing Actions workflow")?);
                 }
-            } else {
-                *first_workflow = workflow;
             }
+            selected.push((name, state, node, empty_suite, workflow, origin));
         }
     }
     for (&suite, (_, ids)) in &suites {
@@ -499,13 +791,128 @@ pub(crate) fn evaluate_checks(
             return Err("latest check missing from complete rollup".into());
         }
     }
+    let mut listing = None;
+    let mut events = Events::default();
+    let read_runs = |fetch: &mut _| {
+        if result.pr_head_oid != result.head
+            || (shared && !text_at(pr, "/potentialMergeCommit/oid").is_some_and(sha))
+        {
+            return Err("missing current merge revision".to_owned());
+        }
+        action_rows("workflow_runs", Query::Runs, fetch)
+    };
+    if !workflows.is_empty() {
+        let rows = read_runs(fetch)?;
+        events = action_events(pr, result, repo, shared, &workflows, &rows)?;
+        listing = Some(rows);
+    }
+    let mut attempts = BTreeMap::new();
+    let mut unresolved = BTreeSet::new();
+    let mut target_jobs = BTreeMap::new();
+    for (name, state, node, empty, workflow, origin) in selected {
+        let suite = &node["checkSuite"];
+        if let verified_snapshot::Origin::PullRequest = origin {
+            let run = &suite["workflowRun"];
+            let id = run["databaseId"].as_u64().ok_or("invalid Actions run")?;
+            let event = events.runs.get(&id).ok_or("missing Actions run")?;
+            let workflow = workflow.ok_or("missing Actions workflow")?;
+            let expected = (
+                suite["databaseId"].as_u64().ok_or("invalid suite")?,
+                workflow,
+                run["runAttempt"].as_u64().ok_or("missing run attempt")?,
+            );
+            let Some(selection) = verified_snapshot::current_run(
+                expected,
+                (event.suite, event.workflow, event.attempt),
+                event.sequence,
+                events.latest.get(&workflow).copied(),
+                event.target,
+                event.completed,
+            )?
+            else {
+                continue;
+            };
+            // A different workflow's success cannot fill a gap in this one's latest run.
+            let visible = target_jobs.entry((name, workflow)).or_insert(false);
+            match selection {
+                LatestCheck::Superseded => continue,
+                LatestCheck::Unresolved if !empty => {
+                    unresolved.insert(name);
+                    continue;
+                }
+                LatestCheck::Current | LatestCheck::Unresolved => {}
+            }
+            if event.attempt > 1 && !empty {
+                let key = (id, event.attempt);
+                let jobs = match attempts.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let rows = action_rows(
+                            "jobs",
+                            |page| Query::Jobs(id, event.attempt, page),
+                            fetch,
+                        )?;
+                        for job in rows.values() {
+                            if !verified_snapshot::attempt_job(
+                                key,
+                                (job["run_id"].as_u64(), job["run_attempt"].as_u64()),
+                                job["head_sha"] == head,
+                            ) {
+                                return Err("Actions job attempt mismatch".into());
+                            }
+                        }
+                        entry.insert(rows)
+                    }
+                };
+                let check = node["databaseId"].as_u64().ok_or("missing check ID")?;
+                let Some(job) = jobs.get(&check) else {
+                    unresolved.insert(name);
+                    continue;
+                };
+                if job["name"] != name
+                    || job["status"] != "completed"
+                    || !field(job, "/conclusion")?.eq_ignore_ascii_case(state)
+                {
+                    return Err("Actions job conclusion mismatch".into());
+                }
+            }
+            *visible = !empty;
+        }
+        if empty {
+            empty_names.insert(name);
+            continue;
+        }
+        let (first_workflow, sources) = required_suites.entry(name).or_default();
+        let new_suite = suite["databaseId"]
+            .as_u64()
+            .is_some_and(|id| sources.insert(id));
+        if let Some(previous) = current.insert(name, state) {
+            if !verified_snapshot::compatible_required_success(
+                previous,
+                state,
+                *first_workflow,
+                workflow,
+                new_suite,
+            ) {
+                return Err("empty or ambiguous check name".into());
+            }
+        } else {
+            *first_workflow = workflow;
+        }
+    }
+    for ((name, _), visible) in target_jobs {
+        if !visible {
+            unresolved.insert(name);
+        }
+    }
     result.empty_latest = !empty_names.is_empty();
     let mut states = Vec::with_capacity(required.len());
     for name in required {
+        let waiting = unresolved.contains(name.as_str());
         let state = verified_snapshot::required_check_state(
             current.get(name.as_str()).copied(),
-            result.empty_latest,
-            empty_names.contains(name.as_str()),
+            result.empty_latest || waiting,
+            empty_names.contains(name.as_str()) || waiting,
             legacy_receipt,
         );
         if let CheckClass::Unknown = verified_snapshot::classify_check(state) {
@@ -518,6 +925,34 @@ pub(crate) fn evaluate_checks(
     result.outcome = verified_snapshot::snapshot_outcome_label(
         verified_snapshot::snapshot_mergeability(state, &result.mergeable, checks),
     );
+    let (hold, select_run) = verified_snapshot::pending_actions(
+        result.outcome,
+        shared,
+        events.runs.values().any(|event| !event.target),
+        !unresolved.is_empty(),
+        listing.is_some(),
+        args.values.contains_key("--run"),
+    );
+    result.defer_queue = hold;
+    if select_run {
+        let id = args.run_id()?;
+        if !events.runs.contains_key(&id) {
+            let rows = match listing {
+                Some(rows) => rows,
+                None => read_runs(fetch)?,
+            };
+            let workflow = rows
+                .get(&id)
+                .and_then(|row| row["workflow_id"].as_u64())
+                .ok_or("missing selected Actions workflow")?;
+            events = action_events(pr, result, repo, shared, &BTreeSet::from([workflow]), &rows)?;
+        }
+        let event = events.runs.get(&id).ok_or("missing selected Actions run")?;
+        if !event.target || events.latest.get(&event.workflow) != Some(&event.sequence) {
+            return Err("selected Actions run does not belong to the current PR".into());
+        }
+        result.run_pin = Some((event.workflow, event.attempt));
+    }
     Ok(())
 }
 

@@ -671,11 +671,12 @@ struct Client<'a> {
     no_deadline: bool,
     result: Value,
     watch_head_branch: Option<(String, String)>,
+    required_apps: BTreeMap<String, u64>,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Client<'a> {
-    // verus-boundary ae0f3d22320d471214895cace6e31dd182b570f88fe05a0e20e5bbca92498569 Apply config_source, client_settings and client_budget to OS paths, config and clock observations.
+    // verus-boundary 553bc9376a329112dcbe422647ceacd4fca6e74c932fefecc71216b0a42cc108 Apply config_source, client_settings and client_budget to OS paths, config and clock observations.
     fn new(args: &Args, result: Value, wait: &'a mut dyn FnMut(Duration)) -> Result<Self, String> {
         let root = fs::canonicalize(
             args.values
@@ -781,6 +782,7 @@ impl<'a> Client<'a> {
             no_deadline: args.no_deadline,
             result,
             watch_head_branch: None,
+            required_apps: BTreeMap::new(),
         };
         client.result["repository"] = json!(client.config.repository);
         client.result["base"] = json!(client.config.base);
@@ -1001,7 +1003,7 @@ impl<'a> Client<'a> {
         self.call_bounded(argv, &[], limit)
     }
 
-    // verus-boundary f1da283633316bdf440fe53c341d9c85d49e397db33e453802fc011481e9873b Pass the shared byte budget to fetch_page, bind protected sources with check_source and publish according to record_pr_observation.
+    // verus-boundary 4febbdb81d46ccaac3bee7789b79895795dafbadfe59f1ded496adff4b558355 Pass the shared byte budget to fetch_page, bind protected sources with check_source and publish according to record_pr_observation.
     fn snapshot(
         &mut self,
         number: u64,
@@ -1012,18 +1014,37 @@ impl<'a> Client<'a> {
         let base = self.config.base.clone();
         let required = self.config.required_checks.clone();
         let mut remaining = self.config.output_limit_bytes;
-        let mut fetch = |client: &mut Self, query: &str, variables: Vec<(&'static str, String)>| {
-            let (value, left) = verified_snapshot::fetch_page(remaining, |limit| {
-                client.graphql_bounded(&repo, query, variables, limit)
+        use snapshot::Query;
+        let apps = self.required_apps.clone();
+        let mut fetch = |client: &mut Self, query: Query| {
+            let (value, left) = verified_snapshot::fetch_page(remaining, |limit| match query {
+                Query::Graphql(doc, variables) => {
+                    let (value, used) = client.graphql_bounded(&repo, doc, variables, limit)?;
+                    snapshot::repository(&value, &repo)?;
+                    Ok((value, used))
+                }
+                Query::Runs(page) => {
+                    let path = format!(
+                        "repos/{repo}/actions/runs?head_sha={head}&event=pull_request&per_page=100&page={page}"
+                    );
+                    client.call_bounded(vec!["api".into(), path], &[], limit)
+                }
+                Query::Jobs(run, attempt, page) => {
+                    let path = format!(
+                        "repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100&page={page}"
+                    );
+                    client.call_bounded(vec!["api".into(), path], &[], limit)
+                }
             })?;
             remaining = left;
-            snapshot::repository(&value, &repo)?;
             Ok(value)
         };
         let raw = fetch(
             self,
-            snapshot::QUERY,
-            vec![("number", number.to_string()), ("head", head.into())],
+            Query::Graphql(
+                snapshot::QUERY,
+                vec![("number", number.to_string()), ("head", head.into())],
+            ),
         )?;
         let mut parsed = snapshot::pull_request(&raw, &repo, &base, number)?;
         let active = verified_snapshot::pull_request_open(&parsed.state);
@@ -1055,13 +1076,14 @@ impl<'a> Client<'a> {
             &raw,
             &mut parsed,
             head,
-            &required,
-            args.allow_conflict,
-            args.legacy_receipt,
-            protected,
-            args.auto_merge,
+            snapshot::CheckPolicy {
+                required: &required,
+                protected,
+                apps: &apps,
+                args,
+            },
             &repo,
-            &mut |query, variables| fetch(self, query, variables),
+            &mut |query| fetch(self, query),
         );
         if record_pr_observation(active, checks.is_ok()) {
             // A verified terminal PR ends object custody even if this commit's
@@ -1183,7 +1205,7 @@ impl<'a> Client<'a> {
         })
     }
 
-    // verus-boundary 4fe6a4262005971e463b87a975132aae5dd667d50032480df699a96a8fa26371 Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Execute open_auto_merge under covers_checks.
+    // verus-boundary 4de7a94355d20df3e25491912d5e62dcf18a335a3115a98f76bdfa83e3222afb Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Execute open_auto_merge under covers_checks.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1318,7 +1340,10 @@ impl<'a> Client<'a> {
                 }
                 verified_snapshot::AutoMerge::Preserve => return Ok(()),
                 verified_snapshot::AutoMerge::Queue => {
-                    let protected = self.protected_checks()?;
+                    if parsed.defer_queue {
+                        return Ok(());
+                    }
+                    let (protected, _) = self.protected_checks()?;
                     if !verified_snapshot::covers_checks(&protected, &self.config.required_checks) {
                         return Ok(());
                     }
@@ -1389,8 +1414,8 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary 8f0cd99e3cff67fb90340e3e221533661a4bca7ac3efb08963ad75d36d7de3b4 Decode REST arrays for protection_arrays and protected_name, sorting and deduplicating the union.
-    fn protected_checks(&mut self) -> Result<Vec<String>, String> {
+    // verus-boundary d55d4631a421de34f2b4a40270fc6566e584fdcea1f133a369b383aa305ea3cd Decode REST arrays for protection_arrays and protected_name, sorting and deduplicating the union.
+    fn protected_checks(&mut self) -> Result<(Vec<String>, BTreeMap<String, u64>), String> {
         let encoded_base = contribution_queue::transport::encoded(&self.config.base);
         let path = format!("repos/{}/branches/{encoded_base}", self.config.repository);
         let raw = self.call(vec!["api".into(), path], &[])?;
@@ -1417,12 +1442,31 @@ impl<'a> Client<'a> {
                 .to_owned(),
             );
         }
-        Ok(names.into_iter().collect())
+        let mut apps = BTreeMap::new();
+        for row in checks {
+            let name = snapshot::field(row, "/context")?;
+            let app = row.get("app_id");
+            let binding = verified_snapshot::app_binding(
+                app.is_none_or(Value::is_null),
+                app.and_then(Value::as_i64),
+                apps.get(name).copied(),
+            )?;
+            apps.insert(name.to_owned(), binding);
+        }
+        Ok((
+            names.into_iter().collect(),
+            apps.into_iter()
+                .filter_map(|(name, id)| id.map(|id| (name, id)))
+                .collect(),
+        ))
     }
 
-    // verus-boundary 3c8f10922c314b8274cb96e1ecb6b25e6f82b4e3393cf10ea555775fc816e08f Supply protected_observation callbacks and project the checked receipt onto CLI text and gh.
+    // verus-boundary 4846e3d99d038687fb63141fa79957cd78c7d6fc45d7ab75ac127d2021f3d7ae Supply protected_observation callbacks and project the checked receipt onto CLI text and gh.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
-        let required = self.protected_checks();
+        let required = self.protected_checks().map(|(names, apps)| {
+            self.required_apps = apps;
+            names
+        });
         let (_, mut step, observation) = verified_snapshot::protected_observation(
             &mut *self,
             required,
@@ -1437,12 +1481,12 @@ impl<'a> Client<'a> {
                 (client, run, deadline, outcome)
             },
             |client| {
-                let confirmation = client.protected_checks().map(|names| {
+                let confirmation = client.protected_checks().map(|(names, apps)| {
                     (
                         verified_snapshot::same_requirements(
                             &client.config.required_checks,
                             &names,
-                        ),
+                        ) && apps == client.required_apps,
                         client.started.elapsed() >= client.budget,
                     )
                 });
@@ -1711,7 +1755,7 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary ea63b21cb91bba97872404b11c9b0a5403503ac1aa71740b398b6de57f1efd02 Supply snapshot and run callbacks to begin_wait and apply after_readback to timed observations.
+    // verus-boundary 6ae348393b7c6bcb8d39340b6e147070d1815abc2ee703283393df0afd4e55d2 Supply snapshot and run callbacks to begin_wait and apply after_readback to timed observations.
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         use verified_snapshot::{ClientAction, Readback};
         let status_only = match verified_snapshot::client_action(&args.command) {
@@ -1721,6 +1765,7 @@ impl<'a> Client<'a> {
                     self,
                     args.run_id()?,
                     args.values.get("--head-sha").map(String::as_str),
+                    None,
                     None,
                 );
             }
@@ -1736,7 +1781,7 @@ impl<'a> Client<'a> {
                 args.protected_receipt,
                 client.result["auto_merge_requested"] == true,
                 observed.auto_merge_enabled,
-                observed.empty_latest,
+                observed.empty_latest || observed.defer_queue,
                 verified_snapshot::pull_request_open(&observed.state),
                 observed.mergeable == "CONFLICTING",
                 verified_snapshot::open_auto_merge(
@@ -1761,9 +1806,15 @@ impl<'a> Client<'a> {
             args.legacy_receipt,
             args.values.contains_key("--run"),
             |client| {
-                let result = args
-                    .run_id()
-                    .and_then(|id| run_watch::watch(client, id, Some(head), Some(&current.branch)));
+                let result = args.run_id().and_then(|id| {
+                    run_watch::watch(
+                        client,
+                        id,
+                        Some(head),
+                        Some(&current.branch),
+                        current.run_pin,
+                    )
+                });
                 (client, result)
             },
             |client| {

@@ -458,6 +458,92 @@ mod publication;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: &str, attempt: u64) {
+    use policy::{check_origin, current_run, target_event, LatestCheck, Origin};
+    let app = Some(15368u64);
+    let shared = check_origin(app, app, false, true, true, true, true);
+    let foreign = check_origin(app, Some(17), false, false, false, true, false);
+    let status = check_origin(None, None, true, false, false, true, false);
+    let target = target_event(42, merge, 42, other, true, true, "pull_request");
+    let sibling = target_event(42, merge, 43, merge, true, true, "pull_request");
+    let latest = current_run((2,3,attempt),(2,3,2),7,Some(7),true,true);
+    let old = current_run((2,3,2),(2,3,2),6,Some(7),true,true);
+    let outside = current_run((2,3,2),(2,3,2),6,Some(7),false,true);
+    let running = current_run((2,3,2),(2,3,2),7,Some(7),true,false);
+    let page = policy::run_page(Some(101),Some(101),100,1);
+    let lost = policy::run_page(Some(101),Some(101),100,0);
+    assert(shared == Ok::<Origin,&str>(Origin::PullRequest));
+    assert(foreign == Ok::<Origin,&str>(Origin::Ignore));
+    assert(status == Ok::<Origin,&str>(Origin::Commit));
+    assert((target == Ok::<bool,&str>(true)) == (merge@ == other@));
+    assert(sibling == Ok::<bool,&str>(false));
+    assert((latest == Ok::<_,&str>(Some(LatestCheck::Current))) == (attempt == 2));
+    assert(old == Ok::<_,&str>(Some(LatestCheck::Superseded)));
+    assert(outside == Ok::<Option<LatestCheck>,&str>(None));
+    assert(running == Ok::<_,&str>(Some(LatestCheck::Unresolved)));
+    assert(page == Ok::<bool,&str>(false) && lost.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn pending_shared_pr_defers_merge_and_terminal_results_skip_extra_runs(
+    shared: bool, foreign: bool, listed: bool, requested: bool,
+) {
+    let missing = policy::required_check_state(None, false, false, false);
+    let states = [missing];
+    let checks = policy::fold_required_checks(&states);
+    let outcome = policy::snapshot_outcome_label(checks);
+    let waiting = policy::pending_actions(outcome, true, false, false, false, requested);
+    let green = policy::pending_actions("passed", shared, foreign, true, listed, requested);
+    let red = policy::pending_actions("failed", shared, foreign, true, listed, requested);
+    assert(waiting.0 && waiting.1 == requested);
+    assert(!green.0 && !green.1 && !red.0 && !red.1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn unresolved_target_blocks_a_same_name_success(shared: bool, legacy: bool) {
+    let state = policy::required_check_state(Some("SUCCESS"), true, true, legacy);
+    let outcome = policy::snapshot_outcome_label(policy::fold_required_checks(&[state]));
+    let actions = policy::pending_actions(outcome, shared, false, true, true, false);
+    assert(state@ == "MISSING"@ && outcome@ == "pending"@);
+    assert(actions.0 && !actions.1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn reusable_pins_check_the_revision_and_named_version(sha: &str, other: &str) {
+    let tag = Some(("refs/tags/v2", "v2"));
+    let pinned = policy::workflow_pin(sha, sha, None);
+    let wrong = policy::workflow_pin(sha, other, None);
+    let named = policy::workflow_pin(sha, "v2", tag);
+    let valid = policy::valid_sha_text(sha);
+    assert(pinned == valid && named == valid);
+    assert(wrong == (valid && sha@ == other@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn empty_links_need_a_unique_fork_or_recorded_merge(shared: bool, fork: bool,
+    merged: bool, absent: bool, since_open: bool) {
+    let empty = policy::source_association(shared, None, fork, merged, absent);
+    let wrong = policy::source_association(shared, Some(false), fork, merged, absent);
+    let target = policy::source_event(true, true, true, empty, since_open);
+    assert(!wrong);
+    assert((target == Ok::<bool,&str>(true)) ==
+        (!shared && since_open && (fork || (merged && absent))));
+}
+
+#[cfg(verus_keep_ghost)]
+fn singleton_source_and_attempt_are_independent_of_the_association(unique: bool, since_open: bool) {
+    let origin = policy::check_origin(None, Some(15368), false, true, true, false, true);
+    let foreign = policy::source_event(true, true, false, unique, since_open);
+    let local = policy::source_event(true, true, true, unique, since_open);
+    let old = policy::attempt_job((500,2), (Some(500),Some(1)), true);
+    let latest = policy::attempt_job((500,2), (Some(500),Some(2)), true);
+    assert(origin == Ok::<policy::Origin,&str>(policy::Origin::PullRequest));
+    assert(foreign == Ok::<bool,&str>(false));
+    assert((local == Ok::<bool,&str>(true)) == (unique && since_open));
+    assert(!old && latest);
+}
+
+#[cfg(verus_keep_ghost)]
 fn retention_observes_child_and_install_exit_codes() {
     use retention::{link_success, path_len, setup_exit, stage_output};
     let missing = stage_output::<u8>(Err(true));
