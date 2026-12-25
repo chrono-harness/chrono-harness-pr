@@ -1003,7 +1003,7 @@ impl<'a> Client<'a> {
         self.call_bounded(argv, &[], limit)
     }
 
-    // verus-boundary eb7df47933ed5b271748cb87fea5465c2340c1214f15695793dcb3bef0cfa4e9 Pass the shared byte budget to fetch_page, bind protected sources with check_source and publish according to record_pr_observation.
+    // verus-boundary 4febbdb81d46ccaac3bee7789b79895795dafbadfe59f1ded496adff4b558355 Pass the shared byte budget to fetch_page, bind protected sources with check_source and publish according to record_pr_observation.
     fn snapshot(
         &mut self,
         number: u64,
@@ -1026,6 +1026,12 @@ impl<'a> Client<'a> {
                 Query::Runs(page) => {
                     let path = format!(
                         "repos/{repo}/actions/runs?head_sha={head}&event=pull_request&per_page=100&page={page}"
+                    );
+                    client.call_bounded(vec!["api".into(), path], &[], limit)
+                }
+                Query::Jobs(run, attempt, page) => {
+                    let path = format!(
+                        "repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100&page={page}"
                     );
                     client.call_bounded(vec!["api".into(), path], &[], limit)
                 }

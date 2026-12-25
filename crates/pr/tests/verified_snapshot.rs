@@ -482,6 +482,34 @@ fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: 
 }
 
 #[cfg(verus_keep_ghost)]
+fn pending_shared_pr_defers_merge_and_terminal_results_skip_extra_runs(
+    shared: bool, foreign: bool, listed: bool, requested: bool,
+) {
+    let missing = policy::required_check_state(None, false, false, false);
+    let states = [missing];
+    let checks = policy::fold_required_checks(&states);
+    let outcome = policy::snapshot_outcome_label(checks);
+    let waiting = policy::pending_actions(outcome, true, false, false, requested);
+    let green = policy::pending_actions("passed", shared, foreign, listed, requested);
+    let red = policy::pending_actions("failed", shared, foreign, listed, requested);
+    assert(waiting.0 && waiting.1 == requested);
+    assert(!green.0 && !green.1 && !red.0 && !red.1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn singleton_source_and_attempt_are_independent_of_the_association(unique: bool, since_open: bool) {
+    let origin = policy::check_origin(None, Some(15368), false, true, true, false, true);
+    let foreign = policy::source_event(true, true, false, unique, since_open);
+    let local = policy::source_event(true, true, true, unique, since_open);
+    let old = policy::attempt_job((500,2), (Some(500),Some(1)), true);
+    let latest = policy::attempt_job((500,2), (Some(500),Some(2)), true);
+    assert(origin == Ok::<policy::Origin,&str>(policy::Origin::PullRequest));
+    assert(foreign == Ok::<bool,&str>(false));
+    assert((local == Ok::<bool,&str>(true)) == (unique && since_open));
+    assert(!old && latest);
+}
+
+#[cfg(verus_keep_ghost)]
 fn retention_observes_child_and_install_exit_codes() {
     use retention::{link_success, path_len, setup_exit, stage_output};
     let missing = stage_output::<u8>(Err(true));

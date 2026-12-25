@@ -1779,6 +1779,8 @@ pub(crate) fn request_identity<'a>(
                 "gh api (read branch protection)"@
             } else if command@ == "api"@ && repo_endpoint(action.spec_bytes(), repo@, "/actions/runs?".spec_bytes()) {
                 "gh api (read Actions runs)"@
+            } else if command@ == "api"@ && repo_endpoint(action.spec_bytes(), repo@, "/actions/runs/".spec_bytes()) {
+                "gh api (read Actions attempt jobs)"@
             } else { "gh api (read PR merge state)"@ }
         )
     }),
@@ -1803,6 +1805,9 @@ pub(crate) fn request_identity<'a>(
         }
         if is_endpoint(action.as_bytes(), repo, "/actions/runs?".as_bytes()) {
             return ("gh api (read Actions runs)", None);
+        }
+        if is_endpoint(action.as_bytes(), repo, "/actions/runs/".as_bytes()) {
+            return ("gh api (read Actions attempt jobs)", None);
         }
     }
     ("gh api (read PR merge state)", None)
@@ -2956,7 +2961,7 @@ pub(crate) fn app_binding(absent: bool, raw: Option<i64>, prior: Option<Option<u
     Ok(id)
 }
 
-/// PR association is a fast path only for a complete singleton. A fork can
+/// Association alone never identifies the triggering run. A fork can
 /// have an empty commit connection even when its source ref identifies the PR.
 pub(crate) fn unique_association(
     count: Option<u64>, more: Option<bool>, rows: Option<usize>, matches: bool, allow_empty: bool,
@@ -2979,14 +2984,14 @@ pub(crate) fn check_origin(required: Option<u64>, app: Option<u64>, status: bool
     } else if required.is_some() && (status || required != app) { Ok(Origin::Ignore) }
     else if has_run != (app == Some(15368u64)) || (has_run && !valid_run) { Err("inconsistent Actions identity") }
     else if shared && has_run && !pr_event { Err("ambiguous Actions event") }
-    else if shared && has_run { Ok(Origin::PullRequest) }
+    else if has_run && pr_event { Ok(Origin::PullRequest) }
     else { Ok(Origin::Commit) },
 {
     if !status && app.is_none() { return Err("missing required check App"); }
     if required.is_some() && (status || required != app) { return Ok(Origin::Ignore); }
     if has_run != from_actions(app) || (has_run && !valid_run) { return Err("inconsistent Actions identity"); }
     if shared && has_run && !pr_event { return Err("ambiguous Actions event"); }
-    if shared && has_run { Ok(Origin::PullRequest) } else { Ok(Origin::Commit) }
+    if has_run && pr_event { Ok(Origin::PullRequest) } else { Ok(Origin::Commit) }
 }
 
 /// The filtered Actions endpoint returns at most 1,000 results, 100 per page.
@@ -3042,6 +3047,21 @@ pub(crate) fn target_event(
     else { Ok(true) }
 }
 
+/// Without a merge reference the run's own source and creation time must
+/// corroborate a unique PR. A different source cannot supply this PR's job.
+pub(crate) fn source_event(repo_head: bool, pr_event: bool, source: bool,
+    unique: bool, since_open: bool) -> (result: Result<bool, &'static str>)
+    ensures result == if !repo_head || !pr_event { Err("Actions run identity mismatch") }
+        else if !source { Ok(false) }
+        else if !unique || !since_open { Err("missing Actions merge evidence") }
+        else { Ok(true) },
+{
+    if !repo_head || !pr_event { Err("Actions run identity mismatch") }
+    else if !source { Ok(false) }
+    else if !unique || !since_open { Err("missing Actions merge evidence") }
+    else { Ok(true) }
+}
+
 /// Run numbers are ordered within one workflow only. A rerun may still
 /// expose a previous job until its new attempt has completed.
 pub(crate) fn current_run(expected: (u64,u64,u64), observed: (u64,u64,u64),
@@ -3056,7 +3076,16 @@ pub(crate) fn current_run(expected: (u64,u64,u64), observed: (u64,u64,u64),
     } else { Ok(target && latest == Some(number) && (expected.2 == 1 || completed)) }
 }
 
-/// Only the shared-head path supplies a pinned workflow and attempt.
+/// A completed rerun needs a job from that exact attempt, even if the
+/// suite's latest checks still include jobs from an earlier attempt.
+pub(crate) fn attempt_job(expected: (u64,u64), observed: (Option<u64>,Option<u64>),
+    head: bool) -> (valid: bool)
+    ensures valid == (head && observed == (Some(expected.0), Some(expected.1))),
+{
+    head && observed.0 == Some(expected.0) && observed.1 == Some(expected.1)
+}
+
+/// The PR snapshot may supply a pinned workflow and attempt.
 pub(crate) fn matches_attempt(pin: Option<(u64,u64)>, workflow: u64, attempt: u64) -> (ok: bool)
     ensures ok == (pin.is_none() || pin == Some((workflow,attempt))),
 {
@@ -3069,10 +3098,16 @@ pub(crate) fn next_sequence(previous: Option<u64>, number: u64) -> (next: u64)
     match previous { Some(n) if n > number => n, _ => number }
 }
 
-/// GitHub may already see a different PR's green context on the commit.
-pub(crate) fn defer_queue(shared: bool, pending: bool) -> (hold: bool)
-    ensures hold == (shared && pending),
-{ shared && pending }
+/// An absent required job is pending even before its workflow is known.
+/// The optional wake-up run has no bearing on a terminal PR result.
+pub(crate) fn pending_actions(outcome: &str, shared: bool, foreign: bool,
+    listed: bool, requested: bool) -> (actions: (bool,bool))
+    ensures actions.0 == (outcome@ == "pending"@ && (shared || foreign)),
+        actions.1 == (outcome@ == "pending"@ && requested && (shared || listed)),
+{
+    let pending = wait_for_pr(outcome);
+    (pending && (shared || foreign), pending && requested && (shared || listed))
+}
 
 pub fn compatible_required_success(
     previous: &str, next: &str, first_workflow: Option<u64>,
