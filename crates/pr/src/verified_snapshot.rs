@@ -3129,6 +3129,17 @@ pub(crate) fn matches_attempt(pin: Option<(u64,u64)>, workflow: u64, attempt: u6
     match pin { None => true, Some((w,a)) => w == workflow && a == attempt }
 }
 
+/// Run numbers are unique within a workflow, including runs for other PRs.
+/// Only the target PR contributes to the latest required run.
+pub(crate) fn target_sequence(number: u64, fresh: bool, target: bool)
+    -> (result: Result<Option<u64>, &'static str>)
+    ensures result == if !fresh { Err("duplicate Actions run number") }
+        else if target { Ok(Some(number)) } else { Ok(None) },
+{
+    if !fresh { return Err("duplicate Actions run number"); }
+    if target { Ok(Some(number)) } else { Ok(None) }
+}
+
 pub(crate) fn next_sequence(previous: Option<u64>, number: u64) -> (next: u64)
     ensures next == if previous.is_some() && previous.unwrap() > number { previous.unwrap() } else { number },
 {

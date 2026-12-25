@@ -2420,6 +2420,49 @@ mod pr_event {
     }
 
     #[test]
+    fn latest_target_uses_workflow_sequence_even_when_run_ids_order_it_backwards() {
+        // Only run 500 has a job. An older success cannot fill a newer run's gap.
+        for (id, number, expected) in [(499, 501, (3, "MISSING")), (501, 499, (0, "SUCCESS"))] {
+            let mut other = run(42, id);
+            other["run_number"] = json!(number);
+            let host = Host::new(vec![
+                api(observation(true)),
+                runs(vec![other, run(42, 500)]),
+            ]);
+            let (code, result) = host.status();
+            assert_eq!(
+                (code, result["checks"][0]["state"].as_str()),
+                (expected.0, Some(expected.1))
+            );
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
+    fn repeated_run_numbers_are_ambiguous_only_within_one_workflow() {
+        for pr in [42, 43] {
+            let mut duplicate = run(pr, 501);
+            duplicate["run_number"] = json!(500);
+            let host = Host::new(vec![
+                api(observation(true)),
+                runs(vec![run(42, 500), duplicate]),
+            ]);
+            let (code, result) = host.status();
+            assert_eq!(code, 2);
+            assert_eq!(result["error"], "duplicate Actions run number");
+            assert_eq!(host.calls().len(), 2);
+        }
+
+        let (raw, current, mut green) = same_name_rerun(false);
+        green["run_number"] = current["run_number"].clone();
+        let host = Host::new(vec![api(raw), runs(vec![current, green])]);
+        let (code, result) = host.status();
+        assert_eq!(code, 3);
+        assert_eq!(result["checks"][0]["state"], "MISSING");
+        assert_eq!(host.calls().len(), 2);
+    }
+
+    #[test]
     fn the_latest_pr_run_wins_even_when_associations_are_unique() {
         let mut value = observation(false);
         let nodes = value

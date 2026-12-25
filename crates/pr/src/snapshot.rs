@@ -425,7 +425,7 @@ fn run_target(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 157da42bfb695d9898d26ac673e7fe064860580a5754d32d7f3b34cf271c31a1 Apply run_target, workflow_outcome and next_sequence to the requested workflows in one complete listing.
+// verus-boundary 06a00c16d537fbf45da17152b688edd0bcd0f9c6949d6f5aaba09f613f9f7212 Decode workflow runs and supply BTreeSet insertion and per-workflow maxima to target_sequence and next_sequence.
 fn action_events(
     pr: &Value,
     result: &Snapshot,
@@ -456,12 +456,10 @@ fn action_events(
             &result.head,
         )?;
         let sequence = id(run, "run_number")?;
-        if !sequences.insert((workflow, sequence)) {
-            return Err("duplicate Actions run number".into());
-        }
-        if target {
+        let fresh = sequences.insert((workflow, sequence));
+        if let Some(number) = verified_snapshot::target_sequence(sequence, fresh, target)? {
             let last =
-                verified_snapshot::next_sequence(events.latest.get(&workflow).copied(), sequence);
+                verified_snapshot::next_sequence(events.latest.get(&workflow).copied(), number);
             events.latest.insert(workflow, last);
         }
         events.runs.insert(
