@@ -3140,6 +3140,65 @@ pub(crate) fn target_sequence(number: u64, fresh: bool, target: bool)
     if target { Ok(Some(number)) } else { Ok(None) }
 }
 
+pub(crate) struct ActionEvent {
+    pub(crate) suite: u64,
+    pub(crate) workflow: u64,
+    pub(crate) sequence: u64,
+    pub(crate) attempt: u64,
+    pub(crate) target: bool,
+    pub(crate) completed: bool,
+}
+
+/// A bad workflow status takes precedence over a duplicate number. Even a
+/// foreign PR must have a unique number before we read the suite and attempt.
+pub(crate) fn action_event<N, F, I>(
+    workflow: u64, target: bool, outcome: Result<&'static str, &'static str>,
+    number: N, insert: F, identity: I,
+) -> (out: Result<ActionEvent, &'static str>)
+    where N: FnOnce() -> Result<u64, &'static str>,
+          F: FnOnce((u64, u64)) -> bool,
+          I: FnOnce() -> Result<(u64, u64), &'static str>,
+    requires
+        outcome.is_ok() ==> number.requires(()),
+        forall|n: u64| outcome.is_ok() && #[trigger] number.ensures((), Ok(n))
+            ==> insert.requires(((workflow, n),)),
+        forall|n: u64| outcome.is_ok() && #[trigger] number.ensures((), Ok(n))
+            && insert.ensures(((workflow, n),), true) ==> identity.requires(()),
+    ensures match outcome {
+        Err(e) => out == Err::<ActionEvent, &str>(e),
+        Ok(state) => exists|seq: Result<u64, &'static str>| #[trigger] number.ensures((), seq)
+            && match seq {
+                Err(e) => out == Err::<ActionEvent, &str>(e),
+                Ok(n) => exists|fresh: bool| #[trigger] insert.ensures(((workflow, n),), fresh)
+                    && if !fresh { out == Err::<ActionEvent, &str>("duplicate Actions run number") }
+                    else { exists|ids: Result<(u64,u64), &'static str>| #[trigger] identity.ensures((), ids)
+                        && match ids {
+                            Err(e) => out == Err::<ActionEvent, &str>(e),
+                            Ok((suite, attempt)) => out == Ok::<ActionEvent, &str>(ActionEvent {
+                                suite, workflow, sequence: n, attempt, target,
+                                completed: state@ != "pending"@,
+                            }),
+                        }
+                    },
+            },
+    },
+{
+    let state = match outcome { Err(e) => return Err(e), Ok(s) => s };
+    let seq = number();
+    assert(number.ensures((), seq));
+    let sequence = match seq { Err(e) => return Err(e), Ok(n) => n };
+    let fresh = insert((workflow, sequence));
+    assert(insert.ensures(((workflow, sequence),), fresh));
+    let selected = match target_sequence(sequence, fresh, target) {
+        Err(e) => return Err(e), Ok(value) => value,
+    };
+    let ids = identity();
+    assert(identity.ensures((), ids));
+    let (suite, attempt) = match ids { Err(e) => return Err(e), Ok(pair) => pair };
+    Ok(ActionEvent { suite, workflow, sequence, attempt, target: selected.is_some(),
+        completed: !wait_for_pr(state) })
+}
+
 pub(crate) fn next_sequence(previous: Option<u64>, number: u64) -> (next: u64)
     ensures next == if previous.is_some() && previous.unwrap() > number { previous.unwrap() } else { number },
 {

@@ -502,6 +502,28 @@ fn only_fresh_target_runs_can_supersede_a_required_job(older: u64, newer: u64, t
 }
 
 #[cfg(verus_keep_ghost)]
+fn only_valid_unique_runs_reach_the_suite(target: bool, sequence: u64) {
+    let number = || -> (r: Result<u64,&'static str>) ensures r == Ok(sequence),
+        { Ok(sequence) };
+    let repeated = |_key: (u64,u64)| -> (r: bool) ensures !r, { false };
+    let fresh = |key: (u64,u64)| -> (r: bool) ensures r == (key == (7u64, sequence)),
+        { key.0 == 7 && key.1 == sequence };
+    let missing = || -> (r: Result<(u64,u64),&'static str>) ensures r == Err("missing suite"),
+        { Err("missing suite") };
+    let identity = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((200u64,2u64)),
+        { Ok((200u64,2u64)) };
+    let invalid = policy::action_event(7, target, Err("bad status"), number, repeated, missing);
+    let duplicate = policy::action_event(7, target, Ok("passed"), number, repeated, missing);
+    let absent = policy::action_event(7, target, Ok("passed"), number, fresh, missing);
+    let current = policy::action_event(7, target, Ok("pending"), number, fresh, identity);
+    assert(invalid == Err::<policy::ActionEvent,&str>("bad status"));
+    assert(duplicate == Err::<policy::ActionEvent,&str>("duplicate Actions run number"));
+    assert(absent == Err::<policy::ActionEvent,&str>("missing suite"));
+    assert(current matches Ok(e) && e.target == target && !e.completed
+        && e.workflow == 7 && e.sequence == sequence && e.suite == 200 && e.attempt == 2);
+}
+
+#[cfg(verus_keep_ghost)]
 fn pending_shared_pr_defers_merge_and_terminal_results_skip_extra_runs(
     shared: bool, foreign: bool, listed: bool, requested: bool,
 ) {

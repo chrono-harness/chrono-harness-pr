@@ -2463,6 +2463,25 @@ mod pr_event {
     }
 
     #[test]
+    fn status_precedes_duplicate_run_number_and_duplicate_precedes_missing_suite() {
+        for (status, number, expected) in [
+            ("invalid", 500, "unknown or inconsistent workflow status"),
+            ("completed", 500, "duplicate Actions run number"),
+            ("completed", 501, "invalid Actions run ID"),
+        ] {
+            let mut next = run(42, 501);
+            next["status"] = json!(status);
+            next["run_number"] = json!(number);
+            next.as_object_mut().unwrap().remove("check_suite_id");
+            let host = Host::new(vec![api(observation(true)), runs(vec![run(42, 500), next])]);
+            let (exit, result) = host.status();
+            assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], expected, "{status} #{number}");
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
     fn the_latest_pr_run_wins_even_when_associations_are_unique() {
         let mut value = observation(false);
         let nodes = value

@@ -264,19 +264,9 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
-struct Event {
-    suite: u64,
-    workflow: u64,
-    sequence: u64,
-    attempt: u64,
-    target: bool,
-    completed: bool,
-}
-
-#[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
 struct Events {
-    runs: BTreeMap<u64, Event>,
+    runs: BTreeMap<u64, verified_snapshot::ActionEvent>,
     latest: BTreeMap<u64, u64>,
 }
 
@@ -425,7 +415,7 @@ fn run_target(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 06a00c16d537fbf45da17152b688edd0bcd0f9c6949d6f5aaba09f613f9f7212 Decode workflow runs and supply BTreeSet insertion and per-workflow maxima to target_sequence and next_sequence.
+// verus-boundary 07048f8aa1f8a3747ef422e9e7fe4a62ba306695fe6f801e4c0e64cfef62d5f1 Project selected JSON rows and BTreeSet insertion into action_event. Index accepted runs and their per-workflow maxima.
 fn action_events(
     pr: &Value,
     result: &Snapshot,
@@ -454,25 +444,23 @@ fn action_events(
             conclusion,
             field(run, "/head_sha")?,
             &result.head,
+        );
+        let event = verified_snapshot::action_event(
+            workflow,
+            target,
+            outcome,
+            || id(run, "run_number"),
+            |key| sequences.insert(key),
+            || Ok((id(run, "check_suite_id")?, id(run, "run_attempt")?)),
         )?;
-        let sequence = id(run, "run_number")?;
-        let fresh = sequences.insert((workflow, sequence));
-        if let Some(number) = verified_snapshot::target_sequence(sequence, fresh, target)? {
-            let last =
-                verified_snapshot::next_sequence(events.latest.get(&workflow).copied(), number);
+        if event.target {
+            let last = verified_snapshot::next_sequence(
+                events.latest.get(&workflow).copied(),
+                event.sequence,
+            );
             events.latest.insert(workflow, last);
         }
-        events.runs.insert(
-            run_id,
-            Event {
-                suite: id(run, "check_suite_id")?,
-                workflow,
-                sequence,
-                attempt: id(run, "run_attempt")?,
-                target,
-                completed: !verified_snapshot::wait_for_pr(outcome),
-            },
-        );
+        events.runs.insert(run_id, event);
     }
     Ok(events)
 }
