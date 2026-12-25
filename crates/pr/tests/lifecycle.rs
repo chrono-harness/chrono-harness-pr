@@ -2463,6 +2463,65 @@ mod pr_event {
     }
 
     #[test]
+    fn first_actions_error_follows_run_id_order_including_unselected_workflows() {
+        // The list order is deliberately the reverse of the run ID order.
+        // A valid but unrelated workflow needs no PR, status or suite fields.
+        let skipped = json!({"id":498,"workflow_id":8});
+        for (workflow, expected) in [
+            (0, "invalid Actions run ID"),
+            (7, "invalid remote field /conclusion"),
+            (8, "unknown or inconsistent workflow status"),
+        ] {
+            let mut earlier = run(42, 499);
+            earlier["workflow_id"] = json!(workflow);
+            earlier.as_object_mut().unwrap().remove("conclusion");
+            earlier.as_object_mut().unwrap().remove("status");
+            let mut later = run(42, 500);
+            later["status"] = json!("invalid");
+            let host = Host::new(vec![
+                api(observation(true)),
+                runs(vec![later, earlier, skipped.clone()]),
+            ]);
+            let (code, result) = host.status();
+            assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], expected, "workflow {workflow}");
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
+    fn foreign_number_survives_an_intervening_workflow_but_cannot_set_the_maximum() {
+        let (mut raw, _, _) = same_name_rerun(false);
+        raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+            json!(1);
+        // Both workflows are selected. Only run 500 belongs to this PR.
+        let mut other = run(43, 501);
+        other["workflow_id"] = json!(8);
+        other["run_number"] = json!(900);
+        for duplicate in [false, true] {
+            let mut foreign = run(43, 499);
+            foreign["run_number"] = json!(900);
+            let mut rows = vec![foreign, run(42, 500), other.clone()];
+            if duplicate {
+                let mut repeated = run(42, 502);
+                repeated["run_number"] = json!(900);
+                repeated.as_object_mut().unwrap().remove("run_attempt");
+                rows.push(repeated);
+            }
+            let host = Host::new(vec![api(raw.clone()), runs(rows)]);
+            let (code, result) = host.status();
+            if duplicate {
+                assert_eq!(code, 2);
+                assert_eq!(result["error"], "duplicate Actions run number");
+            } else {
+                assert_eq!(code, 0, "{result}");
+                assert_eq!(result["checks"][0]["state"], "SUCCESS");
+            }
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
     fn status_precedes_duplicate_run_number_and_duplicate_precedes_missing_suite() {
         for (status, number, expected) in [
             ("invalid", 500, "unknown or inconsistent workflow status"),
