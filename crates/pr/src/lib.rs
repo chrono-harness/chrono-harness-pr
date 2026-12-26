@@ -1205,7 +1205,7 @@ impl<'a> Client<'a> {
         })
     }
 
-    // verus-boundary 4de7a94355d20df3e25491912d5e62dcf18a335a3115a98f76bdfa83e3222afb Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Execute open_auto_merge under covers_checks.
+    // verus-boundary 96ca885df05928e42d6980300263b064075c52689b39dcff8109dac617bb7ec3 Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Supply live covers_checks and the pinned queue operation to queue_on_open.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1340,14 +1340,27 @@ impl<'a> Client<'a> {
                 }
                 verified_snapshot::AutoMerge::Preserve => return Ok(()),
                 verified_snapshot::AutoMerge::Queue => {
-                    if parsed.defer_queue {
+                    let (_, publish) = verified_snapshot::queue_on_open(
+                        &mut *self,
+                        (&parsed, head),
+                        parsed.defer_queue,
+                        |client| {
+                            let covered = client.protected_checks().map(|(names, _)| {
+                                verified_snapshot::covers_checks(
+                                    &names,
+                                    &client.config.required_checks,
+                                )
+                            });
+                            (client, covered)
+                        },
+                        |client, (snapshot, pin)| {
+                            let result = client.queue_auto_merge(snapshot, pin);
+                            (client, result)
+                        },
+                    );
+                    if !publish? {
                         return Ok(());
                     }
-                    let (protected, _) = self.protected_checks()?;
-                    if !verified_snapshot::covers_checks(&protected, &self.config.required_checks) {
-                        return Ok(());
-                    }
-                    self.queue_auto_merge(&parsed, head)?;
                 }
                 verified_snapshot::AutoMerge::Request => {
                     self.request_auto_merge(number, head)?;
@@ -1748,7 +1761,7 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary 6ae348393b7c6bcb8d39340b6e147070d1815abc2ee703283393df0afd4e55d2 Supply snapshot and run callbacks to begin_wait and apply after_readback to timed observations.
+    // verus-boundary 58999ad85e843407e0fbd47bba41298529b0806aa47ad8db213f63aaf66736bd Supply separate empty and deferred observations and the pinned request to queue_on_watch. Apply begin_wait and after_readback.
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         use verified_snapshot::{ClientAction, Readback};
         let status_only = match verified_snapshot::client_action(&args.command) {
@@ -1770,13 +1783,17 @@ impl<'a> Client<'a> {
         let read_snapshot = |client: &mut Self| -> Result<snapshot::Snapshot, String> {
             let observed = client.snapshot(number, head, args)?;
             // Protected watch has loaded live requirements and verified the source branch.
-            if verified_snapshot::queue_pending(
+            let requested = client.result["auto_merge_requested"] == true;
+            let (_, queued) = verified_snapshot::queue_on_watch(
+                client,
+                (&observed, head),
                 args.protected_receipt,
-                client.result["auto_merge_requested"] == true,
+                requested,
                 observed.auto_merge_enabled,
-                observed.empty_latest || observed.defer_queue,
-                verified_snapshot::pull_request_open(&observed.state),
-                observed.mergeable == "CONFLICTING",
+                observed.empty_latest,
+                observed.defer_queue,
+                &observed.state,
+                &observed.mergeable,
                 verified_snapshot::open_auto_merge(
                     args.auto_merge,
                     args.draft,
@@ -1786,9 +1803,12 @@ impl<'a> Client<'a> {
                     &observed.pr_head_oid,
                     observed.outcome,
                 ),
-            ) {
-                client.queue_auto_merge(&observed, head)?;
-            }
+                |client, (snapshot, pin)| {
+                    let result = client.queue_auto_merge(snapshot, pin);
+                    (client, result)
+                },
+            );
+            queued?;
             Ok(observed)
         };
         let mut current = read_snapshot(self)?;

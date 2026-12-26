@@ -967,6 +967,71 @@ pub fn queue_pending(protected: bool, requested: bool, enabled: bool, empty: boo
         && matches!(decision, AutoMerge::Queue)
 }
 
+/// Plain open must keep the pending snapshot on deferral or incomplete coverage.
+/// Only the state returned by a successful coverage read may submit this target.
+pub(crate) fn queue_on_open<S, T, E, R, Q>(
+    client: S, target: T, deferred: bool, read: R, queue: Q,
+) -> (out: (S, Result<bool, E>))
+    where R: FnOnce(S) -> (S, Result<bool, E>),
+          Q: FnOnce(S, T) -> (S, Result<(), E>),
+    requires !deferred ==> read.requires((client,)),
+        forall|s: S| !deferred && read.ensures((client,), (s, Ok::<bool, E>(true)))
+            ==> #[trigger] queue.requires((s, target)),
+    ensures if deferred { out == (client, Ok::<bool, E>(false)) }
+    else {
+        exists|seen: (S, Result<bool, E>)| #[trigger] read.ensures((client,), seen) &&
+            match seen.1 {
+                Err(e) => out == (seen.0, Err::<bool, E>(e)),
+                Ok(false) => out == (seen.0, Ok::<bool, E>(false)),
+                Ok(true) => exists|sent: (S, Result<(), E>)|
+                    #[trigger] queue.ensures((seen.0, target), sent) &&
+                    out.0 == sent.0 && out.1 == match sent.1 {
+                        Ok(()) => Ok::<bool, E>(true),
+                        Err(e) => Err::<bool, E>(e),
+                    },
+            }
+    },
+{
+    if deferred { return (client, Ok(false)); }
+    let ghost before = client;
+    let (client, covered) = read(client);
+    assert(read.ensures((before,), (client, covered)));
+    match covered {
+        Err(e) => return (client, Err(e)),
+        Ok(false) => return (client, Ok(false)),
+        Ok(true) => {}
+    }
+    let ghost checked = client;
+    let (client, result) = queue(client, target);
+    assert(queue.ensures((checked, target), (client, result)));
+    match result {
+        Ok(()) => (client, Ok(true)),
+        Err(e) => (client, Err(e)),
+    }
+}
+
+/// A protected read already has live requirements. Both reasons to wait can hold at once.
+pub(crate) fn queue_on_watch<S, T, E, Q: FnOnce(S, T) -> (S, Result<(), E>)>(
+    client: S, target: T, protected: bool, requested: bool, enabled: bool,
+    empty_latest: bool, deferred: bool, state: &str, mergeable: &str,
+    decision: AutoMerge, queue: Q,
+) -> (out: (S, Result<(), E>))
+    requires protected && !requested && !enabled && !empty_latest && !deferred
+        && state@ == "OPEN"@ && mergeable@ != "CONFLICTING"@ && decision == AutoMerge::Queue
+            ==> queue.requires((client, target)),
+    ensures if protected && !requested && !enabled && !empty_latest && !deferred
+        && state@ == "OPEN"@ && mergeable@ != "CONFLICTING"@ && decision == AutoMerge::Queue {
+        queue.ensures((client, target), out)
+    } else { out == (client, Ok::<(), E>(())) },
+{
+    if queue_pending(protected, requested, enabled, empty_latest || deferred,
+        pull_request_open(state), same_text(mergeable, "CONFLICTING"), decision) {
+        queue(client, target)
+    } else {
+        (client, Ok(()))
+    }
+}
+
 pub enum ReceiptDetail { Green, LegacyDeadline, Stale, Closed, Conflict, Failure, Timeout }
 
 pub fn receipt_detail(outcome: &str, expected: &str, head: &str, complete: bool,
