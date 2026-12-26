@@ -338,7 +338,7 @@ fn action_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 215da14679fb5b25c560428c080906f4dcd5dddb8ba6482eb83238c415fd4506 Decode run sources, UTC seconds and merge_evidence for source_event or target_event.
+// verus-boundary be445f744a6ff9cbf8234c7ceb14e7f56ddc1c34edb66359314413e401d7353e Decode run sources, UTC seconds and merge_evidence for source_link, source_event and target_event.
 fn run_target(
     pr: &Value,
     result: &Snapshot,
@@ -368,16 +368,22 @@ fn run_target(
     let links = run["pull_requests"]
         .as_array()
         .ok_or("missing Actions associations")?;
-    let link = match links.as_slice() {
-        [] => None,
-        [link] => Some(
-            link["number"] == result.number
-                && link["head"]["ref"] == result.branch
-                && link["head"]["sha"] == result.head
-                && link["base"]["ref"] == pr["baseRefName"],
+    let first = links.first().unwrap_or(&Value::Null);
+    let link = verified_snapshot::source_link(
+        links.len(),
+        (
+            first["number"].as_u64(),
+            first["head"]["ref"].as_str(),
+            first["head"]["sha"].as_str(),
+            first["base"]["ref"].as_str(),
         ),
-        _ => Some(false),
-    };
+        (
+            result.number,
+            &result.branch,
+            &result.head,
+            field(pr, "/baseRefName")?,
+        ),
+    );
     let unique = verified_snapshot::source_association(
         shared,
         link,
@@ -453,7 +459,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 13d306f2b039cf8c64173b28fef0681744de5c2b7c660528bf819314bdb043c2 Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
+// verus-boundary 83e101a2c372d2d953062c83d4aea89607a81aba41717c83a878b328159b3102 Project JSON, page cache and name indexes into latest_check, check_origin, required_run, selected_run_pin and required_check_state.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -779,20 +785,12 @@ pub(crate) fn evaluate_checks(
         if let verified_snapshot::Origin::PullRequest = origin {
             let run = &suite["workflowRun"];
             let id = run["databaseId"].as_u64().ok_or("invalid Actions run")?;
-            let event = events.runs.get(&id).ok_or("missing Actions run")?;
-            let workflow = workflow.ok_or("missing Actions workflow")?;
-            let expected = (
-                suite["databaseId"].as_u64().ok_or("invalid suite")?,
+            let Some((selection, workflow, attempt)) = verified_snapshot::required_run(
+                &events,
+                id,
                 workflow,
-                run["runAttempt"].as_u64().ok_or("missing run attempt")?,
-            );
-            let Some(selection) = verified_snapshot::current_run(
-                expected,
-                (event.suite, event.workflow, event.attempt),
-                event.sequence,
-                events.latest.get(&workflow).copied(),
-                event.target,
-                event.completed,
+                suite["databaseId"].as_u64(),
+                run["runAttempt"].as_u64(),
             )?
             else {
                 continue;
@@ -807,16 +805,13 @@ pub(crate) fn evaluate_checks(
                 }
                 LatestCheck::Current | LatestCheck::Unresolved => {}
             }
-            if event.attempt > 1 && !empty {
-                let key = (id, event.attempt);
+            if attempt > 1 && !empty {
+                let key = (id, attempt);
                 let jobs = match attempts.entry(key) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let rows = action_rows(
-                            "jobs",
-                            |page| Query::Jobs(id, event.attempt, page),
-                            fetch,
-                        )?;
+                        let rows =
+                            action_rows("jobs", |page| Query::Jobs(id, attempt, page), fetch)?;
                         for job in rows.values() {
                             if !verified_snapshot::attempt_job(
                                 key,
@@ -912,11 +907,7 @@ pub(crate) fn evaluate_checks(
                 .ok_or("missing selected Actions workflow")?;
             events = action_events(pr, result, repo, shared, &BTreeSet::from([workflow]), &rows)?;
         }
-        let event = events.runs.get(&id).ok_or("missing selected Actions run")?;
-        if !event.target || events.latest.get(&event.workflow) != Some(&event.sequence) {
-            return Err("selected Actions run does not belong to the current PR".into());
-        }
-        result.run_pin = Some((event.workflow, event.attempt));
+        result.run_pin = Some(verified_snapshot::selected_run_pin(&events, id)?);
     }
     Ok(())
 }
