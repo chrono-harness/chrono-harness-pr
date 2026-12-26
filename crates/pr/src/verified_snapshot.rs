@@ -3524,6 +3524,171 @@ pub(crate) fn current_run(expected: (u64,u64,u64), observed: (u64,u64,u64),
     else { Ok(Some(LatestCheck::Current)) }
 }
 
+/// Use the first exact required name as the grouping key. Only empty
+/// suites may pass the filter without a match. Such rows can create a
+/// hold, but cannot supply a result for any required name.
+pub(crate) fn required_slot(names: &[String], name: &str, empty: bool) -> (slot: Option<usize>)
+    ensures match slot {
+        Some(i) => i <= names.len() && (if i == names.len() { empty }
+            else { names@[i as int]@ == name@ })
+            && forall|j:int| 0 <= j < i ==> (#[trigger] names@[j])@ != name@,
+        None => !empty && forall|j:int| 0 <= j < names.len() ==> (#[trigger] names@[j])@ != name@,
+    },
+{
+    let mut i = 0;
+    while i < names.len()
+        invariant i <= names.len(),
+            forall|j:int| 0 <= j < i ==> (#[trigger] names@[j])@ != name@,
+        decreases names.len() - i,
+    {
+        if same_text(names[i].as_str(), name) { return Some(i); }
+        i += 1;
+    }
+    if empty { Some(i) } else { None }
+}
+
+pub(crate) fn needs_attempt_job(selection: &LatestCheck, empty: bool, attempt: u64)
+    -> (read: bool)
+    ensures read == (*selection == LatestCheck::Current && !empty && attempt > 1),
+{
+    matches!(selection, LatestCheck::Current) && !empty && attempt > 1
+}
+
+/// Return whether the check still participates in the rollup. A superseded
+/// row establishes a requirement but cannot erase a newer job. Unfinished
+/// or missing reruns block their name even if another workflow succeeds.
+pub(crate) fn track_job(jobs: &mut BTreeMap<(usize,u64),bool>,
+    unresolved: &mut BTreeSet<usize>, key: (usize,u64), selection: LatestCheck,
+    empty: bool, attempt: u64, found: bool,
+) -> (keep: bool)
+    requires btree_map_inv(old(jobs)), btree_set_inv(old(unresolved)),
+    ensures btree_map_inv(final(jobs)), btree_set_inv(final(unresolved)),
+        keep == (selection != LatestCheck::Superseded && (empty ||
+            (selection == LatestCheck::Current && (attempt <= 1 || found)))),
+        final(unresolved)@ == if selection != LatestCheck::Superseded && !keep {
+            old(unresolved)@.insert(key.0)
+        } else { old(unresolved)@ },
+        final(jobs)@ == old(jobs)@.insert(key, if keep { !empty }
+            else { old(jobs)@.contains_key(key) && old(jobs)@[key] }),
+{
+    let older = matches!(selection, LatestCheck::Superseded);
+    let waiting = !empty && matches!(selection, LatestCheck::Unresolved)
+        || (needs_attempt_job(&selection, empty, attempt) && !found);
+    if older || waiting {
+        if !jobs.contains_key(&key) { jobs.insert(key, false); }
+        if waiting { unresolved.insert(key.0); }
+        return false;
+    }
+    jobs.insert(key, !empty);
+    true
+}
+
+/// All workflows must be visible, including those after a successful one.
+pub(crate) fn missing_workflows(jobs: &BTreeMap<(usize,u64),bool>,
+    unresolved: &mut BTreeSet<usize>)
+    requires btree_map_inv(jobs), btree_set_inv(old(unresolved)),
+    ensures btree_set_inv(final(unresolved)),
+        forall|name: usize| #[trigger] final(unresolved)@.contains(name) ==
+            (old(unresolved)@.contains(name) || exists|w:u64|
+                jobs@.contains_key((name,w)) && !jobs@[(name,w)]),
+{
+    let mut iter = jobs.iter();
+    loop
+        invariant
+            btree_set_inv(unresolved),
+            forall|name:usize| old(unresolved)@.contains(name) ==> #[trigger] unresolved@.contains(name),
+            forall|name:usize| #[trigger] unresolved@.contains(name) ==> old(unresolved)@.contains(name)
+                || exists|w:u64| jobs@.contains_key((name,w)) && !jobs@[(name,w)],
+            forall|k:(usize,u64)| #[trigger] jobs@.contains_key(k) && !jobs@[k] ==>
+                unresolved@.contains(k.0) || iter.remaining().contains((&k,&false)),
+            forall|i:int| 0 <= i < iter.remaining().len() ==> {
+                let row = #[trigger] iter.remaining()[i];
+                jobs@.contains_key(*row.0) && jobs@[*row.0] == *row.1
+            },
+        decreases iter.remaining().len(),
+    {
+        let ghost rows = iter.remaining();
+        let row = match iter.next() {
+            None => { assert(rows.len() == 0); return; },
+            Some(row) => row,
+        };
+        if !*row.1 {
+            assert(jobs@.contains_key((row.0.0,row.0.1)) && !jobs@[(row.0.0,row.0.1)]);
+            assert(exists|w:u64| jobs@.contains_key((row.0.0,w)) && !jobs@[(row.0.0,w)]);
+            unresolved.insert(row.0.0);
+        }
+        proof {
+            assert(row == rows[0]);
+            assert forall|k:(usize,u64)| #[trigger] jobs@.contains_key(k) && !jobs@[k]
+                implies unresolved@.contains(k.0) || iter.remaining().contains((&k,&false)) by {
+                if !unresolved@.contains(k.0) {
+                    let i = rows.index_of((&k,&false));
+                    assert(0 < i && iter.remaining()[i-1] == (&k,&false));
+                }
+            }
+            assert forall|i:int| 0 <= i < iter.remaining().len() implies
+                #[trigger] iter.remaining()[i] == rows[i+1] by {}
+        }
+    }
+}
+
+pub open spec fn fold_ascii(b: u8) -> int {
+    if 65 <= b <= 90 { b + 32 } else { b as int }
+}
+
+fn lower_ascii(b: u8) -> (lower: u8)
+    ensures lower == fold_ascii(b),
+{
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+pub open spec fn same_conclusion(a: Seq<u8>, b: Seq<u8>) -> bool {
+    a.len() == b.len() && forall|i:int| 0 <= i < a.len() ==>
+        fold_ascii(#[trigger] a[i]) == fold_ascii(b[i])
+}
+
+fn job_conclusion(a: &[u8], b: &[u8]) -> (same: bool)
+    ensures same == same_conclusion(a@, b@),
+{
+    if a.len() != b.len() { return false; }
+    let mut i = 0;
+    while i < a.len()
+        invariant i <= a.len() == b.len(),
+            forall|j:int| 0 <= j < i ==> fold_ascii(#[trigger] a@[j]) == fold_ascii(b@[j]),
+        decreases a.len() - i,
+    {
+        if lower_ascii(a[i]) != lower_ascii(b[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// A missing job blocks this name. For a present job, name and status
+/// mismatches take precedence over a missing or non-text conclusion.
+pub(crate) fn rerun_job(name: &str, state: &str,
+    row: Option<(Option<&str>,Option<&str>,Option<&str>)>,
+) -> (out: Result<bool, &'static str>)
+    ensures out == match row {
+        None => Ok(false),
+        Some((n,s,c)) => if n.is_none() || n.unwrap()@ != name@
+            || s.is_none() || s.unwrap()@ != "completed"@ {
+            Err("Actions job conclusion mismatch")
+        } else if c.is_none() { Err("invalid remote field /conclusion") }
+        else if same_conclusion(c.unwrap().spec_bytes(), state.spec_bytes()) { Ok(true) }
+        else { Err("Actions job conclusion mismatch") },
+    },
+{
+    let mismatch = "Actions job conclusion mismatch";
+    let (n,s,c) = match row { None => return Ok(false), Some(row) => row };
+    match (n,s) {
+        (Some(actual), Some(status)) if same_text(actual, name) && same_text(status, "completed") => {},
+        _ => return Err(mismatch),
+    }
+    let conclusion = match c { None => return Err("invalid remote field /conclusion"), Some(c) => c };
+    if !job_conclusion(conclusion.as_bytes(), state.as_bytes()) { return Err(mismatch); }
+    Ok(true)
+}
+
 /// A completed rerun needs a job from that exact attempt, even if the
 /// suite's latest checks still include jobs from an earlier attempt.
 pub(crate) fn attempt_job(expected: (u64,u64), observed: (Option<u64>,Option<u64>),

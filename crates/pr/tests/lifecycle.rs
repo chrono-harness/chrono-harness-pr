@@ -2143,6 +2143,100 @@ mod pr_event {
         }
     }
 
+    #[test]
+    fn a_later_workflow_gap_cannot_borrow_the_first_workflows_success() {
+        let (mut raw, old, mut green) = same_name_rerun(false);
+        raw.pointer_mut(CONTEXT_NODES).unwrap()[1]["checkSuite"]["workflowRun"]["workflow"]["databaseId"] =
+            json!(6);
+        green["workflow_id"] = json!(6);
+        // Workflow 6 is visible. Workflow 7 has an older job but no job on run 502.
+        assert_missing_without_auto_merge(vec![api(raw), runs(vec![old, green, run(42, 502)])]);
+    }
+
+    #[test]
+    fn rerun_checks_name_and_completion_before_reading_the_conclusion() {
+        let mut raw = observation(false);
+        raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+            json!(2);
+        let mut current = run(42, 500);
+        current["run_attempt"] = json!(2);
+        let mismatch = "Actions job conclusion mismatch";
+        for (name, status, conclusion, error) in [
+            (
+                "chrono / Collection",
+                "completed",
+                json!("success"),
+                mismatch,
+            ),
+            (NAME, "in_progress", json!("success"), mismatch),
+            ("another", "completed", Value::Null, mismatch),
+            (NAME, "COMPLETED", Value::Null, mismatch),
+            (
+                NAME,
+                "completed",
+                Value::Null,
+                "invalid remote field /conclusion",
+            ),
+            (NAME, "completed", json!("failure"), mismatch),
+            (NAME, "completed", json!("ſuccess"), mismatch),
+            (NAME, "completed", json!("success "), mismatch),
+            (NAME, "completed", json!("SucCesS"), ""),
+        ] {
+            let mut reply = jobs(2, 100);
+            let mut body: Value = serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
+            let job = &mut body["jobs"][0];
+            job["name"] = json!(name);
+            job["status"] = json!(status);
+            job["conclusion"] = conclusion;
+            reply["stdout"] = json!(body.to_string());
+            let host = Host::new(vec![api(raw.clone()), runs(vec![current.clone()]), reply]);
+            let (code, result) = host.status();
+            assert_eq!(host.calls().len(), 3);
+            if error.is_empty() {
+                assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
+            } else {
+                assert_eq!(
+                    (code, result["outcome"].as_str()),
+                    (2, Some("unknown")),
+                    "{name} {status}"
+                );
+                assert_eq!(result["error"], error);
+            }
+        }
+    }
+
+    #[test]
+    fn the_latest_job_in_a_workflow_cannot_fill_a_different_required_name() {
+        let (mut raw, old, green) = same_name_rerun(false);
+        let nodes = raw
+            .pointer_mut(CONTEXT_NODES)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        let mut latest = nodes[0].clone();
+        latest["databaseId"] = json!(102);
+        latest["name"] = json!("second");
+        latest["checkSuite"]["databaseId"] = json!(202);
+        latest["checkSuite"]["workflowRun"]["databaseId"] = json!(502);
+        latest["checkSuite"]["workflowRun"]["runAttempt"] = json!(1);
+        latest["checkSuite"]["checkRuns"]["nodes"] = json!([{"databaseId":102}]);
+        nodes.push(latest);
+        let host = Host::new(vec![api(raw), runs(vec![old, green, run(42, 502)])]);
+        let mut config: Value = serde_json::from_slice(
+            &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
+        )
+        .unwrap();
+        config["required_checks"] = json!(["second", NAME]);
+        host.write_config(config);
+        let (exit, result) = host.status();
+        assert_eq!((exit, host.calls().len()), (3, 2), "{result}");
+        assert_eq!(
+            result["checks"][0],
+            json!({"name":"second", "state":"SUCCESS"})
+        );
+        assert_eq!(result["checks"][1], json!({"name":NAME, "state":"MISSING"}));
+    }
+
     fn same_name_rerun(completed: bool) -> (Value, Value, Value) {
         let mut raw = observation(false);
         raw["data"]["repository"]["pullRequest"]["id"] = json!("PR_42");

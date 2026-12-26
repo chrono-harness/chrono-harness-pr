@@ -2296,6 +2296,82 @@ fn a_selected_error_precedes_an_invalid_workflow_in_a_later_run() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn required_names_and_workflows_keep_independent_gaps() {
+    use policy::{required_slot, track_job, missing_workflows, LatestCheck::*};
+    let mut names = Vec::new();
+    names.push("second".to_string());
+    names.push("build".to_string());
+    let second = required_slot(&names, "second", false);
+    let build = required_slot(&names, "build", false);
+    let optional = required_slot(&names, "Build", false);
+    let empty = required_slot(&names, "Build", true);
+    assert(names@[0]@ == "second"@ && names@[1]@ == "build"@);
+    assert("second"@ != "build"@ && "Build"@ != "build"@ && "Build"@ != "second"@);
+    assert(second == Some(0usize) && build == Some(1usize));
+    assert(optional.is_none() && empty == Some(2usize));
+    let mut jobs = std::collections::BTreeMap::new();
+    let mut gaps = std::collections::BTreeSet::new();
+    let first = track_job(&mut jobs, &mut gaps, (0,7), Current, false, 1, false);
+    let visible = track_job(&mut jobs, &mut gaps, (1,6), Current, false, 2, true);
+    let old = track_job(&mut jobs, &mut gaps, (1,6), Superseded, false, 2, false);
+    let missing = track_job(&mut jobs, &mut gaps, (1,7), Superseded, false, 1, false);
+    assert(first && visible && !old && !missing && gaps@.is_empty());
+    assert(jobs@[(1usize,6u64)] && !jobs@[(1usize,7u64)]);
+    missing_workflows(&jobs, &mut gaps);
+    assert(gaps@.contains(1usize) && !gaps@.contains(0usize));
+}
+
+#[cfg(verus_keep_ghost)]
+fn pending_and_absent_rerun_jobs_cannot_be_cleared_by_a_later_success() {
+    use policy::{track_job, missing_workflows, needs_attempt_job, LatestCheck::*};
+    let mut jobs = std::collections::BTreeMap::new();
+    let mut gaps = std::collections::BTreeSet::new();
+    let pending = needs_attempt_job(&Unresolved, false, 2);
+    let first = needs_attempt_job(&Current, false, 1);
+    let rerun = needs_attempt_job(&Current, false, 2);
+    let empty = needs_attempt_job(&Current, true, 2);
+    assert(!pending && !first && rerun && !empty);
+    let a = track_job(&mut jobs, &mut gaps, (0,8), Unresolved, false, 2, false);
+    let b = track_job(&mut jobs, &mut gaps, (1,8), Current, false, 2, false);
+    let c = track_job(&mut jobs, &mut gaps, (1,8), Current, false, 2, true);
+    let d = track_job(&mut jobs, &mut gaps, (2,8), Unresolved, true, 2, false);
+    assert(!a && !b && c && d && jobs@[(1usize,8u64)] && !jobs@[(2usize,8u64)]);
+    assert(gaps@.contains(0usize) && gaps@.contains(1usize) && !gaps@.contains(2usize));
+    missing_workflows(&jobs, &mut gaps);
+    assert(gaps@.contains(0usize) && gaps@.contains(1usize) && gaps@.contains(2usize));
+}
+
+#[cfg(verus_keep_ghost)]
+fn attempt_job_identity_precedes_missing_conclusion() {
+    use policy::rerun_job;
+    let absent = rerun_job("build", "SUCCESS", None);
+    let name = rerun_job("build", "SUCCESS", Some((Some("Build"), Some("completed"), None)));
+    let status = rerun_job("build", "SUCCESS", Some((Some("build"), Some("COMPLETED"), None)));
+    let invalid = rerun_job("build", "SUCCESS", Some((Some("build"), Some("completed"), None)));
+    assert(absent == Ok::<bool,&str>(false));
+    assert(name matches Err(e) && e@ == "Actions job conclusion mismatch"@);
+    assert(status matches Err(e) && e@ == "Actions job conclusion mismatch"@);
+    assert(invalid matches Err(e) && e@ == "invalid remote field /conclusion"@);
+    let valid = rerun_job("build", "SUCCESS", Some((Some("build"), Some("completed"), Some("SucCesS"))));
+    let bad = rerun_job("build", "SUCCESS", Some((Some("build"), Some("completed"), Some("succesX"))));
+    proof {
+        reveal_strlit("SUCCESS"); reveal_strlit("SucCesS"); reveal_strlit("succesX");
+        vstd::string::is_ascii_spec_bytes("SUCCESS");
+        vstd::string::is_ascii_spec_bytes("SucCesS");
+        vstd::string::is_ascii_spec_bytes("succesX");
+        let a = "SucCesS".spec_bytes();
+        let b = "SUCCESS".spec_bytes();
+        assert forall|i:int| 0 <= i < 7 implies
+            policy::fold_ascii(#[trigger] a[i]) == policy::fold_ascii(b[i]) by {
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6);
+        }
+        assert(policy::fold_ascii("succesX".spec_bytes()[6]) != policy::fold_ascii(b[6]));
+    }
+    assert(valid == Ok::<bool,&str>(true));
+    assert(bad matches Err(e) && e@ == "Actions job conclusion mismatch"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn only_a_missing_link_allows_the_fork_fallback(base: &str) {
     let row = (Some(42u64), Some("topic"), Some("head"), Some(base));
     let pr = (42u64, "topic", "head", "dev");
