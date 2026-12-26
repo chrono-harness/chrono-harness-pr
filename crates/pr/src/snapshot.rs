@@ -319,33 +319,22 @@ fn merge_evidence<'a>(run: &'a Value, repo: &str) -> Result<Option<(u64, &'a str
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ff6169cbe23c0c41b5634e84be38f4a2bb381cb39f6ec6050d3995f3babe62e5 Decode bounded Actions lists using run_page and positive_id, rejecting duplicate IDs.
+// verus-boundary 3ef16fbd899fbe8a1b02ffb6e83b542e1be741e852dac8258ed83d582a63be61 Project Actions counts, arrays and IDs into collect_actions with the shared GitHub reader.
 fn action_rows(
     key: &str,
     query: impl Fn(usize) -> Query,
     fetch: &mut impl FnMut(Query) -> Result<Value, String>,
 ) -> Result<BTreeMap<u64, Value>, String> {
-    let mut entries = BTreeMap::new();
-    let mut total = None;
-    let mut page = 1;
-    loop {
-        let mut reply = fetch(query(page))?;
-        let count = reply["total_count"].as_u64();
-        let rows = reply[key].as_array_mut().ok_or("missing Actions list")?;
-        let more = verified_snapshot::run_page(count, total, entries.len(), rows.len())?;
-        total = count;
-        for row in rows.drain(..) {
-            let id =
-                verified_snapshot::positive_id(row["id"].as_u64()).ok_or("invalid Actions ID")?;
-            if entries.insert(id, row).is_some() {
-                return Err("duplicate Actions ID".into());
-            }
-        }
-        if !more {
-            return Ok(entries);
-        }
-        page += 1;
-    }
+    verified_snapshot::collect_actions(
+        fetch,
+        |fetch, page| {
+            let mut reply = fetch(query(page))?;
+            let count = reply["total_count"].as_u64();
+            let rows = reply[key].as_array_mut().map(std::mem::take);
+            Ok((fetch, count, rows))
+        },
+        |row: &Value| row["id"].as_u64(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

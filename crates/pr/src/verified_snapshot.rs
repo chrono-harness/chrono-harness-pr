@@ -3018,6 +3018,196 @@ pub(crate) fn run_page(total: Option<u64>, prior: Option<u64>, seen: usize, rows
     Ok(left > rows)
 }
 
+/// A page extends the previous index in response order. A failure is
+/// determined by the first row that cannot extend the successful prefix.
+#[verifier::prophetic]
+pub open spec fn indexed_rows<R, I: Fn(&R) -> Option<u64>>(
+    rows: Seq<R>, id: I, before: Map<u64, R>, result: Result<Map<u64, R>, String>,
+) -> bool
+    decreases rows.len(),
+{
+    if rows.len() == 0 { result == Ok::<_, String>(before) }
+    else {
+        exists|raw: Option<u64>| #[trigger] id.ensures((&rows[0],), raw) &&
+            match raw {
+                Some(n) if n > 0 => if before.contains_key(n) {
+                    result matches Err(e) && e@ == "duplicate Actions ID"@
+                } else {
+                    indexed_rows(rows.skip(1), id, before.insert(n, rows[0]), result)
+                },
+                _ => result matches Err(e) && e@ == "invalid Actions ID"@,
+            }
+    }
+}
+
+pub(crate) fn index_action_rows<R, I: Fn(&R) -> Option<u64>>(
+    initial: BTreeMap<u64, R>, rows: Vec<R>, id: I,
+) -> (out: Result<BTreeMap<u64, R>, String>)
+    requires btree_map_inv(&initial), forall|row: &R| id.requires((row,)),
+    ensures
+        indexed_rows(rows@, id, initial@, match out { Ok(m) => Ok(m@), Err(e) => Err(e) }),
+        out matches Ok(m) ==> btree_map_inv(&m) && m@.dom().len() == initial@.dom().len() + rows.len(),
+{
+    let mut entries = initial;
+    // Every solution for the remaining rows also solves the original page.
+    let mut iter = rows.into_iter();
+    loop
+        invariant
+            btree_map_inv(&entries), forall|row: &R| id.requires((row,)),
+            entries@.dom().len() + iter.remaining().len() == initial@.dom().len() + rows@.len(),
+            forall|end: Result<Map<u64, R>, String>|
+                #[trigger] indexed_rows(iter.remaining(), id, entries@, end)
+                    ==> indexed_rows(rows@, id, initial@, end),
+        decreases iter.remaining().len(),
+    {
+        let ghost pending = iter.remaining();
+        let ghost prior = entries@;
+        let row = match iter.next() {
+            None => {
+                assert(indexed_rows(pending, id, prior, Ok(prior)));
+                return Ok(entries);
+            },
+            Some(r) => r,
+        };
+        let raw = id(&row);
+        assert(id.ensures((&row,), raw));
+        let key = match positive_id(raw) {
+            None => {
+                let e = "invalid Actions ID".to_string();
+                assert(indexed_rows(pending, id, prior, Err(e)));
+                return Err(e);
+            }
+            Some(n) => n,
+        };
+        if entries.insert(key, row).is_some() {
+            let e = "duplicate Actions ID".to_string();
+            assert(indexed_rows(pending, id, prior, Err(e)));
+            return Err(e);
+        }
+        assert forall|end: Result<Map<u64, R>, String>|
+            #[trigger] indexed_rows(iter.remaining(), id, entries@, end)
+                implies indexed_rows(rows@, id, initial@, end) by {
+            assert(indexed_rows(pending, id, prior, end));
+        }
+    }
+}
+
+/// The reader returns its state (in production, the borrowed fetch callback)
+/// together with the two JSON projections. No rows are copied.
+pub(crate) type ActionPage<S, R> = Result<(S, Option<u64>, Option<Vec<R>>), String>;
+
+/// Each continuation consumes exactly 100 fresh rows, so at most ten reads
+/// are needed. Validate the page envelope before observing its row IDs.
+#[verifier::prophetic]
+pub open spec fn action_listing<S, R, F, I>(
+    read: F, id: I, state: S, page: usize, prior: Option<u64>, entries: Map<u64, R>,
+    result: Result<Map<u64, R>, String>,
+) -> bool
+    where F: Fn(S, usize) -> ActionPage<S, R>, I: Fn(&R) -> Option<u64>,
+    decreases 11 - page,
+{
+    1 <= page <= 10 && exists|reply: ActionPage<S, R>|
+        #[trigger] read.ensures((state, page), reply) && match reply {
+            Err(e) => result == Err::<_, String>(e),
+            Ok((_, _, None)) => result matches Err(e) && e@ == "missing Actions list"@,
+            Ok((next, count, Some(rows))) => {
+                let seen = (page - 1) * 100;
+                if count.is_none() || count.unwrap() > 1000 || (page > 1 && prior != count)
+                    || count.unwrap() < seen || rows@.len() != if count.unwrap() - seen > 100 {
+                        100
+                    } else { count.unwrap() - seen }
+                {
+                    result matches Err(e) && e@ == "incomplete Actions runs"@
+                } else {
+                    exists|indexed: Result<Map<u64, R>, String>|
+                        #[trigger] indexed_rows(rows@, id, entries, indexed) && match indexed {
+                            Err(_) => result == indexed,
+                            Ok(m) => if seen + rows@.len() == count.unwrap() {
+                                result == indexed
+                            } else {
+                                action_listing(read, id, next, (page + 1) as usize, count, m, result)
+                            },
+                        }
+                }
+            },
+        }
+}
+
+pub(crate) fn collect_actions<S, R, F, I>(start: S, read: F, id: I)
+    -> (out: Result<BTreeMap<u64, R>, String>)
+    where F: Fn(S, usize) -> ActionPage<S, R>, I: Fn(&R) -> Option<u64> + Copy,
+    requires
+        forall|s: S, p: usize| 1 <= p <= 10 ==> read.requires((s, p)),
+        forall|row: &R| id.requires((row,)),
+    ensures
+        action_listing(read, id, start, 1, None, Map::empty(),
+            match out { Ok(m) => Ok(m@), Err(e) => Err(e) }),
+        out matches Ok(m) ==> btree_map_inv(&m) && m@.dom().len() <= 1000,
+{
+    let mut state = start;
+    let mut entries = BTreeMap::new();
+    let mut total = None;
+    let mut page = 1usize;
+    // After each full page, the same reader and extended index must be
+    // sufficient to finish the original request, even if the next read fails.
+    loop
+        invariant
+            1 <= page <= 10, total.is_some() == (page > 1),
+            btree_map_inv(&entries), entries@.dom().len() == 100 * (page - 1),
+            forall|s: S, p: usize| 1 <= p <= 10 ==> read.requires((s, p)),
+            forall|row: &R| id.requires((row,)),
+            forall|end: Result<Map<u64, R>, String>|
+                #[trigger] action_listing(read, id, state, page, total, entries@, end)
+                    ==> action_listing(read, id, start, 1, None, Map::empty(), end),
+        decreases 11 - page,
+    {
+        let reply = read(state, page);
+        assert(read.ensures((state, page), reply));
+        let (next, count, rows) = match reply {
+            Err(e) => {
+                assert(action_listing(read, id, state, page, total, entries@, Err(e)));
+                return Err(e);
+            }
+            Ok((_, _, None)) => {
+                let e = "missing Actions list".to_string();
+                assert(action_listing(read, id, state, page, total, entries@, Err(e)));
+                return Err(e);
+            }
+            Ok((next, count, Some(rows))) => (next, count, rows),
+        };
+        let more = match run_page(count, total, entries.len(), rows.len()) {
+            Err(reason) => {
+                let e = reason.to_string();
+                assert(action_listing(read, id, state, page, total, entries@, Err(e)));
+                return Err(e);
+            },
+            Ok(more) => more,
+        };
+        let updated = match index_action_rows(entries, rows, id) {
+            Err(e) => {
+                assert(indexed_rows(rows@, id, entries@, Err(e)));
+                assert(action_listing(read, id, state, page, total, entries@, Err(e)));
+                return Err(e);
+            },
+            Ok(updated) => updated,
+        };
+        assert(indexed_rows(rows@, id, entries@, Ok(updated@)));
+        if !more {
+            assert(action_listing(read, id, state, page, total, entries@, Ok(updated@)));
+            return Ok(updated);
+        }
+        assert forall|end: Result<Map<u64, R>, String>|
+            #[trigger] action_listing(read, id, next, (page + 1) as usize, count, updated@, end)
+                implies action_listing(read, id, start, 1, None, Map::empty(), end) by {
+            assert(action_listing(read, id, state, page, total, entries@, end));
+        }
+        entries = updated;
+        total = count;
+        state = next;
+        page += 1;
+    }
+}
+
 /// Named dependencies carry a tag or branch. Without a ref the version
 /// must be the exact revision. Neither identifies the triggering PR.
 pub(crate) fn workflow_pin(oid: &str, version: &str, named: Option<(&str, &str)>)
