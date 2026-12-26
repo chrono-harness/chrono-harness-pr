@@ -1,17 +1,33 @@
 #![allow(unexpected_cfgs)]
+// The registered PR native suite supplies only the external interfaces.
+#[cfg(not(all(test, feature = "test-gh")))]
 mod external_judge;
+#[cfg(not(all(test, feature = "test-gh")))]
 mod policy;
+#[cfg(not(all(test, feature = "test-gh")))]
 mod publication_commands;
 
-#[cfg(not(verus_keep_ghost))]
-use chrono_host_release::publication::{Commands, Reply};
-#[cfg(not(verus_keep_ghost))]
-use chrono_host_release::verified_recipe::template_plan::host::{Github, PlanJudge};
-#[cfg(not(verus_keep_ghost))]
-use chrono_host_release::verified_recipe::template_publish::host::PublishJudge;
+#[cfg(all(test, feature = "test-gh"))]
+use super::{
+    Bound, Github, Method, PyAny, PyAssertionError, PyDict, PyModule, PyResult, Python,
+    component_cli, external_judge, policy, publication_commands, release_diagnostics,
+    template_plan, template_publish,
+};
+#[cfg(all(not(verus_keep_ghost), not(all(test, feature = "test-gh"))))]
+use chrono_host_release::{
+    publication::{Commands, Reply},
+    verified_recipe::{
+        component_cli,
+        template_plan::{
+            self,
+            host::{Github, PlanJudge},
+        },
+        template_publish::{self, host::PublishJudge},
+    },
+};
 #[cfg(not(verus_keep_ghost))]
 use policy::{Api, Judge};
-#[cfg(not(verus_keep_ghost))]
+#[cfg(all(not(verus_keep_ghost), not(all(test, feature = "test-gh"))))]
 use pyo3::{
     exceptions::PyAssertionError,
     prelude::{self, *},
@@ -23,32 +39,47 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 #[cfg(not(verus_keep_ghost))]
-#[pyfunction]
-// verus-boundary 2bb50e133d5750661a349cc8f0fa401bea5e39e229a3ff41741606eed4e34d2b Exercise the installed release recipe against Python file and assertion APIs.
-fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()> {
+#[cfg_attr(not(all(test, feature = "test-gh")), pyfunction)]
+// verus-boundary 106589e237f80ce8b1ef83c6c6e2af9be8126ce39dbd1aa2d9c54f6313f8b7f9 Supply the verified recipe checks and preview with Python objects, files, JSON and Host Release.
+pub(crate) fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()> {
     let paths = py.import("pathlib")?.getattr("Path")?;
     let json_module = py.import("json")?;
     let data = paths
         .call1((root.join(".chrono-harness/release.json"),))?
         .call_method0("read_text")?;
     let config = json_module.call_method1("loads", (data,))?;
-    test.call_method1("assertEqual", (config.get_item("kind")?, "binary"))?;
-    test.call_method1("assertEqual", (config.get_item("binary")?, "chrono-pr"))?;
-    let build = config.get_item("build")?;
-    let launcher: PathBuf = if build.is_instance_of::<PyDict>() {
-        let manifest: PathBuf = build.get_item("cargo_manifest")?.extract()?;
-        test.call_method1("assertTrue", (root.join(manifest).is_file(),))?;
-        ".chrono-harness/build-release.sh".into()
-    } else {
-        build.extract()?
-    };
-    let os = py.import("os")?;
-    let executable = os.call_method1("access", (root.join(launcher), os.getattr("X_OK")?))?;
-    test.call_method1("assertTrue", (executable,))?;
-    let workflow: String = config.get_item("check")?.get_item("file")?.extract()?;
-    test.call_method1(
-        "assertTrue",
-        (root.join(".github/workflows").join(&workflow).is_file(),),
+    let workflow = policy::recipe(
+        |key, expected| {
+            test.call_method1("assertEqual", (config.get_item(key)?, expected))
+                .map(|_| ())
+        },
+        || {
+            let build = config.get_item("build")?;
+            policy::launcher(
+                build.is_instance_of::<PyDict>(),
+                || {
+                    let manifest: PathBuf = build.get_item("cargo_manifest")?.extract()?;
+                    test.call_method1("assertTrue", (root.join(manifest).is_file(),))
+                        .map(|_| ())
+                },
+                PathBuf::from,
+                || build.extract::<PathBuf>(),
+            )
+        },
+        |launcher| {
+            let os = py.import("os")?;
+            let executable =
+                os.call_method1("access", (root.join(launcher), os.getattr("X_OK")?))?;
+            test.call_method1("assertTrue", (executable,)).map(|_| ())
+        },
+        || {
+            let workflow: String = config.get_item("check")?.get_item("file")?.extract()?;
+            test.call_method1(
+                "assertTrue",
+                (root.join(".github/workflows").join(&workflow).is_file(),),
+            )?;
+            Ok(workflow)
+        },
     )?;
     let source: Value = serde_json::from_str(
         &json_module
@@ -129,59 +160,58 @@ fn verify(py: Python<'_>, test: &Bound<'_, PyAny>, root: PathBuf) -> PyResult<()
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[pyfunction]
-// verus-boundary 3ee8c76f1962739e050ff58400e42725688622c91777b949382ca04387fb3fe0 Invoke host plan or publish with Python objects and attach tracebacks.
-fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult<i32> {
-    use chrono_host_release::verified_recipe::{component_cli, template_plan, template_publish};
+#[cfg_attr(not(all(test, feature = "test-gh")), pyfunction)]
+// verus-boundary a45ac1fa8107d97237113cc6756bd83f52b3f812a93903480694440f66feb76d Supply host routines and PyO3 operations to the verified dispatch, status and traceback policies.
+pub(crate) fn run(py: Python<'_>, plan: bool, entry: PathBuf, sources: PathBuf) -> PyResult<i32> {
     let mut judge = external_judge::ExternalJudge { py, caught: None };
     let mut transport_error = None;
-    let mut commands = publication_commands::PublicationCommands::new(py, &mut transport_error);
-    let result = if plan {
-        template_plan::host::run_original(commands, &mut judge)
-    } else {
-        template_publish::host::run_original(&mut commands, &mut judge)
-    };
-    let status = component_cli::public_result(result.is_ok());
-    if let Err(failure) = result {
+    let commands = publication_commands::PublicationCommands::new(py, &mut transport_error);
+    let result = policy::release_call(
+        plan,
+        commands,
+        &mut judge,
+        template_plan::host::run_original,
+        |mut commands, judge| template_publish::host::run_original(&mut commands, judge),
+    );
+    policy::release_status(result, component_cli::public_result, |failure| {
         let value = failure.diagnostic();
-        if let Some((exception, site)) = judge.caught.or(transport_error) {
-            exception
-                .value(py)
-                .setattr("__traceback__", exception.traceback(py))?;
-            let mut sites: Vec<_> = value["frames"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if sites.last() == Some(&"judge.raise") {
-                sites.pop();
-            }
-            if site == Some("route.output") && sites.last() == Some(&"route.judge") {
-                sites.pop();
-            }
-            if let Some(site) = site {
-                sites.push(site);
-            }
-            release_diagnostics::display_value(
-                py,
-                &entry,
-                Some(&sources),
-                value.clone(),
-                Some((&exception, &sites)),
-            )?;
-        } else {
-            release_diagnostics::display_value(py, &entry, Some(&sources), value, None)?;
-        }
-    }
-    Ok(status)
+        policy::with_trace(
+            judge.caught,
+            transport_error,
+            |(exception, _)| {
+                exception
+                    .value(py)
+                    .setattr("__traceback__", exception.traceback(py))
+            },
+            |cause| match cause {
+                Some((exception, site)) => {
+                    let frames = value["frames"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    let sites = policy::trace_sites(frames, site);
+                    release_diagnostics::display_value(
+                        py,
+                        &entry,
+                        Some(&sources),
+                        value.clone(),
+                        Some((&exception, &sites)),
+                    )
+                }
+                None => release_diagnostics::display_value(py, &entry, Some(&sources), value, None),
+            },
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[pymodule]
-// verus-boundary 021df0db871f003cb6a86ccd4437d96f5c837229898940c0229001e84722b525 Register the module with the Python interpreter.
-fn pr_release(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(verify, module)?)?;
-    module.add_function(wrap_pyfunction!(run, module)?)?;
-    Ok(())
+#[cfg_attr(not(all(test, feature = "test-gh")), pymodule)]
+// verus-boundary c72e8b2485d06ebf83d0b141bf4466eeb0521610c4044018e7e9e35e0ebb68bf Wrap and add each PyO3 function in the verified registration sequence.
+pub(crate) fn pr_release(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    policy::register(
+        || module.add_function(wrap_pyfunction!(verify, module)?),
+        || module.add_function(wrap_pyfunction!(run, module)?),
+    )
 }

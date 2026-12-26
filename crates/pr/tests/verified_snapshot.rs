@@ -225,6 +225,561 @@ mod release_command_policy;
 #[cfg(not(verus_keep_ghost))]
 use preview_calls::{Commands, PlanJudge, Reply};
 
+#[cfg(all(not(verus_keep_ghost), feature = "test-gh"))]
+#[path = "../../../.github/release/native/src"]
+mod extension_calls {
+    use super::{Commands, PlanJudge, release_command_policy as policy};
+    use serde_json::{Value, json};
+    use std::{
+        cell::RefCell,
+        path::{Path, PathBuf},
+    };
+
+    // Compile the actual entrypoints with Rust stand-ins for PyO3 and the two pinned libraries.
+    macro_rules! wrap_pyfunction {
+        ($name:ident, $module:expr) => {{
+            $module
+                .0
+                .step(concat!("wrap ", stringify!($name)))
+                .map(|_| stringify!($name))
+        }};
+    }
+    #[path = "lib.rs"]
+    mod entry;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PyErr(&'static str);
+    type PyResult<T> = Result<T, PyErr>;
+    type Caught = Option<(PyErr, Option<&'static str>)>;
+    #[derive(Default)]
+    struct Case {
+        log: RefCell<Vec<String>>,
+        fail: &'static str,
+        config: Value,
+        error: Option<Value>,
+        judge: Caught,
+        transport: Caught,
+        shown: RefCell<Option<(Value, Option<(PyErr, Vec<String>)>)>>,
+    }
+    impl Case {
+        fn step(&self, name: &str) -> PyResult<()> {
+            self.log.borrow_mut().push(name.to_owned());
+            if self.fail == name {
+                Err(PyErr(self.fail))
+            } else {
+                Ok(())
+            }
+        }
+        fn run(&self, plan: bool) -> PyResult<i32> {
+            entry::run(Python(self), plan, "entry".into(), "sources".into())
+        }
+    }
+    #[derive(Clone, Copy)]
+    struct Python<'a>(&'a Case);
+    struct Bound<'a, T>(&'a Case, T);
+    struct PyModule;
+    struct PyAny;
+    impl Bound<'_, PyModule> {
+        fn add_function(&self, name: &str) -> PyResult<()> {
+            self.0.step(&format!("add {name}"))
+        }
+    }
+    #[test]
+    fn registration_stops_at_the_first_wrap_or_add_failure() {
+        let order = ["wrap verify", "add verify", "wrap run", "add run"];
+        for n in 0..=order.len() {
+            let fail = order.get(n).copied().unwrap_or("");
+            let case = Case {
+                fail,
+                ..Case::default()
+            };
+            let result = entry::pr_release(&Bound(&case, PyModule));
+            assert_eq!(
+                result,
+                if fail.is_empty() {
+                    Ok(())
+                } else {
+                    Err(PyErr(fail))
+                }
+            );
+            assert_eq!(*case.log.borrow(), order[..(n + 1).min(order.len())]);
+        }
+    }
+
+    mod external_judge {
+        use super::*;
+        pub(super) struct ExternalJudge<'a> {
+            pub(super) py: Python<'a>,
+            pub(super) caught: Caught,
+        }
+    }
+    mod publication_commands {
+        use super::*;
+        pub(super) struct PublicationCommands<'a, 'b>(
+            pub(super) Python<'a>,
+            pub(super) &'b mut Caught,
+        );
+        impl<'a, 'b> PublicationCommands<'a, 'b> {
+            pub(super) fn new(py: Python<'a>, error: &'b mut Caught) -> Self {
+                Self(py, error)
+            }
+        }
+    }
+    use external_judge::ExternalJudge;
+    use publication_commands::PublicationCommands;
+    struct Failure(Value);
+    impl Failure {
+        fn diagnostic(&self) -> Value {
+            self.0.clone()
+        }
+    }
+    fn host(
+        name: &str,
+        commands: &mut PublicationCommands<'_, '_>,
+        judge: &mut ExternalJudge<'_>,
+    ) -> Result<(), Failure> {
+        let case = judge.py.0;
+        assert!(std::ptr::eq(case, commands.0.0));
+        assert!(judge.caught.is_none() && commands.1.is_none());
+        case.step(name).unwrap();
+        judge.caught = case.judge;
+        *commands.1 = case.transport;
+        match &case.error {
+            None => Ok(()),
+            Some(value) => Err(Failure(value.clone())),
+        }
+    }
+    mod template_plan {
+        pub(super) mod host {
+            use super::super::*;
+            pub(in super::super) fn run_original(
+                mut c: PublicationCommands<'_, '_>,
+                j: &mut ExternalJudge<'_>,
+            ) -> Result<(), Failure> {
+                host("plan", &mut c, j)
+            }
+        }
+    }
+    mod template_publish {
+        pub(super) mod host {
+            use super::super::*;
+            pub(in super::super) fn run_original(
+                c: &mut PublicationCommands<'_, '_>,
+                j: &mut ExternalJudge<'_>,
+            ) -> Result<(), Failure> {
+                host("publish", c, j)
+            }
+        }
+    }
+    mod component_cli {
+        // Distinct sentinels detect adapters that manufacture a status.
+        pub(super) fn public_result(success: bool) -> i32 {
+            if success { 40 } else { 41 }
+        }
+    }
+    struct Exception<'a>(Python<'a>, PyErr);
+    impl PyErr {
+        fn value(self, py: Python<'_>) -> Exception<'_> {
+            Exception(py, self)
+        }
+        fn traceback(self, _: Python<'_>) -> Self {
+            self
+        }
+    }
+    impl Exception<'_> {
+        fn setattr(&self, key: &str, original: PyErr) -> PyResult<()> {
+            assert_eq!((key, original), ("__traceback__", self.1));
+            self.0.0.step(original.0)
+        }
+    }
+    mod release_diagnostics {
+        use super::*;
+        pub(super) fn display_value(
+            py: Python<'_>,
+            entry: &Path,
+            sources: Option<&Path>,
+            value: Value,
+            cause: Option<(&PyErr, &[&str])>,
+        ) -> PyResult<()> {
+            assert_eq!(
+                (entry, sources),
+                (Path::new("entry"), Some(Path::new("sources")))
+            );
+            let cause =
+                cause.map(|(e, frames)| (*e, frames.iter().map(|s| s.to_string()).collect()));
+            assert!(py.0.shown.replace(Some((value, cause))).is_none());
+            py.0.step("display")
+        }
+    }
+    #[test]
+    fn route_output_replaces_the_judge_pair_only_at_the_tail() {
+        for (site, frames, expected) in [
+            (
+                Some("route.output"),
+                json!(["event.route", "route.judge", "judge.raise"]),
+                vec!["event.route", "route.output"],
+            ),
+            (
+                Some("route.output"),
+                json!(["route.judge", 2, "route.judge", false]),
+                vec!["route.judge", "route.output"],
+            ),
+            (
+                Some("judge.spawn"),
+                json!(["route.judge", "judge.raise"]),
+                vec!["route.judge", "judge.spawn"],
+            ),
+            (
+                None,
+                json!(["judge.raise", "judge.raise"]),
+                vec!["judge.raise"],
+            ),
+            (None, json!(null), vec![]),
+        ] {
+            let value = json!({"message":"original","frames":frames});
+            let case = Case {
+                error: Some(value.clone()),
+                judge: Some((PyErr("judge"), site)),
+                transport: Some((PyErr("transport"), Some("request.open"))),
+                ..Case::default()
+            };
+            assert_eq!(case.run(true), Ok(41));
+            assert_eq!(*case.log.borrow(), ["plan", "judge", "display"]);
+            assert_eq!(
+                case.shown.into_inner(),
+                Some((
+                    value,
+                    Some((
+                        PyErr("judge"),
+                        expected.into_iter().map(String::from).collect()
+                    ))
+                ))
+            );
+        }
+    }
+    #[test]
+    fn host_status_and_first_python_failure_are_preserved() {
+        for (plan, name) in [(true, "plan"), (false, "publish")] {
+            let case = Case {
+                judge: Some((PyErr("unused"), None)),
+                ..Case::default()
+            };
+            assert_eq!(case.run(plan), Ok(40));
+            assert_eq!(*case.log.borrow(), [name]);
+        }
+        let value = json!({"frames":["start"],"class":"failure"});
+        for fail in ["transport", "display", ""] {
+            let case = Case {
+                error: Some(value.clone()),
+                transport: Some((PyErr("transport"), Some("request.open"))),
+                fail,
+                ..Case::default()
+            };
+            assert_eq!(
+                case.run(false),
+                if fail.is_empty() {
+                    Ok(41)
+                } else {
+                    Err(PyErr(fail))
+                }
+            );
+            if fail == "transport" {
+                assert_eq!(*case.log.borrow(), ["publish", "transport"]);
+                assert!(case.shown.into_inner().is_none());
+            } else {
+                assert_eq!(*case.log.borrow(), ["publish", "transport", "display"]);
+                assert_eq!(
+                    case.shown.into_inner(),
+                    Some((
+                        value.clone(),
+                        Some((
+                            PyErr("transport"),
+                            vec!["start".into(), "request.open".into()]
+                        ))
+                    ))
+                );
+            }
+        }
+        let case = Case {
+            error: Some(value.clone()),
+            fail: "display",
+            ..Case::default()
+        };
+        assert_eq!(case.run(false), Err(PyErr("display")));
+        assert_eq!(*case.log.borrow(), ["publish", "display"]);
+        assert_eq!(case.shown.into_inner(), Some((value, None)));
+    }
+
+    struct PyAssertionError;
+    impl PyAssertionError {
+        fn new_err(message: String) -> PyErr {
+            assert!(!message.is_empty());
+            PyErr("preview")
+        }
+    }
+    struct PyDict(RefCell<Value>);
+    impl PyDict {
+        fn new(_: Python<'_>) -> Self {
+            Self(RefCell::new(json!({})))
+        }
+        fn set_item(&self, key: &str, value: impl ToString) -> PyResult<()> {
+            self.0.borrow_mut()[key] = json!(value.to_string());
+            Ok(())
+        }
+    }
+    struct Object<'a>(&'a Case, Value);
+    impl<'a> Python<'a> {
+        fn import(self, name: &str) -> PyResult<Object<'a>> {
+            self.0.step(name)?;
+            Ok(Object(self.0, json!(name)))
+        }
+    }
+    impl<'a> Object<'a> {
+        fn getattr(&self, name: &str) -> PyResult<Self> {
+            assert!(matches!(
+                (self.1.as_str(), name),
+                (Some("os"), "X_OK") | (Some("pathlib"), "Path")
+            ));
+            Ok(Self(self.0, json!(name)))
+        }
+        fn call1(&self, (path,): (PathBuf,)) -> PyResult<Self> {
+            assert_eq!(self.1, "Path");
+            assert_eq!(
+                path,
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.chrono-harness/release.json")
+            );
+            Ok(Self(self.0, json!("config")))
+        }
+        fn call_method0(&self, key: &str) -> PyResult<Self> {
+            assert_eq!((&self.1, key), (&json!("config"), "read_text"));
+            Ok(Self(self.0, json!(self.0.config.to_string())))
+        }
+        fn get_item(&self, key: &str) -> PyResult<Self> {
+            self.0.step(key)?;
+            Ok(Self(
+                self.0,
+                self.1.get(key).ok_or(PyErr("missing"))?.clone(),
+            ))
+        }
+        fn extract<T: From<String>>(&self) -> PyResult<T> {
+            Ok(T::from(self.1.as_str().ok_or(PyErr("type"))?.to_owned()))
+        }
+        fn is_instance_of<T: 'static>(&self) -> bool {
+            assert_eq!(
+                std::any::TypeId::of::<T>(),
+                std::any::TypeId::of::<PyDict>()
+            );
+            self.1.is_object()
+        }
+    }
+    trait Method<A> {
+        type Reply;
+        fn call_method1(&self, name: &str, args: A) -> PyResult<Self::Reply>;
+    }
+    impl<'a> Method<(Object<'a>,)> for Object<'a> {
+        type Reply = Self;
+        fn call_method1(&self, name: &str, (data,): (Object<'a>,)) -> PyResult<Self> {
+            assert_eq!((&self.1, name), (&json!("json"), "loads"));
+            Ok(Self(
+                self.0,
+                serde_json::from_str(data.1.as_str().unwrap()).unwrap(),
+            ))
+        }
+    }
+    impl<'a> Method<(&Object<'_>,)> for Object<'a> {
+        type Reply = Self;
+        fn call_method1(&self, name: &str, (data,): (&Object<'_>,)) -> PyResult<Self> {
+            assert_eq!((&self.1, name), (&json!("json"), "dumps"));
+            self.0.step("dumps")?;
+            Ok(Self(self.0, json!(data.1.to_string())))
+        }
+    }
+    impl Method<(PathBuf, Object<'_>)> for Object<'_> {
+        type Reply = bool;
+        fn call_method1(&self, name: &str, (file, mode): (PathBuf, Object<'_>)) -> PyResult<bool> {
+            assert_eq!(
+                (&self.1, name, mode.1),
+                (&json!("os"), "access", json!("X_OK"))
+            );
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            self.0
+                .step(file.strip_prefix(root).unwrap().to_str().unwrap())?;
+            Ok(file.is_file())
+        }
+    }
+    impl Method<(bool,)> for Bound<'_, PyAny> {
+        type Reply = ();
+        fn call_method1(&self, name: &str, (ok,): (bool,)) -> PyResult<()> {
+            assert_eq!(name, "assertTrue");
+            self.0.step("assertTrue")?;
+            ok.then_some(()).ok_or(PyErr("false"))
+        }
+    }
+    impl Method<(Object<'_>, &str)> for Bound<'_, PyAny> {
+        type Reply = ();
+        fn call_method1(&self, name: &str, (field, expected): (Object<'_>, &str)) -> PyResult<()> {
+            assert_eq!(name, "assertEqual");
+            self.0.step(expected)?;
+            (field.1 == expected).then_some(()).ok_or(PyErr("mismatch"))
+        }
+    }
+    impl Method<(PyDict, PyDict)> for Bound<'_, PyAny> {
+        type Reply = ();
+        fn call_method1(&self, name: &str, (actual, expected): (PyDict, PyDict)) -> PyResult<()> {
+            assert_eq!(name, "assertEqual");
+            self.0.step("fields")?;
+            (actual.0 == expected.0)
+                .then_some(())
+                .ok_or(PyErr("fields"))
+        }
+    }
+
+    struct Github<'a> {
+        commands: &'a mut policy::Api,
+    }
+    struct Plan(Vec<(&'static str, String)>);
+    impl Plan {
+        fn fields(&self) -> &[(&'static str, String)] {
+            &self.0
+        }
+    }
+    impl Github<'_> {
+        fn plan_with_judge(
+            &mut self,
+            repo: &str,
+            event: &Value,
+            name: &str,
+            sha: &str,
+            config: Option<&Value>,
+            judge: &mut policy::Judge,
+        ) -> Result<Plan, String> {
+            let config = config.unwrap();
+            let run = &event["workflow_run"];
+            assert_eq!(repo, "chrono-harness/chrono-harness-pr");
+            assert_eq!(name, "workflow_run");
+            assert_eq!(sha, "a".repeat(40));
+            assert_eq!(
+                event,
+                &json!({"repository":{"full_name":repo},"workflow_run":{"head_sha":sha,"head_branch":"dev","run_number":15}})
+            );
+            assert_eq!(judge.promotion(json!({"kind":"event","repository":repo,"event_name":name,
+                "event":{"repository":event["repository"],"ref":null,"workflow_run":{"head_branch":"dev"}}}))?,"dev");
+            assert_eq!(
+                judge.promotion(json!({"kind":"version-policy","config":config}))?,
+                false
+            );
+            judge.run(json!({"run":run,"repository":repo,"branch":"dev","workflow":config["check"]["file"],"sha":sha}))?;
+            let stable = format!("v{}", config["version"].as_str().unwrap());
+            let mut read = |path: String| -> Result<Value, String> {
+                let reply = self
+                    .commands
+                    .execute("gh", &["api".into(), format!("repos/{repo}/{path}")])?;
+                assert_eq!(reply.exit, 0);
+                Ok(serde_json::from_slice(&reply.stdout).unwrap())
+            };
+            let comparison = read(format!("compare/{sha}...dev"))?;
+            assert_eq!(comparison, json!({"status":"identical"}));
+            judge.promotion(json!({"kind":"contains","comparison":comparison}))?;
+            let refs = read(format!("git/matching-refs/tags/{stable}"))?;
+            assert_eq!(refs, json!([]));
+            assert_eq!(
+                judge.promotion(json!({"kind":"tag","tag":stable,"refs":refs}))?,
+                false
+            );
+            Ok(Plan(vec![
+                ("mode", "preview".into()),
+                ("sha", sha.to_owned()),
+                ("tag", format!("{stable}-alpha.15")),
+            ]))
+        }
+    }
+    #[test]
+    fn installed_recipe_and_string_launcher_reach_both_assertions() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (build, launcher) in [
+            (None, ".chrono-harness/build-release.sh"),
+            (Some(json!("check.sh")), "check.sh"),
+        ] {
+            let mut config: Value =
+                serde_json::from_str(include_str!("../../../.chrono-harness/release.json"))
+                    .unwrap();
+            if let Some(value) = build {
+                config["build"] = value;
+            }
+            let case = Case {
+                config,
+                ..Case::default()
+            };
+            assert_eq!(
+                entry::verify(Python(&case), &Bound(&case, PyAny), root.clone()),
+                Ok(())
+            );
+            let log = case.log.borrow();
+            assert!(log.contains(&launcher.to_owned()));
+            assert_eq!(
+                log.contains(&"cargo_manifest".to_owned()),
+                launcher == ".chrono-harness/build-release.sh"
+            );
+            assert!(log.ends_with(&["fields".into(), "assertTrue".into()]));
+        }
+    }
+    #[test]
+    fn wrong_product_or_workflow_never_reaches_the_preview() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (key, value, expected, last) in [
+            ("kind", json!("copier"), "mismatch", "binary"),
+            ("binary", json!("other"), "mismatch", "chrono-pr"),
+            ("check", json!({"file":"."}), "false", "assertTrue"),
+        ] {
+            let mut config: Value =
+                serde_json::from_str(include_str!("../../../.chrono-harness/release.json"))
+                    .unwrap();
+            config[key] = value;
+            let case = Case {
+                config,
+                fail: "dumps",
+                ..Case::default()
+            };
+            assert_eq!(
+                entry::verify(Python(&case), &Bound(&case, PyAny), root.clone()),
+                Err(PyErr(expected))
+            );
+            assert_eq!(case.log.borrow().last().unwrap(), last);
+        }
+    }
+    #[test]
+    fn earlier_recipe_failure_stops_later_checks() {
+        for (build, fail, expected, last) in [
+            (
+                json!({"cargo_manifest":".github"}),
+                "os",
+                "false",
+                "assertTrue",
+            ),
+            (json!({}), "os", "missing", "cargo_manifest"),
+            (json!(true), "os", "type", "build"),
+            (json!(".github"), "check", "false", "assertTrue"),
+            (json!("check.sh"), "dumps", "dumps", "dumps"),
+            (json!("check.sh"), "fields", "fields", "fields"),
+        ] {
+            let mut config: Value =
+                serde_json::from_str(include_str!("../../../.chrono-harness/release.json"))
+                    .unwrap();
+            config["build"] = build;
+            let case = Case {
+                config,
+                fail,
+                ..Case::default()
+            };
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            assert_eq!(
+                entry::verify(Python(&case), &Bound(&case, PyAny), root),
+                Err(PyErr(expected))
+            );
+            assert_eq!(case.log.borrow().last().unwrap(), last);
+        }
+    }
+}
 #[cfg(not(verus_keep_ghost))]
 mod preview_calls {
     use super::release_command_policy::{Api, Judge};
@@ -1124,6 +1679,99 @@ mod transport_calls {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+
+fn both_exports_propagate_their_original_failure() {
+    use release_command_policy::register;
+    let second = || -> (r: Result<(),u8>) ensures r == Err::<(),u8>(7u8) { Err(7u8) };
+    let first = register(|| -> (r: Result<(),u8>) ensures r == Err::<(),u8>(3u8) { Err(3u8) }, second);
+    assert(first == Err::<(),u8>(3u8));
+    let last = register(|| -> (r: Result<(),u8>) ensures r == Ok::<(),u8>(()) { Ok(()) }, second);
+    assert(last == Err::<(),u8>(7u8));
+}
+
+fn preview_launcher_depends_on_the_manifest() {
+    use release_command_policy::launcher;
+    let path = |s: &'static str| -> (t: u8)
+        ensures s@ == ".chrono-harness/build-release.sh"@ ==> t == 7 { 7u8 };
+    let direct = || -> (r: Result<u8,u8>) ensures r == Ok::<u8,u8>(9u8) { Ok(9u8) };
+    let missing = || -> (r: Result<(),u8>) ensures r == Err::<(),u8>(3u8) { Err(3u8) };
+    let failed = launcher(true, missing, path, direct);
+    let file = launcher(false, missing, path, direct);
+    let built = launcher(true, || -> (r: Result<(),u8>) ensures r.is_ok() { Ok(()) }, path, direct);
+    assert(failed == Err::<u8,u8>(3u8));
+    assert(file == Ok::<u8,u8>(9u8));
+    assert(built == Ok::<u8,u8>(7u8));
+}
+
+fn preview_checks_name_and_access_before_workflow() {
+    use release_command_policy::recipe;
+    let build = || -> (r: Result<u8,u8>) ensures r == Ok::<u8,u8>(5u8) { Ok(5u8) };
+    let check = |file: u8| -> (r: Result<(),u8>)
+        ensures file == 5 ==> r == Err::<(),u8>(6u8) { Err(6u8) };
+    let workflow = || -> (r: Result<u8,u8>) ensures r == Err::<u8,u8>(8u8) { Err(8u8) };
+    let access = recipe(
+        |k: &'static str, v: &'static str| -> (r: Result<(),u8>)
+            ensures ((k@ == "kind"@ && v@ == "binary"@)
+                || (k@ == "binary"@ && v@ == "chrono-pr"@)) ==> r.is_ok()
+            { Ok(()) },
+        build, check, workflow);
+    assert(access == Err::<u8,u8>(6u8));
+    let earlier = recipe(
+        |k: &'static str, v: &'static str| -> (r: Result<(),u8>)
+            ensures k@ == "kind"@ ==> r.is_ok(),
+                k@ == "binary"@ && v@ == "chrono-pr"@ ==> r == Err::<(),u8>(4u8)
+            { if k.to_string() == "kind".to_string() { Ok(()) } else { Err(4u8) } },
+        build, check, workflow);
+    assert(earlier == Err::<u8,u8>(4u8));
+}
+
+fn plan_and_publish_get_the_original_arguments_and_status() {
+    use release_command_policy::{release_call, release_status};
+    let plan = |c:u8, j:u8| -> (r: Result<(),u8>)
+        ensures c == 3 && j == 5 ==> r.is_ok() { Ok(()) };
+    let publish = |c:u8, j:u8| -> (r: Result<(),u8>)
+        ensures c == 3 && j == 5 ==> r == Err::<(),u8>(9u8) { Err(9u8) };
+    let a = release_call(true,3u8,5u8,plan,publish);
+    let b = release_call(false,3u8,5u8,plan,publish);
+    let code = |ok: bool| -> (s: i32) ensures s == if ok { 40int } else { 41int }
+        { if ok { 40i32 } else { 41i32 } };
+    let report = |f: u8| -> (r: Result<(),u8>)
+        ensures f == 9 ==> r == Err::<(),u8>(13u8) { Err(13u8) };
+    let success = release_status(a, code, report);
+    let failed = release_status(b, code, report);
+    let displayed = release_status(b, code,
+        |f: u8| -> (r: Result<(),u8>) ensures f == 9 ==> r.is_ok() { Ok(()) });
+    assert(success == Ok::<i32,u8>(40i32));
+    assert(failed == Err::<i32,u8>(13u8));
+    assert(displayed == Ok::<i32,u8>(41i32));
+}
+
+fn traceback_failure_precedes_display_and_judge_precedes_transport() {
+    use release_command_policy::with_trace;
+    let attach = |t: &u8| -> (r: Result<(),u8>)
+        ensures *t == 2 ==> r == Err::<(),u8>(8u8), *t == 3 ==> r.is_ok()
+        { if *t == 2 { Err(8u8) } else { Ok(()) } };
+    let show = |t: Option<u8>| -> (r: Result<(),u8>)
+        ensures t == Some(3u8) ==> r == Err::<(),u8>(9u8), t.is_none() ==> r.is_ok()
+        { if t.is_none() { Ok(()) } else { Err(9u8) } };
+    let judge = with_trace(Some(2u8), Some(3u8), attach, show);
+    let transport = with_trace(None, Some(3u8), attach, show);
+    let plain = with_trace(None, None, attach, show);
+    assert(judge == Err::<(),u8>(8u8));
+    assert(transport == Err::<(),u8>(9u8));
+    assert(plain.is_ok());
+}
+
+fn route_output_replaces_only_the_final_judge_pair() {
+    use release_command_policy::trace_sites;
+    let frames = vec!["event.route", "route.judge", "judge.raise"];
+    let routed = trace_sites(frames, Some("route.output"));
+    assert(routed@ == seq!["event.route", "route.output"]);
+    let other = trace_sites(vec!["route.judge", "judge.raise"], Some("judge.spawn"));
+    assert(other@ == seq!["route.judge", "judge.spawn"]);
+    let plain = trace_sites(vec!["judge.raise", "judge.raise"], None);
+    assert(plain@ == seq!["judge.raise"]);
+}
 
 fn transport_method_and_endpoint_are_not_interchangeable() {
     use release_command_policy::dispatch;
