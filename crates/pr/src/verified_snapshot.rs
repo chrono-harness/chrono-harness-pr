@@ -4278,6 +4278,72 @@ impl<'a> RequiredChecks<'a> {
     }
 }
 
+pub(crate) fn start_required<'a>() -> (out: (
+    RequiredChecks<'a>, BTreeMap<usize, Option<u64>>, BTreeSet<(usize, u64)>,
+))
+    ensures
+        out.0.valid(), btree_map_inv(&out.1), btree_set_inv(&out.2),
+        out.0.observed@ == Map::<usize, &'a str>::empty(),
+        out.0.empty@ == Set::<usize>::empty(),
+        out.0.unresolved@ == Set::<usize>::empty(),
+        out.1@ == Map::<usize, Option<u64>>::empty(),
+        out.2@ == Set::<(usize, u64)>::empty(),
+{
+    let checks = RequiredChecks {
+        observed: BTreeMap::new(), empty: BTreeSet::new(), unresolved: BTreeSet::new(),
+    };
+    (checks, BTreeMap::new(), BTreeSet::new())
+}
+
+/// The first observation fixes the workflow for this required name.
+/// A later row may repeat success only from a different suite of that
+/// workflow. Empty suites signal a gap without supplying a source.
+pub(crate) fn record_required<'a>(
+    checks: &mut RequiredChecks<'a>, first: &mut BTreeMap<usize, Option<u64>>,
+    seen: &mut BTreeSet<(usize, u64)>, slot: usize, state: &'a str,
+    workflow: Option<u64>, suite: Option<u64>, empty: bool,
+) -> (out: Result<(), &'static str>)
+    requires old(checks).valid(), btree_map_inv(old(first)), btree_set_inv(old(seen)),
+    ensures
+        final(checks).valid(), btree_map_inv(final(first)), btree_set_inv(final(seen)),
+        final(checks).unresolved@ == old(checks).unresolved@,
+        final(checks).empty@ == if empty { old(checks).empty@.insert(slot) }
+            else { old(checks).empty@ },
+        ({
+            let prior = old(checks).observed@;
+            let repeat = prior.contains_key(slot);
+            let accept = !repeat || (prior[slot]@ == "SUCCESS"@ && state@ == "SUCCESS"@
+                && workflow.is_some() && old(first)@.contains_key(slot)
+                && old(first)@[slot] == workflow
+                && suite.is_some() && !old(seen)@.contains((slot, suite.unwrap())));
+            let record = !empty && accept;
+            &&& out == if empty || accept { Ok(()) } else { Err("empty or ambiguous check name") }
+            &&& final(checks).observed@ == if record { prior.insert(slot, state) } else { prior }
+            &&& final(first)@ == if record && !repeat { old(first)@.insert(slot, workflow) }
+                else { old(first)@ }
+            &&& final(seen)@ == if record && suite.is_some() {
+                old(seen)@.insert((slot, suite.unwrap()))
+            } else { old(seen)@ }
+        }),
+{
+    if empty {
+        checks.empty.insert(slot);
+        return Ok(());
+    }
+    if let Some(previous) = checks.observed.get(&slot) {
+        let original = match first.get(&slot) { Some(id) => *id, None => None };
+        let fresh = match suite { Some(id) => !seen.contains(&(slot, id)), None => false };
+        if !compatible_required_success(*previous, state, original, workflow, fresh) {
+            return Err("empty or ambiguous check name");
+        }
+    } else {
+        first.insert(slot, workflow);
+    }
+    if let Some(id) = suite { seen.insert((slot, id)); }
+    checks.observed.insert(slot, state);
+    Ok(())
+}
+
 #[verifier::prophetic]
 pub open spec fn check_row<'a, R, F: Fn(&String, &'a str) -> R>(
     name: &String, raw: &'a str, row: R, project: F,

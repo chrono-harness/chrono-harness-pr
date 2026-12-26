@@ -3446,6 +3446,119 @@ mod pr_event {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn required_push_checks(rows: &[(u64, &str, &str)]) -> Value {
+    let mut reply = pr_event::observation(false);
+    let checks = reply.pointer_mut(CONTEXT_NODES).unwrap();
+    let template = checks[0].clone();
+    let mut nodes = Vec::new();
+    for (id, &(suite, name, state)) in rows.iter().enumerate() {
+        let mut row = template.clone();
+        row["databaseId"] = json!(100 + id);
+        row["name"] = json!(name);
+        row["conclusion"] = json!(state);
+        let source = &mut row["checkSuite"];
+        source["databaseId"] = json!(suite);
+        source["workflowRun"]["event"] = json!("push");
+        source["workflowRun"]["databaseId"] = json!(300 + suite);
+        let ids: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.0 == suite)
+            .map(|(index, _)| json!({"databaseId":100 + index}))
+            .collect();
+        source["checkRuns"]["nodes"] = json!(ids);
+        nodes.push(row);
+    }
+    *checks = json!(nodes);
+    reply
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn repeated_suites_are_remembered_across_other_successes() {
+    let name = "chrono / collection";
+    for (third, changed_origin, expected_error) in [
+        (202, false, None),
+        (200, false, Some("empty or ambiguous check name")),
+        (200, true, Some("inconsistent check suite origin")),
+    ] {
+        let mut reply = required_push_checks(&[
+            (200, name, "SUCCESS"),
+            (201, name, "SUCCESS"),
+            (third, name, "SUCCESS"),
+        ]);
+        if changed_origin {
+            reply.pointer_mut(CONTEXT_NODES).unwrap()[2]["checkSuite"]["workflowRun"]["databaseId"] =
+                json!(700);
+        }
+        let host = Host::new(vec![api(reply)]);
+        let (code, result) = host.status();
+        assert_eq!(host.calls().len(), 1);
+        if let Some(error) = expected_error {
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{result}"
+            );
+            assert_eq!(result["error"], error);
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (0, Some("passed")),
+                "{result}"
+            );
+            assert_eq!(result["checks"], json!([{"name":name, "state":"SUCCESS"}]));
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_later_success_cannot_replace_a_failure_of_the_same_name() {
+    let name = "chrono / collection";
+    let reply = required_push_checks(&[(200, name, "FAILURE"), (201, name, "SUCCESS")]);
+    let host = Host::new(vec![api(reply)]);
+    let (code, result) = host.status();
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!(
+        (code, result["outcome"].as_str()),
+        (2, Some("unknown")),
+        "{result}"
+    );
+    assert_eq!(result["error"], "empty or ambiguous check name");
+    assert_eq!(result["checks"], json!([]));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_suite_can_supply_another_required_name() {
+    let name = "chrono / collection";
+    let reply = required_push_checks(&[
+        (200, name, "SUCCESS"),
+        (201, "audit", "SUCCESS"),
+        (200, "audit", "SUCCESS"),
+    ]);
+    let host = Host::new(vec![api(reply)]);
+    let mut config = config_value(&host);
+    config["required_checks"] = json!(["audit", name]);
+    host.write_config(config);
+    let (code, result) = host.status();
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!(
+        (code, result["outcome"].as_str()),
+        (0, Some("passed")),
+        "{result}"
+    );
+    assert_eq!(
+        result["checks"],
+        json!([
+            {"name":"audit", "state":"SUCCESS"}, {"name":name, "state":"SUCCESS"}
+        ])
+    );
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn repeated_success_requires_distinct_suites_of_the_same_workflow() {
