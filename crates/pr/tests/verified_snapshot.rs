@@ -3050,6 +3050,51 @@ fn readback_needs_a_full_interval_and_time_for_the_next_query() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn required_sources_are_scoped_to_the_name_and_remember_every_suite() {
+    use policy::{start_required, record_required};
+    let (mut checks, mut first, mut seen) = start_required();
+    let a = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", Some(7), Some(200), false);
+    let b = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", Some(7), Some(201), false);
+    let other = record_required(&mut checks, &mut first, &mut seen, 1, "SUCCESS", Some(7), Some(200), false);
+    assert(a.is_ok() && b.is_ok() && other.is_ok());
+    let duplicate = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", Some(7), Some(200), false);
+    assert(duplicate == Err::<(), &str>("empty or ambiguous check name"));
+    assert(seen@.contains((0usize, 200u64)) && seen@.contains((0usize, 201u64)));
+    assert(seen@.contains((1usize, 200u64)) && !seen@.contains((1usize, 201u64)));
+    assert(first@[0usize] == Some(7u64) && checks.observed@[1usize]@ == "SUCCESS"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn incompatible_success_preserves_the_original_failure_and_source() {
+    use policy::{start_required, record_required};
+    let (mut checks, mut first, mut seen) = start_required();
+    let failed = record_required(&mut checks, &mut first, &mut seen, 1, "FAILURE", Some(7), Some(200), false);
+    let later = record_required(&mut checks, &mut first, &mut seen, 1, "SUCCESS", Some(7), Some(201), false);
+    assert(failed.is_ok() && later == Err::<(), &str>("empty or ambiguous check name"));
+    assert(!seen@.contains((1usize, 201u64)));
+    assert(checks.observed@[1usize]@ == "FAILURE"@);
+    let success = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", Some(8), Some(300), false);
+    let wrong = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", Some(7), Some(301), false);
+    assert(success.is_ok() && wrong.is_err());
+    assert(first@[0usize] == Some(8u64) && !seen@.contains((0usize, 301u64)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn an_empty_suite_records_only_a_gap_and_a_status_has_no_workflow() {
+    use policy::{start_required, record_required};
+    let (mut checks, mut first, mut seen) = start_required();
+    checks.unresolved.insert(1);
+    let gap = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", Some(7), Some(200), true);
+    assert(gap.is_ok() && checks.empty@.contains(0usize));
+    assert(checks.observed@.is_empty() && first@.is_empty() && seen@.is_empty());
+    let status = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", None, None, false);
+    let again = record_required(&mut checks, &mut first, &mut seen, 0, "SUCCESS", None, None, false);
+    assert(status.is_ok() && again.is_err());
+    assert(first@.contains_key(0usize) && first@[0usize] == None::<u64> && seen@.is_empty());
+    assert(checks.unresolved@.contains(1usize) && checks.raw(0, false)@ == "MISSING"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn required_rows_preserve_order_and_failure_after_a_gap() {
     use policy::{RequiredChecks, required_rollup};
     let mut names = Vec::new();

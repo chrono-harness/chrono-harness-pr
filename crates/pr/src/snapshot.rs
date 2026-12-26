@@ -457,7 +457,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cca01039fc4061d65d85e1b26f23b5867646791516fd14d6ac67e544ad7d049b Index selected checks by required slot and encode required_rollup rows. Project GitHub JSON and page caches for required_run and rerun_job.
+// verus-boundary 995597ccb2faf8d3e9ce1517cc24c78e21017d9360d64e545c591ab2bb300459 Project GitHub fields and page caches for required_run and rerun_job, pass selected rows to record_required and encode required_rollup rows.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -494,9 +494,6 @@ pub(crate) fn evaluate_checks(
     let rollup = commit
         .get("statusCheckRollup")
         .ok_or("missing check rollup field")?;
-    let mut current = BTreeMap::new();
-    let mut empty_names = BTreeSet::new();
-    let mut required_suites: BTreeMap<usize, (Option<u64>, BTreeSet<u64>)> = BTreeMap::new();
     let mut suites_by_check = BTreeMap::new();
     let mut suites: BTreeMap<u64, (Option<&str>, Vec<u64>)> = BTreeMap::new();
     let pr = &value["data"]["repository"]["pullRequest"];
@@ -772,7 +769,7 @@ pub(crate) fn evaluate_checks(
         listing = Some(rows);
     }
     let mut attempts = BTreeMap::new();
-    let mut unresolved = BTreeSet::new();
+    let (mut checks, mut first_workflow, mut seen_suites) = verified_snapshot::start_required();
     let mut target_jobs = BTreeMap::new();
     for (slot, name, state, node, empty, workflow, origin) in selected {
         let suite = &node["checkSuite"];
@@ -822,7 +819,7 @@ pub(crate) fn evaluate_checks(
             };
             if !verified_snapshot::track_job(
                 &mut target_jobs,
-                &mut unresolved,
+                &mut checks.unresolved,
                 (slot, workflow),
                 selection,
                 empty,
@@ -832,34 +829,18 @@ pub(crate) fn evaluate_checks(
                 continue;
             }
         }
-        if empty {
-            empty_names.insert(slot);
-            continue;
-        }
-        let (first_workflow, sources) = required_suites.entry(slot).or_default();
-        let new_suite = suite["databaseId"]
-            .as_u64()
-            .is_some_and(|id| sources.insert(id));
-        if let Some(previous) = current.insert(slot, state) {
-            if !verified_snapshot::compatible_required_success(
-                previous,
-                state,
-                *first_workflow,
-                workflow,
-                new_suite,
-            ) {
-                return Err("empty or ambiguous check name".into());
-            }
-        } else {
-            *first_workflow = workflow;
-        }
+        verified_snapshot::record_required(
+            &mut checks,
+            &mut first_workflow,
+            &mut seen_suites,
+            slot,
+            state,
+            workflow,
+            suite["databaseId"].as_u64(),
+            empty,
+        )?;
     }
-    verified_snapshot::missing_workflows(&target_jobs, &mut unresolved);
-    let checks = verified_snapshot::RequiredChecks {
-        observed: current,
-        empty: empty_names,
-        unresolved,
-    };
+    verified_snapshot::missing_workflows(&target_jobs, &mut checks.unresolved);
     let (empty_latest, outcome) = verified_snapshot::required_rollup(
         required,
         &checks,
