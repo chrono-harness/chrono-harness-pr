@@ -10,6 +10,183 @@ fn equal(left: &str, right: &str) -> (same: bool)
     ensures same == (left@ == right@),
 { left.to_string() == right.to_string() }
 
+/// Each export wraps and adds its function in one PyO3 call boundary.
+pub(super) fn register<E, V, R>(verify: V, run: R) -> (out: Result<(), E>)
+    where V: FnOnce() -> Result<(), E>, R: FnOnce() -> Result<(), E>,
+    requires verify.requires(()), run.requires(()),
+    ensures exists|first: Result<(), E>| #[trigger] verify.ensures((), first)
+        && match first {
+            Err(e) => out == Err::<(), E>(e),
+            Ok(()) => run.ensures((), out),
+        },
+{
+    let first = verify();
+    assert(verify.ensures((), first));
+    match first { Err(e) => Err(e), Ok(()) => run() }
+}
+
+/// Check the product identity before consulting the launcher. A failure at
+/// any stage remains the result even when a later operation would fail too.
+pub(super) fn recipe<T, W, E, I, B, X, C>(
+    identity: I, build: B, executable: X, workflow: C,
+) -> (out: Result<W, E>)
+    where I: Fn(&'static str, &'static str) -> Result<(), E>,
+        B: FnOnce() -> Result<T, E>, X: FnOnce(T) -> Result<(), E>,
+        C: FnOnce() -> Result<W, E>,
+    requires identity.requires(("kind", "binary")),
+        identity.requires(("binary", "chrono-pr")),
+        build.requires(()),
+        forall|file: T| executable.requires((file,)),
+        workflow.requires(()),
+    ensures exists|kind: Result<(), E>| #[trigger] identity.ensures(("kind", "binary"), kind)
+        && match kind {
+            Err(e) => out == Err::<W, E>(e),
+            Ok(()) => exists|name: Result<(), E>|
+                #[trigger] identity.ensures(("binary", "chrono-pr"), name) && match name {
+                Err(e) => out == Err::<W, E>(e),
+                Ok(()) => exists|launch: Result<T, E>| #[trigger] build.ensures((), launch)
+                    && match launch {
+                        Err(e) => out == Err::<W, E>(e),
+                        Ok(file) => exists|access: Result<(), E>|
+                            #[trigger] executable.ensures((file,), access) && match access {
+                                Err(e) => out == Err::<W, E>(e),
+                                Ok(()) => workflow.ensures((), out),
+                            },
+                    },
+            },
+        },
+{
+    let kind = identity("kind", "binary");
+    assert(identity.ensures(("kind", "binary"), kind));
+    if let Err(e) = kind { return Err(e); }
+    let name = identity("binary", "chrono-pr");
+    assert(identity.ensures(("binary", "chrono-pr"), name));
+    if let Err(e) = name { return Err(e); }
+    let launch = build();
+    assert(build.ensures((), launch));
+    let file = match launch { Ok(file) => file, Err(e) => return Err(e) };
+    let access = executable(file);
+    assert(executable.ensures((file,), access));
+    match access { Err(e) => Err(e), Ok(()) => workflow() }
+}
+
+/// Only a build dictionary authorizes the fixed launcher, after a manifest check.
+pub(super) fn launcher<T, E, M, P, S>(dictionary: bool, manifest: M, path: P, string: S)
+    -> (out: Result<T, E>)
+    where M: FnOnce() -> Result<(), E>, P: FnOnce(&'static str) -> T,
+        S: FnOnce() -> Result<T, E>,
+    requires dictionary ==> manifest.requires(()),
+        dictionary ==> path.requires((".chrono-harness/build-release.sh",)),
+        !dictionary ==> string.requires(()),
+    ensures if dictionary {
+        exists|check: Result<(), E>| #[trigger] manifest.ensures((), check) && match check {
+            Err(e) => out == Err::<T, E>(e),
+            Ok(()) => out matches Ok(file) && path.ensures((".chrono-harness/build-release.sh",), file),
+        }
+    } else { string.ensures((), out) },
+{
+    if !dictionary { return string(); }
+    let check = manifest();
+    assert(manifest.ensures((), check));
+    match check {
+        Err(e) => Err(e),
+        Ok(()) => Ok(path(".chrono-harness/build-release.sh")),
+    }
+}
+
+/// Both host functions receive the same pair of command and judge adapters.
+pub(super) fn release_call<C, J, F, P, U>(plan: bool, commands: C, judge: J, select: P, publish: U)
+    -> (out: Result<(), F>)
+    where P: FnOnce(C, J) -> Result<(), F>, U: FnOnce(C, J) -> Result<(), F>,
+    requires if plan { select.requires((commands, judge)) } else { publish.requires((commands, judge)) },
+    ensures if plan { select.ensures((commands, judge), out) } else { publish.ensures((commands, judge), out) },
+{
+    if plan { select(commands, judge) } else { publish(commands, judge) }
+}
+
+/// Keep the host's public exit code unless reporting the original failure fails.
+pub(super) fn release_status<F, E, S, D>(result: Result<(), F>, public: S, report: D)
+    -> (out: Result<i32, E>)
+    where S: FnOnce(bool) -> i32, D: FnOnce(F) -> Result<(), E>,
+    requires public.requires((result.is_ok(),)),
+        forall|f: F| report.requires((f,)),
+    ensures exists|status: i32| #[trigger] public.ensures((result.is_ok(),), status)
+        && match result {
+            Ok(()) => out == Ok::<i32, E>(status),
+            Err(f) => exists|shown: Result<(), E>| #[trigger] report.ensures((f,), shown)
+                && out == match shown { Ok(()) => Ok(status), Err(e) => Err(e) },
+        },
+{
+    let status = public(result.is_ok());
+    assert(public.ensures((result.is_ok(),), status));
+    if let Err(f) = result {
+        let shown = report(f);
+        assert(report.ensures((f,), shown));
+        if let Err(e) = shown { return Err(e); }
+    }
+    Ok(status)
+}
+
+/// A judge exception wins even when it has no additional site. A failed
+/// traceback assignment prevents display from replacing the Python error.
+pub(super) fn with_trace<T, E, A, D>(judge: Option<T>, transport: Option<T>, attach: A, display: D)
+    -> (out: Result<(), E>)
+    where A: FnOnce(&T) -> Result<(), E>, D: FnOnce(Option<T>) -> Result<(), E>,
+    requires forall|t: &T| attach.requires((t,)),
+        forall|t: Option<T>| display.requires((t,)),
+    ensures if judge.is_none() && transport.is_none() {
+        display.ensures((None::<T>,), out)
+    } else {
+        exists|t: T, set: Result<(), E>| #[trigger] attach.ensures((&t,), set)
+            && Some(t) == (if judge.is_some() { judge } else { transport })
+            && match set {
+                Err(e) => out == Err::<(), E>(e),
+                Ok(()) => display.ensures((Some(t),), out),
+            }
+    },
+{
+    let cause = match judge { Some(t) => Some(t), None => transport };
+    if let Some(t) = &cause {
+        let set = attach(t);
+        assert(attach.ensures((t,), set));
+        if let Err(e) = set { return Err(e); }
+    }
+    display(cause)
+}
+
+pub(super) open spec fn without_tail<'a>(frames: Seq<&'a str>, tail: &str) -> Seq<&'a str> {
+    if frames.len() > 0 && frames.last()@ == tail@ { frames.drop_last() } else { frames }
+}
+
+fn remove_tail<'a>(frames: &mut Vec<&'a str>, tail: &str)
+    ensures final(frames)@ == without_tail(old(frames)@, tail),
+{
+    if frames.len() > 0 && equal(frames[frames.len() - 1], tail) {
+        frames.pop();
+    }
+}
+
+/// Trim at most one of each final frame, in order, before appending the new site.
+pub(super) fn trace_sites<'a>(mut frames: Vec<&'a str>, site: Option<&'a str>)
+    -> (out: Vec<&'a str>)
+    ensures ({
+        let base = without_tail(frames@, "judge.raise");
+        out@ == match site {
+            None => base,
+            Some(s) => if s@ == "route.output"@ {
+                without_tail(base, "route.judge").push(s)
+            } else { base.push(s) },
+        }
+    }),
+{
+    remove_tail(&mut frames, "judge.raise");
+    if let Some(s) = site {
+        if equal(s, "route.output") { remove_tail(&mut frames, "route.judge"); }
+        frames.push(s);
+    }
+    frames
+}
+
 pub fn publication_http(args: &[String]) -> (http: bool)
     ensures http == (args.len() >= 5 && args@[0]@ == "api"@
         && args@[1]@ == "--method"@ && args@[4]@ == "--include"@),
