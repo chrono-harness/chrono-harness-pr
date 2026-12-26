@@ -15,7 +15,7 @@ use policy::{Api, Judge};
 use pyo3::{
     exceptions::PyAssertionError,
     prelude::{self, *},
-    types::PyDict,
+    types::{PyBytes, PyDict},
 };
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};

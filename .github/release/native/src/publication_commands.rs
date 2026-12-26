@@ -1,11 +1,6 @@
 #![allow(unexpected_cfgs)]
 #[cfg(not(verus_keep_ghost))]
-use chrono_host_release::publication::{Commands, Reply};
-#[cfg(not(verus_keep_ghost))]
-use pyo3::{
-    prelude::*,
-    types::{PyBytes, PyDict},
-};
+use super::{Commands, PyBytes, PyDict, Reply, policy, prelude::*};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 
@@ -27,13 +22,12 @@ impl<'py, 'a> PublicationCommands<'py, 'a> {
         }
     }
 
-    // verus-boundary 7de3c2b71daa6cbc1fb39f19db4730b03b9af911ea13ed733cf9fa02aa311524 Retain a Python exception with its traceback site.
-    fn retain(&mut self, error: PyErr, site: &'static str) -> PyErr {
+    // verus-boundary a12d3d4ccae90e44ef0fb58e6acbf45d90d4035ad532f4a580022df6e243eb64 Retain a Python exception with its traceback site.
+    fn retain(&mut self, error: &PyErr, site: &'static str) {
         *self.caught = Some((error.clone_ref(self.py), Some(site)));
-        error
     }
 
-    // verus-boundary 4a1f418f319dd1f1155b982bde502dc5e65c1b8ab285731b595b54574a7e2288 Use urllib and serialize the HTTP response with http_exit.
+    // verus-boundary ffbcf29a31904d30b6ba2d444e7565bd6dfc138ada1c0511d6374d3322104b14 Supply urllib and JSON operations, the HTTPError observation and the context manager to the verified response policies.
     fn request(&mut self, method: &str, path: &str) -> PyResult<Reply> {
         let py = self.py;
         let urllib = py.import("urllib.request")?;
@@ -48,18 +42,20 @@ impl<'py, 'a> PublicationCommands<'py, 'a> {
         headers.set_item("Content-Type", "application/json")?;
         headers.set_item("Accept", "application/vnd.github+json")?;
         kwargs.set_item("headers", headers)?;
-        if let Some(data) = self.pending_body.take() {
+        policy::attach_body(&mut self.pending_body, method, |data, method| {
             let json = py.import("json")?;
             let object = json.call_method1("loads", (data.to_string(),))?;
-            let bytes = if data == serde_json::json!({"draft":false}) {
-                PyBytes::new(py, br#"{"draft":false}"#).into_any()
-            } else {
-                json.call_method1("dumps", (object,))?
-                    .call_method0("encode")?
-            };
+            let bytes = policy::body_bytes(
+                data == serde_json::json!({"draft":false}),
+                |text| PyBytes::new(py, text.as_bytes()).into_any(),
+                || {
+                    json.call_method1("dumps", (object,))?
+                        .call_method0("encode")
+                },
+            )?;
             kwargs.set_item("data", bytes)?;
-            kwargs.set_item("method", method)?;
-        }
+            kwargs.set_item("method", method)
+        })?;
         let request = urllib.getattr("Request")?.call((url,), Some(&kwargs))?;
         let options = PyDict::new(py);
         options.set_item("timeout", 45)?;
@@ -69,60 +65,64 @@ impl<'py, 'a> PublicationCommands<'py, 'a> {
                 let resource = handle.call_method0("__enter__")?;
                 let json = py.import("json")?;
                 let read = json.call_method1("load", (&resource,));
-                let value = match read {
-                    Ok(value) => {
-                        handle.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                        value
-                    }
-                    Err(error) => {
-                        handle.call_method1(
-                            "__exit__",
-                            (error.get_type(py), error.value(py), error.traceback(py)),
-                        )?;
-                        return Err(self.retain(error, "request.json"));
-                    }
-                };
+                let value = policy::close_response(
+                    read,
+                    |original| {
+                        match original {
+                            None => {
+                                handle.call_method1("__exit__", (py.None(), py.None(), py.None()))
+                            }
+                            Some(error) => handle.call_method1(
+                                "__exit__",
+                                (error.get_type(py), error.value(py), error.traceback(py)),
+                            ),
+                        }
+                        .map(|_| ())
+                    },
+                    |error, site| self.retain(error, site),
+                )?;
                 let text: String = json.call_method1("dumps", (value,))?.extract()?;
                 (200, "OK".to_string(), text.into_bytes())
             }
             Err(error) => {
                 let expected = py.import("urllib.error")?.getattr("HTTPError")?;
-                if !error.value(py).is_instance(&expected)? {
-                    return Err(self.retain(error, "request.open"));
-                }
-                let status = error.value(py).getattr("code")?.extract()?;
-                let reason = error.value(py).getattr("reason")?.str()?.extract()?;
-                (status, reason, vec![])
+                let http = error.value(py).is_instance(&expected)?;
+                policy::open_error(
+                    error,
+                    http,
+                    |error| {
+                        let status = error.value(py).getattr("code")?.extract()?;
+                        let reason = error.value(py).getattr("reason")?.str()?.extract()?;
+                        Ok((status, reason, vec![]))
+                    },
+                    |error, site| self.retain(error, site),
+                )?
             }
         };
         let mut stdout = format!("HTTP/1.1 {status} {reason}\r\n\r\n").into_bytes();
         stdout.extend(body);
         Ok(Reply {
-            exit: crate::policy::http_exit(status),
+            exit: policy::http_exit(status),
             stdout,
         })
     }
 
-    // verus-boundary 7e976709f8a0a5b4f6a9c12916df323e4d1af7b06751e370cee56224dc1c66a5 Forward argv to Python subprocess and capture API output.
-    fn gh(&self, program: &str, args: &[String]) -> PyResult<Reply> {
-        let py = self.py;
+    // verus-boundary 90e97976432185081ec6e08efbd543a16766d90f5a9b1646ec9605251f48b117 Apply the verified capture flag to subprocess.run and project its status and output through child_reply.
+    fn gh(py: Python<'py>, program: &str, args: &[String], capture: bool) -> PyResult<Reply> {
         let sub = py.import("subprocess")?;
         let mut argv = vec![program.to_owned()];
         argv.extend_from_slice(args);
         let options = PyDict::new(py);
-        let capture = args.first().is_some_and(|arg| arg == "api");
         if capture {
             options.set_item("stdout", sub.getattr("PIPE")?)?;
         }
         let result = sub.getattr("run")?.call((argv,), Some(&options))?;
-        Ok(Reply {
-            exit: result.getattr("returncode")?.extract()?,
-            stdout: if capture {
-                result.getattr("stdout")?.extract()?
-            } else {
-                vec![]
-            },
-        })
+        let code = result
+            .getattr("returncode")
+            .and_then(|value| value.extract());
+        let (exit, stdout) =
+            policy::child_reply(code, capture, || result.getattr("stdout")?.extract())?;
+        Ok(Reply { exit, stdout })
     }
 }
 
@@ -133,27 +133,27 @@ impl Commands for PublicationCommands<'_, '_> {
         self.pending_body = Some(value.clone());
         Ok(String::new())
     }
-    // verus-boundary 31e8cdcf25d39323754e9519076e7479d266dc7f012265192b4ad98e15aa122f Execute the transport selected by publication_http and convert OS errors.
+    // verus-boundary 707367224300271e15ecff2b26629f3c59f31a31e75f8d96c451859b84645520 Supply original arguments, both Python transports, errno lookup and native error formatting to the verified policies.
     fn execute(&mut self, program: &str, args: &[String]) -> Result<Reply, String> {
-        let result = if crate::policy::publication_http(args) {
-            self.request(&args[2], &args[3])
-        } else {
-            self.gh(program, args)
-        };
-        result.map_err(|error| {
-            if args.first().is_some_and(|v| v == "api") && !args.iter().any(|v| v == "--include") {
-                if let Ok(code) = error
-                    .value(self.py)
+        let py = self.py;
+        let result = policy::dispatch(
+            program,
+            args,
+            |method, path| self.request(method, path),
+            |tool, argv, capture| Self::gh(py, tool, argv, capture),
+        );
+        policy::transport_reply(
+            args,
+            result,
+            |error| {
+                error
+                    .value(py)
                     .getattr("errno")
                     .and_then(|n| n.extract::<i32>())
-                {
-                    return format!(
-                        "E_RELEASE_PUBLICATION: {}",
-                        std::io::Error::from_raw_os_error(code)
-                    );
-                }
-            }
-            error.to_string()
-        })
+                    .ok()
+            },
+            |code| std::io::Error::from_raw_os_error(code).to_string(),
+            |error| error.to_string(),
+        )
     }
 }
