@@ -3663,12 +3663,14 @@ fn job_conclusion(a: &[u8], b: &[u8]) -> (same: bool)
     true
 }
 
+type JobFields<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
 /// A missing job blocks this name. For a present job, name and status
 /// mismatches take precedence over a missing or non-text conclusion.
-pub(crate) fn rerun_job(name: &str, state: &str,
-    row: Option<(Option<&str>,Option<&str>,Option<&str>)>,
-) -> (out: Result<bool, &'static str>)
-    ensures out == match row {
+pub open spec fn rerun_result(name: &str, state: &str, row: Option<JobFields>)
+    -> Result<bool, &'static str>
+{
+    match row {
         None => Ok(false),
         Some((n,s,c)) => if n.is_none() || n.unwrap()@ != name@
             || s.is_none() || s.unwrap()@ != "completed"@ {
@@ -3676,7 +3678,12 @@ pub(crate) fn rerun_job(name: &str, state: &str,
         } else if c.is_none() { Err("invalid remote field /conclusion") }
         else if same_conclusion(c.unwrap().spec_bytes(), state.spec_bytes()) { Ok(true) }
         else { Err("Actions job conclusion mismatch") },
-    },
+    }
+}
+
+pub(crate) fn rerun_job(name: &str, state: &str, row: Option<JobFields>)
+    -> (out: Result<bool, &'static str>)
+    ensures out == rerun_result(name, state, row),
 {
     let mismatch = "Actions job conclusion mismatch";
     let (n,s,c) = match row { None => return Ok(false), Some(row) => row };
@@ -3696,6 +3703,198 @@ pub(crate) fn attempt_job(expected: (u64,u64), observed: (Option<u64>,Option<u64
     ensures valid == (head && observed == (Some(expected.0), Some(expected.1))),
 {
     head && observed.0 == Some(expected.0) && observed.1 == Some(expected.1)
+}
+
+type AttemptKey = (u64, u64);
+type JobIdentity = (Option<u64>, Option<u64>, bool);
+
+/// The attempt endpoint supplies an ID index. Check every row (in ID
+/// order), including unrelated names, before trusting any conclusion.
+#[verifier::prophetic]
+pub open spec fn checked_jobs<'a, R: 'a, I: Fn(&'a R) -> JobIdentity>(
+    jobs: Map<u64, R>, key: AttemptKey, identity: I, rows: Seq<(&'a u64, &'a R)>, n: int,
+) -> bool {
+    &&& rows.len() == jobs.dom().len()
+    &&& forall|id:u64| #[trigger] jobs.contains_key(id) ==> rows.contains((&id, &jobs[id]))
+    &&& increasing_seq(rows.map_values(|kv: (&u64, &R)| *kv.0))
+    &&& 0 <= n <= rows.len()
+    &&& forall|i:int| 0 <= i < n ==>
+        #[trigger] identity.ensures((rows[i].1,), (Some(key.0), Some(key.1), true))
+}
+
+#[verifier::prophetic]
+pub open spec fn attempt_scan<'a, R: 'a, I: Fn(&'a R) -> JobIdentity>(
+    jobs: Map<u64, R>, key: AttemptKey, identity: I, ok: bool,
+) -> bool {
+    exists|rows: Seq<(&'a u64, &'a R)>, n: int|
+        #[trigger] checked_jobs(jobs, key, identity, rows, n) &&
+        if ok { n == rows.len() } else {
+            n < rows.len() && exists|bad: JobIdentity|
+                #[trigger] identity.ensures((rows[n].1,), bad)
+                && bad != (Some(key.0), Some(key.1), true)
+        }
+}
+
+fn valid_attempt<'a, R: 'a, I: Fn(&'a R) -> JobIdentity>(
+    jobs: &'a BTreeMap<u64, R>, key: AttemptKey, identity: I,
+) -> (ok: bool)
+    requires btree_map_inv(jobs), forall|row: &'a R| identity.requires((row,)),
+    ensures attempt_scan(jobs@, key, identity, ok),
+{
+    let mut iter = jobs.iter();
+    let ghost rows = iter.remaining();
+    let ghost mut n = 0int;
+    loop
+        invariant
+            forall|row: &'a R| identity.requires((row,)),
+            checked_jobs(jobs@, key, identity, rows, n),
+            iter.remaining() == rows.skip(n),
+        decreases iter.remaining().len(),
+    {
+        let row = match iter.next() {
+            None => {
+                assert(n == rows.len());
+                assert(attempt_scan(jobs@, key, identity, true));
+                return true;
+            },
+            Some((_, row)) => row,
+        };
+        assert(row == rows[n].1);
+        let raw = identity(row);
+        assert(identity.ensures((rows[n].1,), raw));
+        if !attempt_job(key, (raw.0, raw.1), raw.2) {
+            assert(attempt_scan(jobs@, key, identity, false));
+            return false;
+        }
+        proof {
+            assert(iter.remaining() =~= rows.skip(n+1));
+            assert(checked_jobs(jobs@, key, identity, rows, n+1));
+            n = n + 1;
+        }
+    }
+}
+
+type AttemptCache<R> = BTreeMap<AttemptKey, BTreeMap<u64, R>>;
+
+/// Keep the original index on success. A transport or identity error
+/// takes precedence over a missing check ID and never fills the cache.
+#[verifier::prophetic]
+pub open spec fn attempt_loaded<R, L, I>(
+    before: Map<AttemptKey, BTreeMap<u64, R>>, after: Map<AttemptKey, BTreeMap<u64, R>>,
+    key: AttemptKey, read: L, identity: I, out: Result<(), String>,
+) -> bool
+    where L: FnOnce(u64, u64) -> Result<BTreeMap<u64, R>, String>, I: Fn(&R) -> JobIdentity,
+{
+    if before.contains_key(key) { after == before && out.is_ok() }
+    else {
+        exists|result: Result<BTreeMap<u64, R>, String>|
+            #[trigger] read.ensures((key.0, key.1), result) && match result {
+                Err(e) => after == before && out == Err::<(), String>(e),
+                Ok(jobs) => match out {
+                    Err(e) => after == before && e@ == "Actions job attempt mismatch"@
+                        && attempt_scan(jobs@, key, identity, false),
+                    Ok(()) => after == before.insert(key, jobs)
+                        && attempt_scan(jobs@, key, identity, true),
+                },
+            }
+    }
+}
+
+fn load_attempt<R, L, I>(
+    cache: &mut AttemptCache<R>, key: AttemptKey, read: L, identity: I,
+) -> (out: Result<(), String>)
+    where L: FnOnce(u64, u64) -> Result<BTreeMap<u64, R>, String>, I: Fn(&R) -> JobIdentity,
+    requires btree_map_inv(old(cache)), !old(cache)@.contains_key(key) ==> read.requires((key.0,key.1)),
+        !old(cache)@.contains_key(key) ==> (forall|jobs:BTreeMap<u64,R>|
+            read.ensures((key.0,key.1),Ok(jobs)) ==> btree_map_inv(&jobs)),
+        forall|row:&R| identity.requires((row,)),
+    ensures btree_map_inv(final(cache)),
+        out.is_ok() ==> final(cache)@.contains_key(key),
+        out.is_ok() && !old(cache)@.contains_key(key) ==> btree_map_inv(&final(cache)@[key]),
+        attempt_loaded(old(cache)@, final(cache)@, key, read, identity, out),
+{
+    if cache.contains_key(&key) { return Ok(()); }
+    let loaded = read(key.0, key.1);
+    assert(read.ensures((key.0, key.1), loaded));
+    let jobs = match loaded { Ok(rows) => rows, Err(e) => return Err(e) };
+    if !valid_attempt(&jobs, key, identity) {
+        return Err("Actions job attempt mismatch".to_string());
+    }
+    cache.insert(key, jobs);
+    Ok(())
+}
+
+#[verifier::prophetic]
+pub open spec fn job_lookup<R, P: Fn(&R) -> JobFields<'_>>(
+    jobs: Map<u64, R>, check: Option<u64>, name: &str, state: &str, project: P,
+    out: Result<bool, String>,
+) -> bool {
+    match check {
+        None => out matches Err(e) && e@ == "missing check ID"@,
+        Some(id) => if !jobs.contains_key(id) { out == Ok::<bool,String>(false) }
+            else {
+                exists|row: JobFields| #[trigger] project.ensures((&jobs[id],), row)
+                    && match rerun_result(name, state, Some(row)) {
+                        Ok(found) => out == Ok::<bool,String>(found),
+                        Err(error) => out matches Err(e) && e@ == error@,
+                    }
+            },
+    }
+}
+
+/// A cached attempt has already passed the full identity scan. On a miss,
+/// finish that scan before looking up exactly the requested check.
+pub(crate) fn find_attempt_job<R, L, I, P>(
+    cache: &mut AttemptCache<R>, key: AttemptKey, selection: &LatestCheck, empty: bool,
+    check: Option<u64>, name: &str, state: &str,
+    read: L, identity: I, project: P,
+) -> (out: Result<bool, String>)
+    where L: FnOnce(u64, u64) -> Result<BTreeMap<u64, R>, String>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+    requires btree_map_inv(old(cache)),
+        old(cache)@.contains_key(key) ==> btree_map_inv(&old(cache)@[key]),
+        *selection == LatestCheck::Current && !empty && key.1 > 1
+            && !old(cache)@.contains_key(key) ==> read.requires((key.0,key.1)),
+        *selection == LatestCheck::Current && !empty && key.1 > 1
+            && !old(cache)@.contains_key(key) ==> (forall|jobs:BTreeMap<u64,R>|
+                read.ensures((key.0,key.1),Ok(jobs)) ==> btree_map_inv(&jobs)),
+        forall|row:&R| identity.requires((row,)),
+        forall|row:&R| project.requires((row,)),
+    ensures btree_map_inv(final(cache)),
+        if *selection != LatestCheck::Current || empty || key.1 <= 1 {
+            final(cache)@ == old(cache)@ && out == Ok::<bool,String>(false)
+        } else {
+            exists|load: Result<(), String>|
+                #[trigger] attempt_loaded(old(cache)@, final(cache)@, key, read, identity, load)
+                && match load {
+                    Err(e) => out == Err::<bool,String>(e),
+                    Ok(()) => final(cache)@.contains_key(key) && btree_map_inv(&final(cache)@[key])
+                        && job_lookup(final(cache)@[key]@, check, name, state, project, out),
+                }
+        },
+{
+    if !needs_attempt_job(selection, empty, key.1) { return Ok(false); }
+    match load_attempt(cache, key, read, identity) {
+        Err(e) => return Err(e),
+        Ok(()) => {},
+    }
+    let id = match check {
+        Some(id) => id,
+        None => return Err("missing check ID".to_string()),
+    };
+    let jobs = cache.get(&key).unwrap();
+    let row = match jobs.get(&id) {
+        Some(job) => {
+            let fields = project(job);
+            assert(project.ensures((job,), fields));
+            Some(fields)
+        },
+        None => None,
+    };
+    match rerun_job(name, state, row) {
+        Ok(found) => Ok(found),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The PR snapshot may supply a pinned workflow and attempt.

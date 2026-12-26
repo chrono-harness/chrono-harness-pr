@@ -457,7 +457,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 995597ccb2faf8d3e9ce1517cc24c78e21017d9360d64e545c591ab2bb300459 Project GitHub fields and page caches for required_run and rerun_job, pass selected rows to record_required and encode required_rollup rows.
+// verus-boundary 25af039f26403eb3cd99b40873fb4a04af374be4b76d2c876b639bf764008e54 Project GitHub fields and paged reads for required_run and find_attempt_job, pass selected rows to record_required and encode required_rollup rows.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -786,37 +786,30 @@ pub(crate) fn evaluate_checks(
             else {
                 continue;
             };
-            let found = if verified_snapshot::needs_attempt_job(&selection, empty, attempt) {
-                let key = (id, attempt);
-                let jobs = match attempts.entry(key) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let rows =
-                            action_rows("jobs", |page| Query::Jobs(id, attempt, page), fetch)?;
-                        for job in rows.values() {
-                            if !verified_snapshot::attempt_job(
-                                key,
-                                (job["run_id"].as_u64(), job["run_attempt"].as_u64()),
-                                job["head_sha"] == head,
-                            ) {
-                                return Err("Actions job attempt mismatch".into());
-                            }
-                        }
-                        entry.insert(rows)
-                    }
-                };
-                let check = node["databaseId"].as_u64().ok_or("missing check ID")?;
-                let row = jobs.get(&check).map(|job| {
+            let found = verified_snapshot::find_attempt_job(
+                &mut attempts,
+                (id, attempt),
+                &selection,
+                empty,
+                node["databaseId"].as_u64(),
+                name,
+                state,
+                |run, attempt| action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch),
+                |job| {
+                    (
+                        job["run_id"].as_u64(),
+                        job["run_attempt"].as_u64(),
+                        job["head_sha"] == head,
+                    )
+                },
+                |job| {
                     (
                         job["name"].as_str(),
                         job["status"].as_str(),
                         job["conclusion"].as_str(),
                     )
-                });
-                verified_snapshot::rerun_job(name, state, row)?
-            } else {
-                false
-            };
+                },
+            )?;
             if !verified_snapshot::track_job(
                 &mut target_jobs,
                 &mut checks.unresolved,
