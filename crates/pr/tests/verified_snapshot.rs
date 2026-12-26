@@ -2342,6 +2342,111 @@ fn pending_and_absent_rerun_jobs_cannot_be_cleared_by_a_later_success() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn rerun_fields(row: &u64) -> (r: (Option<&str>,Option<&str>,Option<&str>))
+    ensures r == (Some("build"), Some("completed"), if *row == 1 { Some("SUCCESS") } else { None }),
+{
+    (Some("build"), Some("completed"), if *row == 1 { Some("SUCCESS") } else { None })
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_the_exact_rerun_id_can_contribute_its_fields() {
+    use policy::{find_attempt_job, LatestCheck::Current};
+    use std::collections::BTreeMap;
+    let mut cache = BTreeMap::new();
+    let key = (500u64, 2u64);
+    let read = |run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
+        requires run == 500 && attempt == 2,
+        ensures r matches Ok(jobs) && vstd::std_specs::btree::btree_map_inv(&jobs)
+            && jobs@ == Map::empty().insert(101u64,1u64).insert(99u64,0u64),
+        {
+            let mut jobs = BTreeMap::new();
+            jobs.insert(101u64, 1u64);
+            jobs.insert(99u64, 0u64);
+            Ok(jobs)
+        };
+    let identity = |_: &u64| -> (v: (Option<u64>,Option<u64>,bool))
+        ensures v == (Some(500u64),Some(2u64),true), { (Some(500),Some(2),true) };
+    let absent = find_attempt_job(&mut cache, key, &Current, false, Some(100), "build", "SUCCESS",
+        read, identity, rerun_fields);
+    assert(absent == Ok::<bool,String>(false));
+    assert(cache@.contains_key(key));
+    let ghost before = cache@;
+    // Only the next attempt may issue another request.
+    let no_read = |_run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
+        requires attempt == 3, { Err("unexpected read".to_string()) };
+    let broken = find_attempt_job(&mut cache, key, &Current, false, Some(99), "build", "SUCCESS",
+        no_read, identity, rerun_fields);
+    assert(broken matches Err(e) && e@ == "invalid remote field /conclusion"@);
+    let found = find_attempt_job(&mut cache, key, &Current, false, Some(101), "build", "SUCCESS",
+        no_read, identity, rerun_fields);
+    assert(found == Ok::<bool,String>(true));
+    let missing = find_attempt_job(&mut cache, key, &Current, false, None, "build", "SUCCESS",
+        no_read, identity, rerun_fields);
+    assert(missing matches Err(e) && e@ == "missing check ID"@);
+    assert(cache@ == before);
+}
+
+#[cfg(verus_keep_ghost)]
+fn failed_reads_precede_a_missing_check_and_keep_the_original_cache() {
+    use policy::{find_attempt_job, LatestCheck::*};
+    use std::collections::BTreeMap;
+    let mut cache = BTreeMap::new();
+    cache.insert((500u64, 1u64), BTreeMap::new());
+    let ghost before = cache@;
+    let denied = |run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
+        requires run == 500 && attempt == 2,
+        ensures r matches Err(e) && e@ == "page two denied"@,
+        { Err("page two denied".to_string()) };
+    let identity = |_: &u64| -> (v: (Option<u64>,Option<u64>,bool))
+        { (None, None, false) };
+    let skip = find_attempt_job(&mut cache, (501,2), &Unresolved, false, None,
+        "build", "SUCCESS", denied, identity, rerun_fields);
+    assert(skip == Ok::<bool,String>(false) && cache@ == before);
+    let bad = find_attempt_job(&mut cache, (500,2), &Current, false, None,
+        "build", "SUCCESS", denied, identity, rerun_fields);
+    assert(bad matches Err(e) && e@ == "page two denied"@);
+    assert(cache@ == before);
+}
+
+#[cfg(verus_keep_ghost)]
+fn invalid_last_job_precedes_target_fields_and_is_never_cached() {
+    use policy::{find_attempt_job, LatestCheck::Current};
+    use std::collections::BTreeMap;
+    let mut cache = BTreeMap::new();
+    let key = (500u64, 2u64);
+    let read = |run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
+        requires run == 500 && attempt == 2,
+        ensures r matches Ok(jobs) && vstd::std_specs::btree::btree_map_inv(&jobs)
+            && jobs@ == Map::empty().insert(100u64,2u64).insert(101u64,1u64),
+        {
+            let mut jobs = BTreeMap::new();
+            jobs.insert(100u64, attempt);
+            jobs.insert(101u64, 1u64);
+            Ok(jobs)
+        };
+    let identity = |a: &u64| -> (r: (Option<u64>,Option<u64>,bool))
+        ensures r == (Some(500u64),Some(*a),true), { (Some(500),Some(*a),true) };
+    let out = find_attempt_job(&mut cache, key, &Current, false, Some(100), "build", "SUCCESS",
+        read, identity, rerun_fields);
+    proof {
+        if cache@.contains_key(key) {
+            let jobs = cache@[key];
+            assert(jobs@ == Map::empty().insert(100u64,2u64).insert(101u64,1u64));
+            assert(policy::attempt_scan(jobs@, key, identity, true));
+            let (rows, n) = choose|rows: Seq<(&u64,&u64)>, n: int|
+                #[trigger] policy::checked_jobs(jobs@, key, identity, rows, n) && n == rows.len();
+            assert(jobs@.contains_key(101u64) && jobs@[101u64] == 1);
+            assert(rows.contains((&101u64, &1u64)));
+            let i = rows.index_of((&101u64, &1u64));
+            assert(identity.ensures((rows[i].1,), (Some(500u64),Some(2u64),true)));
+            assert(false);
+        }
+    }
+    assert(out matches Err(e) && e@ == "Actions job attempt mismatch"@);
+    assert(cache@.is_empty());
+}
+
+#[cfg(verus_keep_ghost)]
 fn attempt_job_identity_precedes_missing_conclusion() {
     use policy::rerun_job;
     let absent = rerun_job("build", "SUCCESS", None);

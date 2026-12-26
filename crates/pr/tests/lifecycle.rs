@@ -2178,6 +2178,81 @@ mod pr_event {
         assert_eq!(host.status().0, 2);
     }
 
+    fn attempt_status(rows: &[Value]) -> (i32, Value) {
+        let mut raw = observation(false);
+        raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+            json!(2);
+        let mut current = run(42, 500);
+        current["run_attempt"] = json!(2);
+        let mut page = jobs(2, 100);
+        page["stdout"] = json!(json!({"total_count":rows.len(),"jobs":rows}).to_string());
+        let host = Host::new(vec![api(raw), runs(vec![current]), page]);
+        let (code, result) = host.status();
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[2]["args"],
+            json!([
+                "api",
+                "repos/example/host/actions/runs/500/attempts/2/jobs?per_page=100&page=1"
+            ])
+        );
+        assert_eq!(calls[2]["stdin"], "");
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 3);
+        assert_eq!(result["receipts"][2]["exit_code"], 0);
+        (code, result)
+    }
+
+    #[test]
+    fn a_successful_namesake_cannot_fill_a_missing_rerun_job_id() {
+        let row = |id| {
+            json!({"id":id,"name":NAME,"run_id":500,"run_attempt":2,
+            "head_sha":HEAD,"status":"completed","conclusion":"success"})
+        };
+        let (code, result) = attempt_status(&[row(101)]);
+        assert_eq!((code, result["outcome"].as_str()), (3, Some("pending")));
+        assert_eq!(result["checks"], json!([{"name":NAME,"state":"MISSING"}]));
+
+        let mut decoy = row(99);
+        decoy["conclusion"] = Value::Null;
+        let (code, result) = attempt_status(&[row(101), decoy, row(100)]);
+        assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
+        assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+    }
+
+    #[test]
+    fn a_bad_attempt_even_after_the_target_precedes_its_conclusion() {
+        let target = json!({"id":100,"name":NAME,"run_id":500,"run_attempt":2,
+            "head_sha":HEAD,"status":"completed","conclusion":"success"});
+        let mut other = target.clone();
+        other["id"] = json!(101);
+        other["name"] = json!("unrelated");
+        let mut broken = target.clone();
+        broken["conclusion"] = Value::Null;
+        let (code, result) = attempt_status(&[broken.clone(), other.clone()]);
+        assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(result["error"], "invalid remote field /conclusion");
+
+        for (field, bad) in [
+            ("run_attempt", json!(1)),
+            ("head_sha", json!(OTHER)),
+            ("run_id", json!(501)),
+        ] {
+            let mut wrong = other.clone();
+            wrong[field] = bad;
+            for selected in [&target, &broken] {
+                let (code, result) = attempt_status(&[selected.clone(), wrong.clone()]);
+                assert_eq!(
+                    (code, result["outcome"].as_str()),
+                    (2, Some("unknown")),
+                    "{field}"
+                );
+                assert_eq!(result["error"], "Actions job attempt mismatch");
+                assert_eq!(result["checks"], json!([]));
+            }
+        }
+    }
+
     #[test]
     fn completed_rerun_needs_the_current_attempts_required_job() {
         let mut raw = observation(false);
