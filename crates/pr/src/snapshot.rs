@@ -459,7 +459,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 83e101a2c372d2d953062c83d4aea89607a81aba41717c83a878b328159b3102 Project JSON, page cache and name indexes into latest_check, check_origin, required_run, selected_run_pin and required_check_state.
+// verus-boundary e01f98f3635ffa191d66bb1236dd133129f6512f35dc5125ac42c44656531287 Project JSON and page caches for required_run, rerun_job, track_job, missing_workflows and selected_run_pin.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -719,13 +719,9 @@ pub(crate) fn evaluate_checks(
             if !verified_snapshot::nonempty_check_name(name) {
                 return Err("empty or ambiguous check name".into());
             }
-            if !empty_suite
-                && !required
-                    .iter()
-                    .any(|required_name| verified_snapshot::same_text(required_name, name))
-            {
+            let Some(slot) = verified_snapshot::required_slot(required, name, empty_suite) else {
                 continue;
-            }
+            };
             let suite = &node["checkSuite"];
             let run = &suite["workflowRun"];
             let app = verified_snapshot::positive_id(suite["app"]["databaseId"].as_u64());
@@ -750,7 +746,7 @@ pub(crate) fn evaluate_checks(
                     workflows.insert(workflow.ok_or("missing Actions workflow")?);
                 }
             }
-            selected.push((name, state, node, empty_suite, workflow, origin));
+            selected.push((slot, name, state, node, empty_suite, workflow, origin));
         }
     }
     for (&suite, (_, ids)) in &suites {
@@ -780,7 +776,7 @@ pub(crate) fn evaluate_checks(
     let mut attempts = BTreeMap::new();
     let mut unresolved = BTreeSet::new();
     let mut target_jobs = BTreeMap::new();
-    for (name, state, node, empty, workflow, origin) in selected {
+    for (slot, name, state, node, empty, workflow, origin) in selected {
         let suite = &node["checkSuite"];
         if let verified_snapshot::Origin::PullRequest = origin {
             let run = &suite["workflowRun"];
@@ -795,17 +791,7 @@ pub(crate) fn evaluate_checks(
             else {
                 continue;
             };
-            // A different workflow's success cannot fill a gap in this one's latest run.
-            let visible = target_jobs.entry((name, workflow)).or_insert(false);
-            match selection {
-                LatestCheck::Superseded => continue,
-                LatestCheck::Unresolved if !empty => {
-                    unresolved.insert(name);
-                    continue;
-                }
-                LatestCheck::Current | LatestCheck::Unresolved => {}
-            }
-            if attempt > 1 && !empty {
+            let found = if verified_snapshot::needs_attempt_job(&selection, empty, attempt) {
                 let key = (id, attempt);
                 let jobs = match attempts.entry(key) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -825,18 +811,28 @@ pub(crate) fn evaluate_checks(
                     }
                 };
                 let check = node["databaseId"].as_u64().ok_or("missing check ID")?;
-                let Some(job) = jobs.get(&check) else {
-                    unresolved.insert(name);
-                    continue;
-                };
-                if job["name"] != name
-                    || job["status"] != "completed"
-                    || !field(job, "/conclusion")?.eq_ignore_ascii_case(state)
-                {
-                    return Err("Actions job conclusion mismatch".into());
-                }
+                let row = jobs.get(&check).map(|job| {
+                    (
+                        job["name"].as_str(),
+                        job["status"].as_str(),
+                        job["conclusion"].as_str(),
+                    )
+                });
+                verified_snapshot::rerun_job(name, state, row)?
+            } else {
+                false
+            };
+            if !verified_snapshot::track_job(
+                &mut target_jobs,
+                &mut unresolved,
+                (slot, workflow),
+                selection,
+                empty,
+                attempt,
+                found,
+            ) {
+                continue;
             }
-            *visible = !empty;
         }
         if empty {
             empty_names.insert(name);
@@ -860,15 +856,11 @@ pub(crate) fn evaluate_checks(
             *first_workflow = workflow;
         }
     }
-    for ((name, _), visible) in target_jobs {
-        if !visible {
-            unresolved.insert(name);
-        }
-    }
+    verified_snapshot::missing_workflows(&target_jobs, &mut unresolved);
     result.empty_latest = !empty_names.is_empty();
     let mut states = Vec::with_capacity(required.len());
-    for name in required {
-        let waiting = unresolved.contains(name.as_str());
+    for (slot, name) in required.iter().enumerate() {
+        let waiting = unresolved.contains(&slot);
         let state = verified_snapshot::required_check_state(
             current.get(name.as_str()).copied(),
             result.empty_latest || waiting,
