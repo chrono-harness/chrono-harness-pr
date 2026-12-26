@@ -26,17 +26,98 @@ pub fn judge_result(code: i32, consumes_json: bool) -> (parse: Option<bool>)
     ensures parse == (if code == 0 { Some(consumes_json) } else { None }),
 { if code != 0 { None } else { Some(consumes_json) } }
 
-/// The original Python caller parsed JSON only when it consumed a judge's result.
-pub fn read_judge_output(command: &str, kind: &str) -> (parse: bool)
-    ensures parse == !(command@ == "template-run-v1"@ || command@ == "template-release-v1"@
+pub open spec fn consumes_output(command: &str, kind: &str) -> bool {
+    !(command@ == "template-run-v1"@ || command@ == "template-release-v1"@
         || command@ == "template-acceptance-v1"@
         || (command@ == "template-promotion-v1"@ && (kind@ == "contains"@ || kind@ == "adopted"@))
-        || (command@ == "template-publication-v1"@ && (kind@ == "ref"@ || kind@ == "checksums"@))),
+        || (command@ == "template-publication-v1"@ && (kind@ == "ref"@ || kind@ == "checksums"@)))
+}
+/// The original Python caller parsed JSON only when it consumed a judge's result.
+pub fn read_judge_output(command: &str, kind: &str) -> (parse: bool)
+    ensures parse == consumes_output(command, kind),
 {
     !(equal(command,"template-run-v1") || equal(command,"template-release-v1")
         || equal(command,"template-acceptance-v1")
         || (equal(command,"template-promotion-v1") && (equal(kind,"contains") || equal(kind,"adopted")))
         || (equal(command,"template-publication-v1") && (equal(kind,"ref") || equal(kind,"checksums"))))
+}
+
+/// Apply the subprocess contract to the original request. A Python exception
+/// carries its traceback site separately from an ordinary judge rejection.
+pub(super) fn invoke_judge<'a, I, C, T, E, S, R, D, F>(
+    command: &'a str, kind: &str, input: I, null: T,
+    spawn: S, stderr: R, decode: D, fallback: F,
+) -> (out: Result<Result<T, String>, (E, Option<&'static str>)>)
+    where S: FnOnce(&'static str, &'a str, I) -> Result<(C, i32), E>,
+          R: FnOnce(C) -> Result<String, E>,
+          D: FnOnce(C) -> Result<Result<T, String>, E>,
+          F: FnOnce(&'a str, i32) -> String,
+    requires spawn.requires(("chrono-host-release", command, input)),
+        forall|child: C| stderr.requires((child,)),
+        forall|child: C| decode.requires((child,)),
+        forall|code: i32| fallback.requires((command, code)),
+    ensures exists|start: Result<(C, i32), E>|
+        #[trigger] spawn.ensures(("chrono-host-release", command, input), start)
+        && match start {
+            Err(e) => out == Err::<Result<T, String>, _>((e, Some("judge.spawn"))),
+            Ok((child, code)) => if code != 0 {
+                exists|reason: Result<String, E>| #[trigger] stderr.ensures((child,), reason)
+                    && match reason {
+                        Err(e) => out == Err::<Result<T, String>, _>((e, Some("judge.spawn"))),
+                        Ok(text) => out matches Ok(Err(msg)) && (if text@.len() == 0 {
+                            fallback.ensures((command, code), msg)
+                        } else { msg == text }),
+                    }
+            } else if !consumes_output(command, kind) {
+                out == Ok::<_, (E, Option<&'static str>)>(Ok::<T, String>(null))
+            } else {
+                exists|data: Result<Result<T, String>, E>| #[trigger] decode.ensures((child,), data)
+                    && match data {
+                        Ok(reply) => out == Ok::<_, (E, Option<&'static str>)>(reply),
+                        Err(e) => out == Err::<Result<T, String>, _>((e,
+                            if command@ == "template-promotion-v1"@ && kind@ == "event"@ {
+                                Some("route.output")
+                            } else { None })),
+                    }
+            },
+        },
+{
+    let read = read_judge_output(command, kind);
+    let started = spawn("chrono-host-release", command, input);
+    assert(spawn.ensures(("chrono-host-release", command, input), started));
+    let (child, code) = match started {
+        Err(e) => return Err((e, Some("judge.spawn"))),
+        Ok(pair) => pair,
+    };
+    match judge_result(code, read) {
+        None => {
+            let reason = stderr(child);
+            assert(stderr.ensures((child,), reason));
+            let text = match reason {
+                Err(e) => return Err((e, Some("judge.spawn"))),
+                Ok(s) => s,
+            };
+            if text.is_empty() {
+                Ok(Err(fallback(command, code)))
+            } else {
+                Ok(Err(text))
+            }
+        },
+        Some(false) => Ok(Ok(null)),
+        Some(true) => {
+            let data = decode(child);
+            assert(decode.ensures((child,), data));
+            match data {
+                Ok(reply) => Ok(reply),
+                Err(e) => {
+                    let site = if equal(command, "template-promotion-v1") && equal(kind, "event") {
+                        Some("route.output")
+                    } else { None };
+                    Err((e, site))
+                },
+            }
+        },
+    }
 }
 
 /// A mismatched call consumes the same first fixture as a successful call.

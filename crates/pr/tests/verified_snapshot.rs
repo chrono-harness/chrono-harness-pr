@@ -235,6 +235,9 @@ mod preview_calls {
     pub(super) trait PlanJudge {
         fn promotion(&mut self, request: Value) -> Result<Value, String>;
         fn run(&mut self, request: Value) -> Result<(), String>;
+        fn other(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            panic!("unexpected preview call")
+        }
     }
 
     #[derive(Debug)]
@@ -362,8 +365,362 @@ mod preview_calls {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[path = "../../../.github/release/native/src"]
+mod judge_calls {
+    // Exercise the production adapter with a Rust subprocess and JSON double.
+    #[path = "external_judge.rs"]
+    mod external_judge;
+    use super::{PlanJudge, release_command_policy as policy};
+    use external_judge::ExternalJudge;
+    mod prelude {
+        pub(super) use super::{PyErr, PyResult, Python};
+    }
+    use serde_json::Value;
+    use serde_json::json;
+    use std::cell::{Cell, RefCell};
+
+    pub(super) trait PublishJudge {
+        fn judge(&mut self, command: &str, request: Value) -> Result<Value, String>;
+    }
+
+    pub(super) type PyErr = &'static str;
+    pub(super) type PyResult<T> = Result<T, PyErr>;
+
+    struct Call {
+        command: &'static str,
+        input: Value,
+        code: PyResult<i32>,
+        stdout: Option<&'static str>,
+        stderr: Option<&'static str>,
+        invoked: Cell<bool>,
+        read: Cell<Option<&'static str>>,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Python<'a>(&'a Call);
+
+    pub(super) struct PyDict(RefCell<Value>);
+
+    impl PyDict {
+        pub(super) fn new(_: Python<'_>) -> Self {
+            Self(RefCell::new(json!({})))
+        }
+
+        pub(super) fn set_item(&self, key: &str, value: impl Into<Value>) -> PyResult<()> {
+            self.0.borrow_mut()[key] = value.into();
+            Ok(())
+        }
+    }
+
+    pub(super) struct Module<'a>(&'a Call, &'static str);
+    pub(super) struct Child<'a>(&'a Call);
+    pub(super) struct Text(String);
+
+    impl From<Text> for Value {
+        fn from(text: Text) -> Self {
+            Self::String(text.0)
+        }
+    }
+
+    impl Text {
+        pub(super) fn call_method0(&self, method: &str) -> PyResult<Self> {
+            assert_eq!(method, "strip");
+            Ok(Self(self.0.trim().to_owned()))
+        }
+        pub(super) fn extract<T: std::str::FromStr>(&self) -> PyResult<T> {
+            self.0.parse().map_err(|_| "extract")
+        }
+    }
+
+    impl<'a> Python<'a> {
+        pub(super) fn import(self, name: &'static str) -> PyResult<Module<'a>> {
+            assert!(matches!(name, "json" | "subprocess"));
+            Ok(Module(self.0, name))
+        }
+    }
+
+    impl<'a> Module<'a> {
+        pub(super) fn call_method1(
+            &self,
+            method: &str,
+            (arg,): (impl ToString,),
+        ) -> PyResult<Text> {
+            assert_eq!(self.1, "json");
+            let text = arg.to_string();
+            match method {
+                "loads" if text == "broken" => Err("bad json"),
+                "loads" | "dumps" => Ok(Text(text)),
+                _ => panic!("unexpected {method}"),
+            }
+        }
+
+        pub(super) fn call_method(
+            &self,
+            method: &str,
+            (argv,): (Vec<&str>,),
+            options: Option<&PyDict>,
+        ) -> PyResult<Child<'a>> {
+            assert_eq!((self.1, method), ("subprocess", "run"));
+            assert!(!self.0.invoked.replace(true));
+            assert_eq!(argv, ["chrono-host-release", self.0.command]);
+            assert_eq!(
+                *options.unwrap().0.borrow(),
+                json!({"input":self.0.input.to_string(), "text":true, "capture_output":true})
+            );
+            self.0.code?;
+            Ok(Child(self.0))
+        }
+    }
+
+    impl Child<'_> {
+        pub(super) fn getattr(&self, key: &'static str) -> PyResult<Text> {
+            if key == "returncode" {
+                return Ok(Text(self.0.code?.to_string()));
+            }
+            assert!(self.0.read.replace(Some(key)).is_none());
+            let stream = match key {
+                "stderr" => self.0.stderr,
+                "stdout" => self.0.stdout,
+                _ => panic!("unexpected {key}"),
+            };
+            Ok(Text(stream.ok_or("stream")?.to_owned()))
+        }
+    }
+
+    impl std::fmt::Display for Text {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    fn call(
+        command: &'static str,
+        input: Value,
+        code: PyResult<i32>,
+        stdout: Option<&'static str>,
+        stderr: Option<&'static str>,
+    ) -> Call {
+        Call {
+            command,
+            input,
+            code,
+            stdout,
+            stderr,
+            invoked: Cell::new(false),
+            read: Cell::new(None),
+        }
+    }
+
+    impl Call {
+        fn adapter(&self) -> ExternalJudge<'_> {
+            ExternalJudge {
+                py: Python(self),
+                caught: None,
+            }
+        }
+        fn check(&self, expected: Option<&str>) {
+            assert!(self.invoked.get());
+            assert_eq!(self.read.get(), expected);
+        }
+    }
+
+    #[test]
+    fn event_output_is_not_a_spawn_error() {
+        let event = json!({"kind":"event","repository":"one/二"});
+        for (input, site) in [
+            (event.clone(), Some("route.output")),
+            (json!({"kind":"tag"}), None),
+        ] {
+            let c = call(
+                "template-promotion-v1",
+                input.clone(),
+                Ok(0),
+                Some("broken"),
+                None,
+            );
+            let mut judge = c.adapter();
+            assert_eq!(judge.promotion(input), Err("bad json".into()));
+            assert_eq!(judge.caught, Some(("bad json", site)));
+            c.check(Some("stdout"));
+        }
+        let c = call(
+            "template-promotion-v1",
+            event.clone(),
+            Err("spawn"),
+            None,
+            None,
+        );
+        let mut judge = c.adapter();
+        assert_eq!(judge.promotion(event), Err("spawn".into()));
+        assert_eq!(judge.caught, Some(("spawn", Some("judge.spawn"))));
+        c.check(None);
+    }
+
+    #[test]
+    fn judge_failure_prefers_stderr_and_preserves_the_exit() {
+        let run = json!({"run":{"head_sha":"sha"}});
+        for (code, stderr, message) in [
+            (42, "  rejected 二\n", "rejected 二"),
+            (-9, " \n", "template-run-v1 exited -9"),
+        ] {
+            let c = call(
+                "template-run-v1",
+                run.clone(),
+                Ok(code),
+                Some("broken"),
+                Some(stderr),
+            );
+            let mut judge = c.adapter();
+            assert_eq!(judge.run(run.clone()), Err(message.into()));
+            assert_eq!(judge.caught, None);
+            c.check(Some("stderr"));
+        }
+        let event = json!({"kind":"event"});
+        let c = call(
+            "template-promotion-v1",
+            event.clone(),
+            Ok(2),
+            Some("broken"),
+            Some("first"),
+        );
+        let mut judge = c.adapter();
+        judge.caught = Some(("earlier", None));
+        assert_eq!(judge.promotion(event), Err("first".into()));
+        assert_eq!(judge.caught, Some(("earlier", None)));
+        c.check(Some("stderr"));
+        let c = call(
+            "template-publication-v1",
+            json!({"kind":"draft"}),
+            Ok(3),
+            None,
+            None,
+        );
+        let mut judge = c.adapter();
+        assert_eq!(
+            judge.judge(c.command, c.input.clone()),
+            Err("stream".into())
+        );
+        assert_eq!(judge.caught, Some(("stream", Some("judge.spawn"))));
+        c.check(Some("stderr"));
+    }
+
+    #[test]
+    fn judges_keep_the_request_and_read_only_consumed_results() {
+        let c = call("template-run-v1", json!({"run":15}), Ok(0), None, None);
+        assert_eq!(c.adapter().run(c.input.clone()), Ok(()));
+        c.check(None);
+        for (command, kind, output, expected) in [
+            ("template-promotion-v1", "contains", None, Value::Null),
+            ("template-promotion-v1", "adopted", None, Value::Null),
+            (
+                "template-promotion-v1",
+                "event",
+                Some("\"dev\""),
+                json!("dev"),
+            ),
+            (
+                "template-promotion-v1",
+                "version-policy",
+                Some("false"),
+                json!(false),
+            ),
+            ("template-publication-v1", "ref", None, Value::Null),
+            ("template-publication-v1", "checksums", None, Value::Null),
+            ("template-publication-v1", "draft", Some("[2]"), json!([2])),
+            (
+                "template-binary-origins-v1",
+                "ref",
+                Some("null"),
+                Value::Null,
+            ),
+            ("template-release-v1", "", None, Value::Null),
+            ("template-acceptance-v1", "", None, Value::Null),
+            ("template-next-version-v1", "contains", Some("3"), json!(3)),
+        ] {
+            let input = json!({"kind":kind,"data":"a\u{0}二"});
+            let c = call(command, input.clone(), Ok(0), output, None);
+            let mut judge = c.adapter();
+            let result = match command {
+                "template-promotion-v1" => judge.promotion(input),
+                "template-publication-v1" | "template-binary-origins-v1" => {
+                    judge.judge(command, input)
+                }
+                _ => judge.other(command, input),
+            };
+            assert_eq!(result, Ok(expected));
+            assert_eq!(judge.caught, None);
+            c.check(output.map(|_| "stdout"));
+        }
+        let c = call(
+            "template-latest-stable-v1",
+            json!([]),
+            Ok(0),
+            Some("broken"),
+            None,
+        );
+        let mut judge = c.adapter();
+        assert_eq!(judge.other(c.command, json!([])), Err("bad json".into()));
+        assert_eq!(judge.caught, Some(("bad json", None)));
+        c.check(Some("stdout"));
+        // Python can round-trip NaN. Rejection by serde is an ordinary error.
+        let c = call(
+            "template-publication-v1",
+            json!({"kind":"draft"}),
+            Ok(0),
+            Some("NaN"),
+            None,
+        );
+        let mut judge = c.adapter();
+        assert_eq!(
+            judge.judge(c.command, c.input.clone()),
+            Err(serde_json::from_str::<Value>("NaN")
+                .unwrap_err()
+                .to_string())
+        );
+        assert_eq!(judge.caught, None);
+        c.check(Some("stdout"));
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
+
+fn judge_exit_precedes_json_and_binds_request() {
+    use release_command_policy::invoke_judge;
+    let result = invoke_judge("template-promotion-v1", "event", 13u8, 0u8,
+        |tool: &'static str, name: &str, request: u8| -> (r: Result<(u8, i32), u8>)
+            ensures tool@ == "chrono-host-release"@ && name@ == "template-promotion-v1"@
+                ==> r == Ok::<(u8,i32),u8>((request, -7i32))
+        { Ok((request, -7)) },
+        |child: u8| -> (r: Result<String, u8>)
+            ensures r == Err::<String,u8>(child)
+        { Err(child) },
+        |_: u8| { Ok(Ok(8u8)) },
+        |_: &str, _: i32| { "fallback".to_string() });
+    assert(result == Err::<Result<u8, String>, _>((13u8, Some("judge.spawn"))));
+}
+
+fn judge_output_site_and_ignored_bytes() {
+    use release_command_policy::invoke_judge;
+    let event = invoke_judge("template-promotion-v1", "event", (), 0u8,
+        |_: &str, _: &str, _: ()| -> (r: Result<(u8, i32), u8>)
+            ensures r == Ok::<(u8,i32),u8>((15u8, 0i32))
+        { Ok((15u8, 0i32)) },
+        |_: u8| { Err(6u8) },
+        |child: u8| -> (r: Result<Result<u8, String>, u8>)
+            ensures r == Err::<Result<u8, String>, u8>(child)
+        { Err(child) },
+        |_: &str, _: i32| { "fallback".to_string() });
+    assert(event == Err::<Result<u8, String>, _>((15u8, Some("route.output"))));
+    let ignored = invoke_judge("template-publication-v1", "ref", (), 12u8,
+        |_: &str, _: &str, _: ()| -> (r: Result<(u8, i32), u8>)
+            ensures r == Ok::<(u8,i32),u8>((15u8, 0i32))
+        { Ok((15u8, 0i32)) },
+        |_: u8| { Err(6u8) }, |_: u8| { Err(7u8) },
+        |_: &str, _: i32| { "fallback".to_string() });
+    assert(ignored == Ok::<_,(u8, Option<&'static str>)>(Ok::<u8,String>(12u8)));
+}
 
 fn preview_queue_and_command_examples() {
     use release_command_policy::{take_next, preview_command, judge_reply, run_reply};
