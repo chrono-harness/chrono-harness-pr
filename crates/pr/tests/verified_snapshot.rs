@@ -524,6 +524,87 @@ fn only_valid_unique_runs_reach_the_suite(target: bool, sequence: u64) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn action_page_bounds_and_total_drift() {
+    let empty = policy::run_page(Some(0), None, 0, 0);
+    let full = policy::run_page(Some(1000), None, 0, 100);
+    let end = policy::run_page(Some(1000), Some(1000), 900, 100);
+    let over = policy::run_page(Some(1001), None, 0, 100);
+    let changed = policy::run_page(Some(202), Some(201), 100, 100);
+    assert(empty == Ok::<bool, &str>(false));
+    assert(full == Ok::<bool, &str>(true));
+    assert(end == Ok::<bool, &str>(false));
+    assert(over == Err::<bool, &str>("incomplete Actions runs"));
+    assert(changed == Err::<bool, &str>("incomplete Actions runs"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn indexed_actions_bind_each_row_and_preserve_the_first_bad_id() {
+    let id = |row: &(u64, u64)| -> (n: Option<u64>) ensures n == Some(row.0), { Some(row.0) };
+    let mut prior = std::collections::BTreeMap::new();
+    prior.insert(7u64, (7u64, 31u64));
+    let mut rows = Vec::new();
+    rows.push((8u64, 42u64));
+    rows.push((7u64, 99u64));
+    rows.push((0u64, 17u64));
+    let duplicate = policy::index_action_rows(prior, rows, id);
+    let mut bad = Vec::new();
+    bad.push((0u64, 11u64));
+    let zero = policy::index_action_rows(std::collections::BTreeMap::new(), bad, id);
+    proof {
+        reveal_with_fuel(policy::indexed_rows, 3);
+        assert(duplicate matches Err(e) && e@ == "duplicate Actions ID"@);
+        assert(zero matches Err(e) && e@ == "invalid Actions ID"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn listing_preserves_transport_errors_and_checks_the_envelope_before_ids() {
+    let id = |row: &u64| -> (n: Option<u64>) ensures n == Some(*row), { Some(*row) };
+    let read = |mode: u8, page: usize| -> (reply: policy::ActionPage<u8, u64>)
+        ensures
+            page == 1 ==> match mode {
+                0 => reply matches Err(e) && e@ == "denied"@,
+                1 => reply == Ok::<_, String>((mode, None, None)),
+                _ => reply matches Ok((_, count, Some(rows))) && rows@ == seq![0u64]
+                    && count == Some(2u64),
+            },
+        {
+            if mode == 0 { Err("denied".to_string()) }
+            else if mode == 1 { Ok((mode, None, None)) }
+            else {
+                let mut bad = Vec::new();
+                bad.push(0u64);
+                Ok((mode, Some(2), Some(bad)))
+            }
+        };
+    let denied = policy::collect_actions(0u8, read, id);
+    let missing = policy::collect_actions(1u8, read, id);
+    let truncated = policy::collect_actions(2u8, read, id);
+    assert(denied matches Err(e) && e@ == "denied"@);
+    assert(missing matches Err(e) && e@ == "missing Actions list"@);
+    assert(truncated matches Err(e) && e@ == "incomplete Actions runs"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_complete_action_page_returns_the_original_rows_by_id() {
+    let id = |row: &(u64, u64)| -> (n: Option<u64>) ensures n == Some(row.0), { Some(row.0) };
+    let read = |_: (), page: usize| -> (reply: policy::ActionPage<(), (u64, u64)>)
+        ensures page == 1 ==> (reply matches Ok((_, Some(2), Some(rows)))
+            && rows@ =~= seq![(9u64, 17u64), (4u64, 23u64)]),
+        {
+            let mut rows = Vec::new();
+            rows.push((9u64, 17u64));
+            rows.push((4u64, 23u64));
+            Ok(((), Some(2), Some(rows)))
+        };
+    let result = policy::collect_actions((), read, id);
+    proof {
+        reveal_with_fuel(policy::indexed_rows, 3);
+        assert(result matches Ok(m) && m@ == Map::empty().insert(9u64,(9u64, 17u64)).insert(4u64,(4u64, 23u64)));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn only_selected_positive_workflows_can_change_the_accumulator() {
     let mut selected = std::collections::BTreeSet::new();
     selected.insert(7u64);

@@ -2692,6 +2692,95 @@ mod pr_event {
     }
 
     #[test]
+    fn actions_id_errors_precede_workflow_selection_in_response_order() {
+        let other = |id| json!({"id":id,"workflow_id":88});
+        for (rows, expected) in [
+            (vec![run(42, 500), other(0)], "invalid Actions ID"),
+            (vec![other(1), other(1), other(0)], "duplicate Actions ID"),
+            (vec![other(1), json!({}), other(1)], "invalid Actions ID"),
+        ] {
+            let host = Host::new(vec![api(observation(true)), runs(rows)]);
+            let (code, result) = host.status();
+            assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], expected);
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
+    fn actions_pages_keep_the_first_total_and_stop_at_the_first_error() {
+        let page = |number: u64, total: u64, rows: Vec<Value>| {
+            let mut reply = runs(vec![]);
+            reply["prefix"][1] = json!(format!(
+                "repos/example/host/actions/runs?head_sha={HEAD}&event=pull_request&per_page=100&page={number}"
+            ));
+            reply["stdout"] = json!(json!({"total_count":total,"workflow_runs":rows}).to_string());
+            reply
+        };
+        let rows = |start: u64| {
+            (start..start + 100)
+                .map(|id| json!({"id":id,"workflow_id":88}))
+                .collect()
+        };
+        let first = page(1, 201, rows(1));
+        let second = page(2, 201, rows(101));
+        let last = page(3, 201, vec![run(42, 500)]);
+        let host = Host::new(vec![api(observation(true)), first.clone(), second, last]);
+        let (code, result) = host.status();
+        assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
+        assert_eq!(host.calls().len(), 4);
+
+        // Both totals would independently allow a second page of 100 rows.
+        let mut missing = page(2, 0, vec![]);
+        missing["stdout"] = json!("{}");
+        for (reply, expected) in [
+            (page(2, 202, rows(101)), "incomplete Actions runs"),
+            (page(2, 201, vec![json!({})]), "incomplete Actions runs"),
+            (page(2, 201, rows(100)), "duplicate Actions ID"),
+            (missing, "missing Actions list"),
+        ] {
+            let host = Host::new(vec![api(observation(true)), first.clone(), reply]);
+            let (code, result) = host.status();
+            assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], expected);
+            assert_eq!(host.calls().len(), 3);
+        }
+    }
+
+    #[test]
+    fn failed_attempt_page_keeps_the_original_receipt_and_stops() {
+        let mut raw = observation(false);
+        raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+            json!(2);
+        let mut current = run(42, 500);
+        current["run_attempt"] = json!(2);
+        let mut first = jobs(2, 100);
+        let rows: Vec<_> = (1..=100).map(|id| json!({"id":id})).collect();
+        first["stdout"] = json!(json!({"total_count":101,"jobs":rows}).to_string());
+        let mut denied = jobs(2, 101);
+        denied["prefix"][1] =
+            json!("repos/example/host/actions/runs/500/attempts/2/jobs?per_page=100&page=2");
+        denied["exit"] = json!(1);
+        denied["stderr"] = json!("HTTP 403: Forbidden");
+        let host = Host::new(vec![api(raw), runs(vec![current]), first, denied]);
+        let (code, result) = host.status();
+        assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("read Actions attempt jobs")
+        );
+        assert_eq!(host.calls().len(), 4);
+        let receipt = &result["receipts"][3];
+        assert_eq!(receipt["exit_code"], 1);
+        assert_eq!(
+            receipt["stderr_bytes"],
+            json!(b"HTTP 403: Forbidden".as_slice())
+        );
+    }
+
+    #[test]
     fn shared_actions_pages_are_complete_and_deduplicated() {
         let mut first = runs(vec![]);
         let rows: Vec<_> = (1..=100)
