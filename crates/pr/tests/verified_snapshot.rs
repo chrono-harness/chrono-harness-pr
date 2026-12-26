@@ -1978,6 +1978,56 @@ mod publication;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn plain_queue_requires_coverage_before_submitting_the_pin() {
+    let send = |s: u8, pin: u64| -> (r: (u8, Result<(), u8>))
+        requires s == 2, pin == 42,
+        ensures r == (3u8, Err::<(), u8>(9u8)),
+    { (3u8, Err(9u8)) };
+    let skipped = policy::queue_on_open(1u8, 42u64, true,
+        |s: u8| -> (r: (u8, Result<bool, u8>)) requires s == 2, { (s, Ok(true)) }, send);
+    assert(skipped == (1u8, Ok::<bool, u8>(false)));
+    let failed = policy::queue_on_open(1u8, 42u64, false,
+        |s: u8| -> (r: (u8, Result<bool, u8>))
+            ensures r == (2u8, Err::<bool, u8>(7u8)), { (2u8, Err(7u8)) }, send);
+    assert(failed == (2u8, Err::<bool, u8>(7u8)));
+    let missing = policy::queue_on_open(1u8, 42u64, false,
+        |s: u8| -> (r: (u8, Result<bool, u8>))
+            ensures r == (2u8, Ok::<bool, u8>(false)), { (2u8, Ok(false)) }, send);
+    assert(missing == (2u8, Ok::<bool, u8>(false)));
+    let covered = |s: u8| -> (r: (u8, Result<bool, u8>))
+        requires s == 1,
+        ensures r == (2u8, Ok::<bool, u8>(true)),
+    { (2u8, Ok(true)) };
+    let rejected = policy::queue_on_open(1u8, 42u64, false, covered, send);
+    assert(rejected == (3u8, Err::<bool, u8>(9u8)));
+    let accepted = policy::queue_on_open(1u8, 42u64, false, covered,
+        |s: u8, pin: u64| -> (r: (u8, Result<(), u8>))
+            requires s == 2, pin == 42,
+            ensures r == (3u8, Ok::<(), u8>(())), { (3u8, Ok(())) });
+    assert(accepted == (3u8, Ok::<bool, u8>(true)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn protected_queue_preserves_both_holds_and_the_request_error(empty: bool, deferred: bool) {
+    proof {
+        reveal_strlit("CONFLICTING");
+        reveal_strlit("MERGEABLE");
+        assert("MERGEABLE"@.len() == 9);
+        assert("CONFLICTING"@.len() == 11);
+    }
+    let result = policy::queue_on_watch(1u8, 42u64, true, false, false, empty, deferred,
+        "OPEN", "MERGEABLE", policy::AutoMerge::Queue,
+        |s: u8, pin: u64| -> (r: (u8, Result<(), u8>))
+            requires s == 1, pin == 42, !empty, !deferred,
+            ensures r == (2u8, Err::<(), u8>(9u8)), { (2u8, Err(9u8)) });
+    if empty || deferred {
+        assert(result == (1u8, Ok::<(), u8>(())));
+    } else {
+        assert(result == (2u8, Err::<(), u8>(9u8)));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn protected_apps_use_the_same_name_and_stop_at_the_first_error() {
     let read = |r: &(&str, bool, Option<i64>)| -> (row: (String, bool, Option<i64>))
         ensures row.0@ == r.0@, row.1 == r.1, row.2 == r.2,

@@ -2420,6 +2420,39 @@ mod pr_event {
     }
 
     #[test]
+    fn empty_latest_on_a_shared_head_still_defers_the_protected_request() {
+        let mut value = observation(true);
+        value["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+        value.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["checkRuns"] =
+            empty_latest().pointer(CONTEXT_NODES).unwrap()[0]["checkSuite"]["checkRuns"].clone();
+        let snapshot = api(value);
+        let target = runs(vec![run(42, 500)]);
+        let host = Host::new(vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            snapshot.clone(),
+            target.clone(),
+            policy(15368),
+            snapshot,
+            target,
+            // A premature request would succeed. The timeout alone cannot detect it.
+            auto_merge_queue_reply(),
+        ]);
+        let mut args = open_args();
+        args.extend(["--watch-receipt", "--auto-merge"]);
+        let (exit, line) = host.receipt(&args, b"");
+        assert_eq!(exit, 124, "{line}");
+        assert!(
+            line.contains("outcome=timeout pending=0 missing=1"),
+            "{line}"
+        );
+        let calls = host.calls();
+        assert!(!calls.iter().any(is_auto_merge_call), "{calls:?}");
+        assert_eq!(calls.len(), 7);
+        assert_deadline(&host, &[], 7);
+    }
+
+    #[test]
     fn missing_shared_job_defers_plain_open_before_queueing() {
         for no_rollup in [true, false] {
             let mut value = observation(true);
@@ -3946,6 +3979,48 @@ fn auto_merge_queue_reply() -> Value {
     api(json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":{
         "id":"PR_example","headRefOid":HEAD,"autoMergeRequest":{"enabledAt":"2026-12-12T00:00:00Z"}
     }}}}))
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn watched_queue_preserves_the_first_wrong_head_receipt() {
+    let mut value = pending();
+    value["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+    let mut reply = auto_merge_queue_reply();
+    let mut body: Value = serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
+    body["data"]["enablePullRequestAutoMerge"]["pullRequest"]["headRefOid"] = json!(OTHER);
+    reply["stdout"] = json!(body.to_string());
+    let host = Host::for_wait(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(value.clone()),
+        branch_protection(&["chrono / collection"]),
+        api(value),
+        reply,
+        auto_merge_queue_reply(),
+    ]);
+    let mut args = open_args();
+    args.extend(["--watch-receipt", "--auto-merge"]);
+    let output = host.wait_output(&args, b"");
+    assert_eq!(output.status.code(), Some(69));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "42\nPR_WATCH_RESULT pr=42 outcome=query-unavailable step=snapshot attempts=1 head_sha={HEAD}\n"
+        )
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "watch unavailable: auto-merge queue receipt does not match requested PR and head\n"
+    );
+    let calls = host.calls();
+    assert_eq!(calls.len(), 6);
+    assert!(!calls[..5].iter().any(is_auto_merge_call));
+    assert!(is_auto_merge_call(&calls[5]));
+    assert_eq!(calls[5]["args"][5], "pr=PR_example");
+    assert_eq!(calls[5]["args"][7], format!("head={HEAD}"));
+    assert_eq!(calls[5]["stdin"], "");
+    assert!(host.waits().is_empty());
 }
 
 #[cfg(not(verus_keep_ghost))]
