@@ -524,6 +524,44 @@ fn only_valid_unique_runs_reach_the_suite(target: bool, sequence: u64) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn foreign_numbers_are_reserved_but_do_not_displace_target_runs() {
+    let (mut events, mut seen) = policy::start_actions();
+    let high = || -> (r: Result<u64,&'static str>) ensures r == Ok(900u64), { Ok(900) };
+    let low = || -> (r: Result<u64,&'static str>) ensures r == Ok(500u64), { Ok(500) };
+    let identity = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((200u64,1u64)),
+        { Ok((200,1)) };
+    let foreign = policy::record_action(&mut events, &mut seen, 499, 7, false, Ok("passed"), high, identity);
+    assert(foreign.is_ok() && !events.runs@[499u64].target && events.latest@.is_empty());
+    let current = policy::record_action(&mut events, &mut seen, 500, 7, true, Ok("pending"), low, identity);
+    assert(current.is_ok() && events.latest@[7u64] == 500 && !events.runs@[500u64].completed);
+    let other = policy::record_action(&mut events, &mut seen, 501, 8, true, Ok("passed"), high, identity);
+    assert(other.is_ok() && events.latest@[8u64] == 900 && events.latest@[7u64] == 500);
+    let missing = || -> (r: Result<(u64,u64),&'static str>) ensures r == Err("missing attempt"),
+        { Err("missing attempt") };
+    let duplicate = policy::record_action(&mut events, &mut seen, 502, 7, true, Ok("passed"), high, missing);
+    assert(duplicate == Err::<(),&str>("duplicate Actions run number"));
+    assert(!events.runs@.contains_key(502u64) && events.latest@[7u64] == 500);
+}
+
+#[cfg(verus_keep_ghost)]
+fn rejected_actions_publish_nothing_and_later_runs_cannot_lower_the_maximum() {
+    let (mut events, mut seen) = policy::start_actions();
+    let high = || -> (r: Result<u64,&'static str>) ensures r == Ok(9u64), { Ok(9) };
+    let low = || -> (r: Result<u64,&'static str>) ensures r == Ok(8u64), { Ok(8) };
+    let identity = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((20u64,2u64)),
+        { Ok((20,2)) };
+    let missing = || -> (r: Result<(u64,u64),&'static str>) ensures r == Err("missing suite"),
+        { Err("missing suite") };
+    let absent = policy::record_action(&mut events, &mut seen, 1, 7, true, Ok("passed"), high, missing);
+    assert(absent == Err::<(),&str>("missing suite") && seen@.is_empty() && events.runs@.is_empty());
+    let first = policy::record_action(&mut events, &mut seen, 2, 7, true, Ok("passed"), high, identity);
+    let older = policy::record_action(&mut events, &mut seen, 3, 7, true, Ok("passed"), low, identity);
+    assert(first.is_ok() && older.is_ok() && events.latest@[7u64] == 9);
+    let bad = policy::record_action(&mut events, &mut seen, 4, 7, true, Err("bad status"), high, missing);
+    assert(bad == Err::<(),&str>("bad status") && !events.runs@.contains_key(4u64));
+}
+
+#[cfg(verus_keep_ghost)]
 fn pending_shared_pr_defers_merge_and_terminal_results_skip_extra_runs(
     shared: bool, foreign: bool, listed: bool, requested: bool,
 ) {

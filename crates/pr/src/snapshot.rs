@@ -1,5 +1,7 @@
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_snapshot::{self, CheckClass, CheckContext, CheckRunState, LatestCheck};
+use crate::verified_snapshot::{
+    self, CheckClass, CheckContext, CheckRunState, Events, LatestCheck,
+};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -264,13 +266,6 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Default)]
-struct Events {
-    runs: BTreeMap<u64, verified_snapshot::ActionEvent>,
-    latest: BTreeMap<u64, u64>,
-}
-
-#[cfg(not(verus_keep_ghost))]
 // verus-boundary c522cad3bc6922faac7c2daf0a4274689935d3e69ea20f458212eb8761df822b Decode reusable workflow pins and project repository-local merge refs into event_ref.
 fn merge_evidence<'a>(run: &'a Value, repo: &str) -> Result<Option<(u64, &'a str)>, String> {
     let mut evidence = None;
@@ -415,7 +410,7 @@ fn run_target(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 07048f8aa1f8a3747ef422e9e7fe4a62ba306695fe6f801e4c0e64cfef62d5f1 Project selected JSON rows and BTreeSet insertion into action_event. Index accepted runs and their per-workflow maxima.
+// verus-boundary 56c0cd37fb40764047d962c816688535d50576fe81c6bbe27abf1fbe7fc4b732 Traverse GitHub rows in run ID order and pass selected JSON fields and source observations to record_action.
 fn action_events(
     pr: &Value,
     result: &Snapshot,
@@ -427,8 +422,7 @@ fn action_events(
     let id = |row: &Value, key: &str| {
         verified_snapshot::positive_id(row[key].as_u64()).ok_or("invalid Actions run ID")
     };
-    let mut events = Events::default();
-    let mut sequences = BTreeSet::new();
+    let (mut events, mut sequences) = verified_snapshot::start_actions();
     for (&run_id, run) in runs {
         let workflow = id(run, "workflow_id")?;
         if !workflows.contains(&workflow) {
@@ -445,22 +439,16 @@ fn action_events(
             field(run, "/head_sha")?,
             &result.head,
         );
-        let event = verified_snapshot::action_event(
+        verified_snapshot::record_action(
+            &mut events,
+            &mut sequences,
+            run_id,
             workflow,
             target,
             outcome,
             || id(run, "run_number"),
-            |key| sequences.insert(key),
             || Ok((id(run, "check_suite_id")?, id(run, "run_attempt")?)),
         )?;
-        if event.target {
-            let last = verified_snapshot::next_sequence(
-                events.latest.get(&workflow).copied(),
-                event.sequence,
-            );
-            events.latest.insert(workflow, last);
-        }
-        events.runs.insert(run_id, event);
     }
     Ok(events)
 }

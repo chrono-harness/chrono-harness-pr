@@ -2,10 +2,13 @@
 #![allow(unexpected_cfgs)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -3203,6 +3206,106 @@ pub(crate) fn next_sequence(previous: Option<u64>, number: u64) -> (next: u64)
     ensures next == if previous.is_some() && previous.unwrap() > number { previous.unwrap() } else { number },
 {
     match previous { Some(n) if n > number => n, _ => number }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Default))]
+pub(crate) struct Events {
+    pub(crate) runs: BTreeMap<u64, ActionEvent>,
+    pub(crate) latest: BTreeMap<u64, u64>,
+}
+
+impl Events {
+    pub(crate) closed spec fn valid(&self) -> bool {
+        btree_map_inv(&self.runs) && btree_map_inv(&self.latest)
+    }
+}
+
+pub(crate) fn start_actions() -> (out: (Events, BTreeSet<(u64, u64)>))
+    ensures out.0.valid(), btree_set_inv(&out.1),
+        out.0.runs@ == Map::<u64,ActionEvent>::empty(),
+        out.0.latest@ == Map::<u64,u64>::empty(),
+        out.1@ == Set::<(u64,u64)>::empty(),
+{
+    (Events { runs: BTreeMap::new(), latest: BTreeMap::new() }, BTreeSet::new())
+}
+
+/// Only a target run may advance the maximum for its own workflow.
+pub open spec fn latest_after(before: Map<u64, u64>, w: u64, n: u64, target: bool)
+    -> Map<u64, u64> {
+    if !target { before }
+    else { before.insert(w, if before.contains_key(w) && before[w] > n { before[w] } else { n }) }
+}
+
+fn index_action(events: &mut Events, run: u64, event: ActionEvent)
+    requires old(events).valid(),
+    ensures final(events).valid(),
+        final(events).runs@ == old(events).runs@.insert(run, event),
+        final(events).latest@ == latest_after(old(events).latest@, event.workflow,
+            event.sequence, event.target),
+{
+    if event.target {
+        let previous = match events.latest.get(&event.workflow) {
+            Some(n) => Some(*n),
+            None => None,
+        };
+        let last = next_sequence(previous, event.sequence);
+        events.latest.insert(event.workflow, last);
+    }
+    events.runs.insert(run, event);
+}
+
+/// Check freshness at the original decision point. Publish the key and
+/// both indexes together only after the suite and attempt have succeeded.
+pub(crate) fn record_action<N, I>(
+    events: &mut Events, seen: &mut BTreeSet<(u64, u64)>, run: u64, workflow: u64,
+    target: bool, outcome: Result<&'static str, &'static str>, number: N, identity: I,
+) -> (out: Result<(), &'static str>)
+    where N: FnOnce() -> Result<u64, &'static str>,
+          I: FnOnce() -> Result<(u64, u64), &'static str>,
+    requires
+        old(events).valid(), btree_set_inv(old(seen)),
+        outcome.is_ok() ==> number.requires(()),
+        forall|n: u64| outcome.is_ok() && #[trigger] number.ensures((), Ok(n))
+            && !old(seen)@.contains((workflow, n)) ==> identity.requires(()),
+    ensures
+        final(events).valid(), btree_set_inv(final(seen)),
+        out.is_err() ==> *final(events) == *old(events) && *final(seen) == *old(seen),
+        match outcome {
+            Err(e) => out == Err::<(), &str>(e),
+            Ok(state) => exists|seq: Result<u64, &'static str>| #[trigger] number.ensures((), seq)
+                && match seq {
+                    Err(e) => out == Err::<(), &str>(e),
+                    Ok(n) => if old(seen)@.contains((workflow, n)) {
+                        out == Err::<(), &str>("duplicate Actions run number")
+                    } else {
+                        exists|ids: Result<(u64, u64), &'static str>| #[trigger] identity.ensures((), ids)
+                            && match ids {
+                                Err(e) => out == Err::<(), &str>(e),
+                                Ok((suite, attempt)) => out.is_ok()
+                                    && final(seen)@ == old(seen)@.insert((workflow, n))
+                                    && final(events).latest@ == latest_after(old(events).latest@, workflow, n, target)
+                                    && final(events).runs@ == old(events).runs@.insert(run, ActionEvent {
+                                        suite, workflow, sequence: n, attempt, target,
+                                        completed: state@ != "pending"@,
+                                    }),
+                            }
+                    },
+                },
+        },
+{
+    let prior = &*seen;
+    let fresh = |key: (u64, u64)| -> (yes: bool)
+        ensures yes == !prior@.contains(key),
+    {
+        !prior.contains(&key)
+    };
+    let event = match action_event(workflow, target, outcome, number, fresh, identity) {
+        Err(error) => return Err(error),
+        Ok(event) => event,
+    };
+    seen.insert((event.workflow, event.sequence));
+    index_action(events, run, event);
+    Ok(())
 }
 
 /// An absent required job is pending even before its workflow is known.
