@@ -1978,6 +1978,77 @@ mod publication;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn protected_apps_use_the_same_name_and_stop_at_the_first_error() {
+    let read = |r: &(&str, bool, Option<i64>)| -> (row: (String, bool, Option<i64>))
+        ensures row.0@ == r.0@, row.1 == r.1, row.2 == r.2,
+    { (r.0.to_string(), r.1, r.2) };
+    let mut rows = Vec::new();
+    rows.push(("x", false, Some(15368i64)));
+    rows.push(("y", false, Some(123i64)));
+    rows.push(("x", false, Some(123i64)));
+    rows.push(("z", false, Some(0i64)));
+    let conflict = policy::app_bindings(&rows, read);
+    let mut invalid = Vec::new();
+    invalid.push(("x", false, Some(123i64)));
+    invalid.push(("x", false, None));
+    let malformed = policy::app_bindings(&invalid, read);
+    let mut any = Vec::new();
+    any.push(("x", true, None));
+    any.push(("x", false, Some(123i64)));
+    let restricted = policy::app_bindings(&any, read);
+    proof {
+        reveal_with_fuel(policy::binding_rows, 4);
+        assert(conflict matches Err(e) && e@ == "conflicting required App IDs"@);
+        assert(malformed matches Err(e) && e@ == "invalid required App ID"@);
+        assert(restricted matches Err(e) && e@ == "conflicting required App IDs"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn confirmed_apps_ignore_unrestricted_rows_but_bind_the_last_name(id: i64)
+    requires id > 0,
+{
+    let read = |r: &(&str, i64)| -> (row: (String, bool, Option<i64>))
+        ensures row.0@ == r.0@, !row.1, row.2 == Some(r.1),
+    { (r.0.to_string(), false, Some(r.1)) };
+    let mut rows = Vec::new();
+    rows.push(("y", 15368i64));
+    rows.push(("x", -1i64));
+    rows.push(("y", 15368i64));
+    let first = policy::app_bindings(&rows, read);
+    let mut last = Vec::new();
+    last.push(("y", id));
+    let current = policy::app_bindings(&last, read);
+    proof {
+        reveal_with_fuel(policy::binding_rows, 4);
+        assert(first matches Ok(m) && m.deep_view()["y"@] == Some(15368u64)
+            && m.deep_view().contains_key("y"@) && m.deep_view().contains_key("x"@)
+            && m.deep_view()["x"@] == None);
+        assert(current matches Ok(m) && m.deep_view().contains_key("y"@)
+            && m.deep_view()["y"@] == Some(id as u64) && !m.deep_view().contains_key("x"@));
+    }
+    let mut names = Vec::new();
+    names.push("x".to_string());
+    names.push("y".to_string());
+    let before = first.unwrap();
+    let after = current.unwrap();
+    let same = policy::same_requirements(&names, &before, &names, &after);
+    proof {
+        if id == 15368 {
+            assert forall|i: int| 0 <= i < names.len() implies
+                policy::effective_app(before.deep_view(), (#[trigger] names@[i])@)
+                    == policy::effective_app(after.deep_view(), names@[i]@) by {
+                assert(i == 0 || i == 1);
+            }
+        } else {
+            assert(policy::effective_app(before.deep_view(), names@[1]@)
+                != policy::effective_app(after.deep_view(), names@[1]@));
+        }
+    }
+    assert(same == (id == 15368));
+}
+
+#[cfg(verus_keep_ghost)]
 fn shared_head_must_match_event_revision_and_latest_attempt(merge: &str, other: &str, attempt: u64) {
     use policy::{check_origin, current_run, target_event, LatestCheck, Origin};
     let app = Some(15368u64);

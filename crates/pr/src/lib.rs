@@ -671,12 +671,12 @@ struct Client<'a> {
     no_deadline: bool,
     result: Value,
     watch_head_branch: Option<(String, String)>,
-    required_apps: BTreeMap<String, u64>,
+    required_apps: verified_snapshot::AppBindings,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Client<'a> {
-    // verus-boundary 553bc9376a329112dcbe422647ceacd4fca6e74c932fefecc71216b0a42cc108 Apply config_source, client_settings and client_budget to OS paths, config and clock observations.
+    // verus-boundary ac8f35f4c5f8fa6dba22dc6486b8dd03ba0a55b8e22e0dcb7db7d78b7abf377c Apply config_source, client_settings and client_budget to OS paths, config and clock observations.
     fn new(args: &Args, result: Value, wait: &'a mut dyn FnMut(Duration)) -> Result<Self, String> {
         let root = fs::canonicalize(
             args.values
@@ -782,7 +782,7 @@ impl<'a> Client<'a> {
             no_deadline: args.no_deadline,
             result,
             watch_head_branch: None,
-            required_apps: BTreeMap::new(),
+            required_apps: verified_snapshot::AppBindings::new(),
         };
         client.result["repository"] = json!(client.config.repository);
         client.result["base"] = json!(client.config.base);
@@ -1414,8 +1414,8 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary d55d4631a421de34f2b4a40270fc6566e584fdcea1f133a369b383aa305ea3cd Decode REST arrays for protection_arrays and protected_name, sorting and deduplicating the union.
-    fn protected_checks(&mut self) -> Result<(Vec<String>, BTreeMap<String, u64>), String> {
+    // verus-boundary 2c0e3ee1e9079469382321db24a7df2c0c92379ee0715fd43c5b4bd26a5ac87c Decode the protection arrays and Unicode name facts, sort the union and project checks in response order into app_bindings.
+    fn protected_checks(&mut self) -> Result<verified_snapshot::Requirements, String> {
         let encoded_base = contribution_queue::transport::encoded(&self.config.base);
         let path = format!("repos/{}/branches/{encoded_base}", self.config.repository);
         let raw = self.call(vec!["api".into(), path], &[])?;
@@ -1442,36 +1442,27 @@ impl<'a> Client<'a> {
                 .to_owned(),
             );
         }
-        let mut apps = BTreeMap::new();
-        for row in checks {
-            let name = snapshot::field(row, "/context")?;
+        // All names, including those in checks, were validated before any ID.
+        let apps = verified_snapshot::app_bindings(checks, |row| {
             let app = row.get("app_id");
-            let binding = verified_snapshot::app_binding(
+            (
+                row["context"].as_str().unwrap_or("").to_owned(),
                 app.is_none_or(Value::is_null),
                 app.and_then(Value::as_i64),
-                apps.get(name).copied(),
-            )?;
-            apps.insert(name.to_owned(), binding);
-        }
-        Ok((
-            names.into_iter().collect(),
-            apps.into_iter()
-                .filter_map(|(name, id)| id.map(|id| (name, id)))
-                .collect(),
-        ))
+            )
+        })?;
+        Ok((names.into_iter().collect(), apps))
     }
 
-    // verus-boundary 4846e3d99d038687fb63141fa79957cd78c7d6fc45d7ab75ac127d2021f3d7ae Supply protected_observation callbacks and project the checked receipt onto CLI text and gh.
+    // verus-boundary b4ecd7a3120e0695ae4fb24b304525df16ed86f81d66838815b2c68fa3c2da29 Supply the initial and fresh policy to protected_observation and same_requirements. Project CLI receipts and elapsed time.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
-        let required = self.protected_checks().map(|(names, apps)| {
-            self.required_apps = apps;
-            names
-        });
+        let required = self.protected_checks();
         let (_, mut step, observation) = verified_snapshot::protected_observation(
             &mut *self,
             required,
-            |client, names| {
+            |client, (names, apps)| {
                 client.config.required_checks = names;
+                client.required_apps = apps;
                 let run = client.execute(args);
                 let deadline = client.result["watch_deadline_reached"] == true;
                 let outcome = client.result["outcome"]
@@ -1485,8 +1476,10 @@ impl<'a> Client<'a> {
                     (
                         verified_snapshot::same_requirements(
                             &client.config.required_checks,
+                            &client.required_apps,
                             &names,
-                        ) && apps == client.required_apps,
+                            &apps,
+                        ),
                         client.started.elapsed() >= client.budget,
                     )
                 });

@@ -447,13 +447,13 @@ fn action_events(
 #[cfg(not(verus_keep_ghost))]
 pub(crate) struct CheckPolicy<'a> {
     pub required: &'a [String],
-    pub apps: &'a BTreeMap<String, u64>,
+    pub apps: &'a verified_snapshot::AppBindings,
     pub protected: bool,
     pub args: &'a crate::Args,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5cb3e0a1fca41289e04ceebc1991cbe7728dcae18bbd972c23c09909fd51b79d Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
+// verus-boundary 13d306f2b039cf8c64173b28fef0681744de5c2b7c660528bf819314bdb043c2 Project JSON, page cache and name indexes into latest_check, check_origin, current_run and required_check_state.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -729,7 +729,7 @@ pub(crate) fn evaluate_checks(
                 && verified_snapshot::positive_id(run["runAttempt"].as_u64()).is_some()
                 && text_at(run, "/event").is_some_and(|event| !event.is_empty());
             let origin = verified_snapshot::check_origin(
-                apps.get(name).copied(),
+                apps.get(name).copied().flatten(),
                 app,
                 suite.is_null(),
                 !run.is_null(),

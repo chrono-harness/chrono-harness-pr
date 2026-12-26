@@ -10,6 +10,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::btree::{btree_map_inv, btree_set_inv, increasing_seq};
 #[cfg(verus_keep_ghost)]
+use vstd::std_specs::hash::hash_map_inv;
+#[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
@@ -1071,20 +1073,42 @@ pub(crate) fn covers_checks(names: &[String], required: &[String]) -> (covered: 
     true
 }
 
-/// Both vectors come from the same sorted, duplicate-free projection.
-pub(crate) fn same_requirements(initial: &[String], observed: &[String]) -> (same: bool)
-    ensures same == (observed.len() == initial.len() &&
-        forall|i: int| 0 <= i < initial.len() ==> (#[trigger] initial@[i])@ == observed@[i]@),
+pub open spec fn same_policy(names: Seq<String>, initial: &AppBindings, observed: Seq<String>,
+    current: &AppBindings) -> bool
 {
-    if initial.len() != observed.len() { return false; }
+    &&& names.len() == observed.len()
+    &&& forall|i: int| 0 <= i < names.len() ==> {
+        &&& (#[trigger] names[i])@ == observed[i]@
+        &&& effective_app(initial.deep_view(), names[i]@) == effective_app(current.deep_view(), observed[i]@)
+    }
+}
+
+/// Both name vectors are the sorted union of contexts and checks. Look up
+/// effective bindings by name, independent of check order or multiplicity.
+pub(crate) fn same_requirements(
+    names: &[String], initial: &AppBindings, observed: &[String], current: &AppBindings,
+) -> (same: bool)
+    requires hash_map_inv(initial), hash_map_inv(current),
+    ensures same == same_policy(names@, initial, observed@, current),
+{
+    if names.len() != observed.len() { return false; }
     let mut i = 0;
-    while i < initial.len()
-        invariant i <= initial.len(), initial.len() == observed.len(),
-            forall|k: int| 0 <= k < i ==> (#[trigger] initial@[k])@ == observed@[k]@,
-        decreases initial.len() - i,
+    while i < names.len()
+        invariant i <= names.len(), names.len() == observed.len(),
+            hash_map_inv(initial), hash_map_inv(current),
+            forall|k: int| 0 <= k < i ==> {
+                &&& (#[trigger] names@[k])@ == observed@[k]@
+                &&& effective_app(initial.deep_view(), names@[k]@) ==
+                    effective_app(current.deep_view(), observed@[k]@)
+            },
+        decreases names.len() - i,
     {
-        if initial[i] != observed[i] {
-            assert(initial@[i as int]@ != observed@[i as int]@);
+        if names[i] != observed[i] || required_app(initial, &names[i]) != required_app(current, &observed[i]) {
+            assert(!same_policy(names@, initial, observed@, current)) by {
+                assert(names@[i as int]@ != observed@[i as int]@ ||
+                    effective_app(initial.deep_view(), names@[i as int]@) !=
+                    effective_app(current.deep_view(), observed@[i as int]@));
+            }
             return false;
         }
         i += 1;
@@ -1116,17 +1140,17 @@ pub(crate) fn complete_rows(names: &[&str], states: usize, required: &[String]) 
 /// Only a passing snapshot can trigger a second protection read. The reader
 /// observes equality of the sorted sets and expiry after that same read.
 pub(crate) fn protected_observation<S, W, R>(
-    state: S, initial: Result<Vec<String>, String>, watch: W, reread: R,
+    state: S, initial: Result<Requirements, String>, watch: W, reread: R,
 ) -> (out: (S, &'static str, Result<String, String>))
-    where W: FnOnce(S, Vec<String>) -> (S, Result<(), String>, bool, String),
+    where W: FnOnce(S, Requirements) -> (S, Result<(), String>, bool, String),
           R: FnOnce(S) -> (S, Result<(bool, bool), String>),
     requires
-        forall|names: Vec<String>| watch.requires((state, names)),
+        forall|requirements: Requirements| watch.requires((state, requirements)),
         forall|s: S| reread.requires((s,)),
     ensures match initial {
         Err(e) => out == (state, "required-set", Err::<String, String>(e)),
-        Ok(names) => exists|seen: (S, Result<(), String>, bool, String)|
-            #[trigger] watch.ensures((state, names), seen) && (
+        Ok(requirements) => exists|seen: (S, Result<(), String>, bool, String)|
+            #[trigger] watch.ensures((state, requirements), seen) && (
                 if seen.2 {
                     out.0 == seen.0 && out.1 == "snapshot" && out.2.is_ok()
                         && out.2.unwrap()@ == "timeout"@
@@ -1149,13 +1173,13 @@ pub(crate) fn protected_observation<S, W, R>(
                 }),
     },
 {
-    let names = match initial {
+    let requirements = match initial {
         Err(e) => return (state, "required-set", Err(e)),
-        Ok(names) => names,
+        Ok(requirements) => requirements,
     };
     let ghost start = state;
-    let (state, run, deadline, outcome) = watch(state, names);
-    assert(watch.ensures((start, names), (state, run, deadline, outcome)));
+    let (state, run, deadline, outcome) = watch(state, requirements);
+    assert(watch.ensures((start, requirements), (state, run, deadline, outcome)));
     if deadline { return (state, "snapshot", Ok("timeout".to_string())); }
     if let Err(e) = run { return (state, "snapshot", Err(e)); }
     if !same_text(outcome.as_str(), "passed") { return (state, "snapshot", Ok(outcome)); }
@@ -2944,17 +2968,21 @@ pub fn latest_members_belong(suite: u64, observed_suites: &[Option<u64>]) -> (co
 }
 
 /// Branch protection permits an unspecified App or -1 for any source.
+pub open spec fn binding_result(absent: bool, raw: Option<i64>, prior: Option<Option<u64>>)
+    -> Result<Option<u64>, &'static str>
+{
+    let any = absent || raw == Some(-1i64);
+    let id = if any { None } else { Some(raw.unwrap() as u64) };
+    if !any && (raw.is_none() || raw.unwrap() <= 0) {
+        Err("invalid required App ID")
+    } else if prior.is_some() && prior.unwrap() != id {
+        Err("conflicting required App IDs")
+    } else { Ok(id) }
+}
+
 pub(crate) fn app_binding(absent: bool, raw: Option<i64>, prior: Option<Option<u64>>)
     -> (result: Result<Option<u64>, &'static str>)
-    ensures ({
-        let any = absent || raw == Some(-1i64);
-        let id = if any { None } else { Some(raw.unwrap() as u64) };
-        result == if !any && (raw.is_none() || raw.unwrap() <= 0) {
-            Err("invalid required App ID")
-        } else if prior.is_some() && prior.unwrap() != id {
-            Err("conflicting required App IDs")
-        } else { Ok(id) }
-    }),
+    ensures result == binding_result(absent, raw, prior),
 {
     let id = match raw {
         _ if absent => None,
@@ -2964,6 +2992,109 @@ pub(crate) fn app_binding(absent: bool, raw: Option<i64>, prior: Option<Option<u
     };
     if matches!(prior, Some(previous) if previous != id) { return Err("conflicting required App IDs"); }
     Ok(id)
+}
+
+pub(crate) type AppBindings = std::collections::HashMap<String, Option<u64>>;
+pub(crate) type Requirements = (Vec<String>, AppBindings);
+type AppRow = (String, bool, Option<i64>);
+
+/// One response can repeat a name. Remember even an unrestricted row until
+/// all declarations have been checked, so a later restriction conflicts.
+pub open spec fn prior_app(before: Map<Seq<char>, Option<u64>>, name: Seq<char>)
+    -> Option<Option<u64>>
+{
+    if before.contains_key(name) { Some(before[name]) } else { None }
+}
+
+#[verifier::prophetic]
+pub open spec fn binding_rows<R, F: Fn(&R) -> AppRow>(
+    rows: Seq<R>, read: F, before: Map<Seq<char>, Option<u64>>,
+    result: Result<Map<Seq<char>, Option<u64>>, &'static str>,
+) -> bool
+    decreases rows.len(),
+{
+    if rows.len() == 0 { result == Ok(before) }
+    else {
+        exists|row: AppRow| #[trigger] read.ensures((&rows[0],), row) &&
+            match binding_result(row.1, row.2, prior_app(before, row.0@)) {
+                Err(e) => result == Err(e),
+                Ok(id) => binding_rows(rows.skip(1), read, before.insert(row.0@, id), result),
+            }
+    }
+}
+
+/// Read in response order. The first invalid or conflicting ID ends the scan.
+pub(crate) fn app_bindings<R, F: Fn(&R) -> AppRow>(rows: &[R], read: F)
+    -> (out: Result<AppBindings, &'static str>)
+    requires forall|r: &R| read.requires((r,)),
+    ensures
+        out matches Ok(m) ==> hash_map_inv(&m),
+        binding_rows(rows@, read, Map::empty(), match out {
+            Ok(m) => Ok(m.deep_view()), Err(e) => Err(e),
+        }),
+{
+    let mut apps = AppBindings::new();
+    let mut i = 0;
+    proof {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        assert(vstd::laws_eq::obeys_deep_eq::<String>());
+        assert(apps@ == Map::<String, Option<u64>>::empty());
+        reveal(vstd::std_specs::hash::hash_map_deep_view_impl);
+        assert(apps.deep_view() =~= Map::empty());
+        assert(rows@.skip(0) =~= rows@);
+    }
+    while i < rows.len()
+        invariant
+            i <= rows.len(), forall|r: &R| read.requires((r,)),
+            hash_map_inv(&apps),
+            vstd::laws_eq::obeys_deep_eq::<String>(),
+            forall|end: Result<Map<Seq<char>, Option<u64>>, &'static str>|
+                #[trigger] binding_rows(rows@.skip(i as int), read, apps.deep_view(), end)
+                    ==> binding_rows(rows@, read, Map::empty(), end),
+        decreases rows.len() - i,
+    {
+        let ghost rest = rows@.skip(i as int);
+        let ghost before = apps.deep_view();
+        let row = read(&rows[i]);
+        assert(read.ensures((&rest[0],), row));
+        let prior = match apps.get(&row.0) { Some(id) => Some(*id), None => None };
+        assert(prior == prior_app(before, row.0@));
+        let id = match app_binding(row.1, row.2, prior) {
+            Err(e) => {
+                assert(binding_rows(rest, read, before, Err(e)));
+                return Err(e);
+            },
+            Ok(id) => id,
+        };
+        apps.insert(row.0, id);
+        assert(rest.skip(1) =~= rows@.skip(i + 1));
+        assert forall|end: Result<Map<Seq<char>, Option<u64>>, &'static str>|
+            #[trigger] binding_rows(rows@.skip(i + 1), read, apps.deep_view(), end)
+                implies binding_rows(rows@, read, Map::empty(), end) by {
+            assert(binding_rows(rest, read, before, end));
+        }
+        i += 1;
+    }
+    assert(binding_rows(rows@.skip(i as int), read, apps.deep_view(), Ok(apps.deep_view())));
+    Ok(apps)
+}
+
+pub open spec fn effective_app(apps: Map<Seq<char>, Option<u64>>, name: Seq<char>)
+    -> Option<u64>
+{
+    if apps.contains_key(name) { apps[name] } else { None }
+}
+
+/// A context without a checks row and an explicit any-source row agree.
+pub(crate) fn required_app(apps: &AppBindings, name: &String) -> (out: Option<u64>)
+    requires hash_map_inv(apps),
+    ensures out == effective_app(apps.deep_view(), name@),
+{
+    proof {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        assert(vstd::laws_eq::obeys_deep_eq::<String>());
+    }
+    match apps.get(name) { Some(id) => *id, None => None }
 }
 
 /// Association alone never identifies the triggering run. A fork can
