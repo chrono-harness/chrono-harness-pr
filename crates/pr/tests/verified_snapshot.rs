@@ -683,8 +683,523 @@ mod judge_calls {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[path = "../../../.github/release/native/src"]
+mod transport_calls {
+    #[path = "publication_commands.rs"]
+    mod publication_commands;
+
+    use super::{Commands, Reply, release_command_policy as policy};
+    use publication_commands::PublicationCommands;
+    use serde_json::{Value, json};
+    use std::cell::{Cell, RefCell};
+
+    mod prelude {
+        pub(super) use super::{PyErr, PyResult, Python};
+    }
+
+    // Model only the Python operations used by the production Commands adapter.
+    // Record the requests at the subprocess and urllib boundaries, before failure.
+    #[derive(Default)]
+    struct Calls {
+        seen: RefCell<Vec<Value>>,
+        fail: Cell<&'static str>,
+        errno: Option<i64>,
+        exit_fails: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    pub(super) struct PyErr(&'static str);
+    type PyResult<T> = Result<T, PyErr>;
+
+    impl std::fmt::Display for PyErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl PyErr {
+        fn clone_ref(self, _: Python<'_>) -> Self {
+            self
+        }
+        fn value(self, py: Python<'_>) -> Object<'_> {
+            Object(py, json!(self.0))
+        }
+        fn get_type(self, _: Python<'_>) -> &'static str {
+            "kind"
+        }
+        fn traceback(self, _: Python<'_>) -> &'static str {
+            "trace"
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Python<'a>(&'a Calls);
+
+    struct Object<'a>(Python<'a>, Value);
+    struct PyDict(RefCell<Value>);
+    struct PyBytes;
+
+    impl From<Object<'_>> for Value {
+        fn from(o: Object<'_>) -> Self {
+            o.1
+        }
+    }
+
+    impl From<PyDict> for Value {
+        fn from(d: PyDict) -> Self {
+            d.0.into_inner()
+        }
+    }
+
+    impl PyDict {
+        fn new(_: Python<'_>) -> Self {
+            Self(RefCell::new(json!({})))
+        }
+        fn set_item(&self, k: &str, v: impl Into<Value>) -> PyResult<()> {
+            self.0.borrow_mut()[k] = v.into();
+            Ok(())
+        }
+    }
+
+    impl PyBytes {
+        fn new<'a>(py: Python<'a>, bytes: &[u8]) -> Object<'a> {
+            Object(py, json!(bytes))
+        }
+    }
+
+    impl<'a> Python<'a> {
+        #[allow(non_snake_case)]
+        fn None(self) -> Value {
+            Value::Null
+        }
+        fn import(self, name: &str) -> PyResult<Object<'a>> {
+            assert!(matches!(
+                name,
+                "os" | "json" | "urllib.request" | "urllib.error" | "subprocess"
+            ));
+            Ok(Object(self, json!(name)))
+        }
+        fn record(self, call: Value) {
+            self.0.seen.borrow_mut().push(call);
+        }
+        fn check(self, step: &'static str) -> PyResult<()> {
+            if self.0.fail.get() == step {
+                self.0.fail.set("");
+                Err(PyErr(step))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl<'a> Object<'a> {
+        fn into_any(self) -> Self {
+            self
+        }
+        fn extract<T: serde::de::DeserializeOwned>(&self) -> PyResult<T> {
+            serde_json::from_value(self.1.clone()).map_err(|_| PyErr("extract"))
+        }
+        fn str(&self) -> PyResult<&Self> {
+            Ok(self)
+        }
+        fn get_item(&self, key: &str) -> PyResult<Self> {
+            assert_eq!((&self.1, key), (&json!("environ"), "GH_TOKEN"));
+            self.0.check("token")?;
+            Ok(Self(self.0, json!("fixture")))
+        }
+        fn is_instance(&self, class: &Self) -> PyResult<bool> {
+            assert_eq!(class.1, "HTTPError");
+            Ok(self.1 == "http")
+        }
+        fn getattr(&self, key: &str) -> PyResult<Self> {
+            let py = self.0;
+            let v = match (self.1.as_str().unwrap(), key) {
+                ("subprocess", "run" | "PIPE")
+                | ("os", "environ")
+                | ("urllib.request", "Request" | "urlopen")
+                | ("urllib.error", "HTTPError") => json!(key),
+                ("child", "returncode") => {
+                    py.record(json!("returncode"));
+                    py.check("returncode")?;
+                    json!(-9)
+                }
+                ("child", "stdout") => {
+                    py.record(json!("stdout"));
+                    py.check("stdout")?;
+                    json!([0, 255])
+                }
+                ("http", "code") => json!(404),
+                ("http", "reason") => json!("Not Found"),
+                (err, "errno") => {
+                    py.record(json!(["errno", err]));
+                    json!(py.0.errno.ok_or(PyErr("no errno"))?)
+                }
+                pair => panic!("unexpected attribute {pair:?}"),
+            };
+            Ok(Self(py, v))
+        }
+        fn call(&self, (arg,): (impl Into<Value>,), options: Option<&PyDict>) -> PyResult<Self> {
+            let py = self.0;
+            let arg = arg.into();
+            py.record(json!([self.1, arg, *options.unwrap().0.borrow()]));
+            let v = match self.1.as_str().unwrap() {
+                "run" => {
+                    py.check("spawn")?;
+                    "child"
+                }
+                "Request" => "request",
+                "urlopen" => {
+                    py.check("http")?;
+                    py.check("open")?;
+                    "handle"
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            Ok(Self(py, json!(v)))
+        }
+        fn call_method0(&self, method: &str) -> PyResult<Self> {
+            let v = match method {
+                "__enter__" => {
+                    assert_eq!(self.1, "handle");
+                    json!("resource")
+                }
+                "encode" => json!(self.1.as_str().unwrap().as_bytes()),
+                _ => panic!("unexpected {method}"),
+            };
+            Ok(Self(self.0, v))
+        }
+        fn call_method1(&self, method: &str, args: impl Arguments) -> PyResult<Self> {
+            let py = self.0;
+            let v = args.value();
+            let out = match (self.1.as_str().unwrap(), method) {
+                ("json", "loads") => {
+                    py.check("loads")?;
+                    serde_json::from_str(v.as_str().unwrap()).unwrap()
+                }
+                ("json", "load") => {
+                    assert_eq!(v, "resource");
+                    py.check("load")?;
+                    json!({"id":7})
+                }
+                ("json", "dumps") => {
+                    py.record(json!("dumps"));
+                    json!(v.to_string())
+                }
+                ("handle", "__exit__") => {
+                    py.record(json!(["exit", v]));
+                    if py.0.exit_fails {
+                        return Err(PyErr("exit"));
+                    }
+                    Value::Null
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            Ok(Self(py, out))
+        }
+    }
+
+    trait Arguments {
+        fn value(self) -> Value;
+    }
+    impl<T: Into<Value>> Arguments for (T,) {
+        fn value(self) -> Value {
+            self.0.into()
+        }
+    }
+    impl From<&Object<'_>> for Value {
+        fn from(o: &Object<'_>) -> Self {
+            o.1.clone()
+        }
+    }
+    impl<A: Into<Value>, B: Into<Value>, C: Into<Value>> Arguments for (A, B, C) {
+        fn value(self) -> Value {
+            Value::Array(vec![self.0.into(), self.1.into(), self.2.into()])
+        }
+    }
+
+    fn execute(c: &mut impl Commands, tool: &str, argv: &[&str]) -> Result<Reply, String> {
+        c.execute(
+            tool,
+            &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn only_plain_api_errors_try_errno_and_conversion_failure_keeps_the_error() {
+        let plain = ["api", "--paginate", "--slurp", "repos/o/r/jobs"];
+        let os = format!(
+            "E_RELEASE_PUBLICATION: {}",
+            std::io::Error::from_raw_os_error(2)
+        );
+        for (args, errno, read, expected) in [
+            (&plain[..], Some(2), true, os.as_str()),
+            (&plain, None, true, "spawn"),
+            (&plain, Some(i64::MAX), true, "spawn"),
+            (&["api", "path", "--include"], Some(2), false, "spawn"),
+            (&["release", "upload"], Some(2), false, "spawn"),
+        ] {
+            let calls = Calls {
+                fail: "spawn".into(),
+                errno,
+                ..Default::default()
+            };
+            let mut caught = None;
+            let mut c = PublicationCommands::new(Python(&calls), &mut caught);
+            assert_eq!(execute(&mut c, "gh", args).err().as_deref(), Some(expected));
+            assert_eq!(caught, None);
+            let trace = calls.seen.borrow();
+            assert_eq!(trace.len(), if read { 2 } else { 1 });
+            if read {
+                assert_eq!(trace[1], json!(["errno", "spawn"]));
+            }
+        }
+    }
+
+    #[test]
+    fn api_captures_raw_output_and_other_commands_inherit_stdout() {
+        let calls = Calls::default();
+        let mut caught = None;
+        let mut c = PublicationCommands::new(Python(&calls), &mut caught);
+        let r = execute(&mut c, "gh", &["api", "repos/o/r"]).unwrap();
+        assert_eq!((r.exit, r.stdout), (-9, vec![0, 255]));
+        let r = execute(&mut c, "git", &["push", "origin", "dev"]).unwrap();
+        assert_eq!((r.exit, r.stdout), (-9, vec![]));
+        assert_eq!(
+            *calls.seen.borrow(),
+            [
+                json!(["run", ["gh","api","repos/o/r"], {"stdout":"PIPE"}]),
+                json!("returncode"),
+                json!("stdout"),
+                json!(["run", ["git", "push", "origin", "dev"], {}]),
+                json!("returncode"),
+            ]
+        );
+        assert_eq!(caught, None);
+    }
+
+    const PATCH: &[&str] = &[
+        "api",
+        "--method",
+        "PATCH",
+        "repos/o/r/releases/7",
+        "--include",
+        "--input",
+        "",
+    ];
+    const GET: &[&str] = &[
+        "api",
+        "--method",
+        "GET",
+        "repos/o/r/releases/8",
+        "--include",
+    ];
+
+    #[test]
+    fn request_consumes_only_the_latest_body_once_and_closes_before_encoding() {
+        let calls = Calls::default();
+        let mut caught = None;
+        let mut c = PublicationCommands::new(Python(&calls), &mut caught);
+        assert_eq!(c.body(&json!(null)).unwrap(), "");
+        assert_eq!(c.body(&json!({"draft":false})).unwrap(), "");
+        let headers = json!({"Authorization":"Bearer fixture", "Content-Type":"application/json",
+                             "Accept":"application/vnd.github+json"});
+        let open = json!(["urlopen", "request", {"timeout":45}]);
+        let close = json!(["exit", [null, null, null]]);
+        for args in [PATCH, GET] {
+            let reply = execute(&mut c, "gh", args).unwrap();
+            assert_eq!(reply.exit, 0);
+            assert_eq!(reply.stdout, b"HTTP/1.1 200 OK\r\n\r\n{\"id\":7}");
+        }
+        assert_eq!(
+            *calls.seen.borrow(),
+            [
+                json!(["Request", "https://api.github.com/repos/o/r/releases/7",
+                {"headers":headers,"method":"PATCH","data":br#"{"draft":false}"#.as_slice()}]),
+                open.clone(),
+                close.clone(),
+                json!("dumps"),
+                json!(["Request", "https://api.github.com/repos/o/r/releases/8", {"headers":headers}]),
+                open,
+                close,
+                json!("dumps"),
+            ]
+        );
+        c.body(&json!({"name":"二"})).unwrap();
+        execute(&mut c, "gh", PATCH).unwrap();
+        let trace = calls.seen.borrow();
+        assert_eq!(trace[8], "dumps");
+        assert_eq!(trace[9][2]["data"], json!("{\"name\":\"二\"}".as_bytes()));
+        assert_eq!(caught, None);
+    }
+
+    #[test]
+    fn failed_header_keeps_the_body_but_failed_encoding_consumes_it() {
+        for (fail, preserved) in [("token", true), ("loads", false)] {
+            let calls = Calls {
+                fail: fail.into(),
+                ..Default::default()
+            };
+            let mut caught = None;
+            let mut c = PublicationCommands::new(Python(&calls), &mut caught);
+            c.body(&json!({"draft":false})).unwrap();
+            assert_eq!(execute(&mut c, "gh", PATCH).err().as_deref(), Some(fail));
+            assert!(calls.seen.borrow().is_empty());
+            execute(&mut c, "gh", PATCH).unwrap();
+            let trace = calls.seen.borrow();
+            assert_eq!(trace[0][0], "Request");
+            let params = &trace[0][2];
+            assert_eq!(params.get("data").is_some(), preserved);
+            assert_eq!(params.get("method").is_some(), preserved);
+            assert_eq!(caught, None);
+        }
+    }
+
+    #[test]
+    fn child_status_failure_precedes_stdout_for_a_short_api_call() {
+        for fail in ["returncode", "stdout"] {
+            let calls = Calls {
+                fail: fail.into(),
+                ..Default::default()
+            };
+            let mut caught = None;
+            let mut c = PublicationCommands::new(Python(&calls), &mut caught);
+            let reply = execute(&mut c, "gh", &["api", "--method", "GET", "repos/o/r"]);
+            assert_eq!(reply.err().as_deref(), Some(fail));
+            let mut expected = vec![
+                json!(["run", ["gh", "api", "--method", "GET", "repos/o/r"], {"stdout":"PIPE"}]),
+                json!("returncode"),
+            ];
+            if fail == "stdout" {
+                expected.push(json!("stdout"));
+            }
+            expected.push(json!(["errno", fail]));
+            assert_eq!(*calls.seen.borrow(), expected);
+            assert_eq!(caught, None);
+        }
+    }
+
+    #[test]
+    fn http_status_and_python_exceptions_have_distinct_receipts() {
+        for (fail, exit_fails, expected, site) in [
+            ("http", false, None, None),
+            ("open", false, Some("open"), Some("request.open")),
+            ("load", false, Some("load"), Some("request.json")),
+            ("load", true, Some("exit"), None),
+            ("", true, Some("exit"), None),
+            ("token", false, Some("token"), None),
+        ] {
+            let calls = Calls {
+                fail: fail.into(),
+                exit_fails,
+                errno: Some(2),
+                ..Default::default()
+            };
+            let mut caught = None;
+            let mut c = PublicationCommands::new(Python(&calls), &mut caught);
+            let reply = execute(&mut c, "gh", GET);
+            if let Some(text) = expected {
+                assert_eq!(reply.err().as_deref(), Some(text));
+            } else {
+                let r = reply.unwrap();
+                assert_eq!(r.exit, 1);
+                assert_eq!(r.stdout, b"HTTP/1.1 404 Not Found\r\n\r\n");
+            }
+            assert_eq!(caught, site.map(|s| (PyErr(fail), Some(s))));
+            let trace = calls.seen.borrow();
+            assert_eq!(
+                trace.len(),
+                match fail {
+                    "token" => 0,
+                    "open" | "http" => 2,
+                    _ => 3,
+                }
+            );
+            if fail == "load" {
+                assert_eq!(trace[2], json!(["exit", ["kind", "load", "trace"]]));
+            }
+        }
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
+
+fn transport_method_and_endpoint_are_not_interchangeable() {
+    use release_command_policy::dispatch;
+    let args = vec!["api".to_string(), "--method".to_string(), "PUT".to_string(),
+        "repos/r/merge".to_string(), "--include".to_string(), "--input".to_string(), "".to_string()];
+    let out = dispatch("gh", &args,
+        |method: &String, path: &String| -> (r: Result<u8,u8>)
+            ensures method@ == "PUT"@ && path@ == "repos/r/merge"@ ==> r == Ok::<u8,u8>(3u8)
+        { Ok(3u8) },
+        |_: &str, _: &[String], _: bool| { Err(5u8) });
+    assert(out == Ok::<u8,u8>(3u8));
+}
+
+fn non_http_include_keeps_original_error() {
+    use release_command_policy::{dispatch, transport_reply};
+    let args = vec!["api".to_string(), "path".to_string(), "--include".to_string()];
+    let out = dispatch("gh", &args, |_: &String, _: &String| { Ok(5u8) },
+        |tool: &str, a: &[String], capture: bool| -> (r: Result<u8,u8>)
+            ensures tool@ == "gh"@ && a@ == args@ && capture ==> r == Err::<u8,u8>(7u8)
+        { Err(7u8) });
+    assert(out == Err::<u8,u8>(7u8));
+    let reason = transport_reply(&args, out, |_: &u8| { Some(2i32) },
+        |_: i32| { "os".to_string() },
+        |e: u8| -> (r: String) ensures e == 7 ==> r@ == "original"@
+        { "original".to_string() });
+    assert(args@[2]@ == "--include"@);
+    assert(reason matches Err(s) && s@ == "original"@);
+}
+
+fn plain_api_uses_errno_only_when_available() {
+    use release_command_policy::transport_reply;
+    let args = vec!["api".to_string(), "repos/o/r".to_string()];
+    let err = Err::<u8,u8>(9u8);
+    let reason = transport_reply(&args, err,
+        |e: &u8| -> (n: Option<i32>) ensures *e == 9 ==> n == Some(2i32) { Some(2i32) },
+        |n: i32| -> (s: String) ensures n == 2 ==> s@ == "os"@ { "os".to_string() },
+        |_: u8| { "other".to_string() });
+    assert(reason matches Err(s) && s@ == "E_RELEASE_PUBLICATION: "@ + "os"@);
+    let fallback = transport_reply(&args, err,
+        |_: &u8| -> (n: Option<i32>) ensures n == None::<i32> { None },
+        |_: i32| { "other".to_string() },
+        |e: u8| -> (s: String) ensures e == 9 ==> s@ == "original"@ { "original".to_string() });
+    assert(fallback matches Err(s) && s@ == "original"@);
+}
+
+fn transport_first_errors_and_signed_status() {
+    use release_command_policy::{child_reply, close_response, http_exit, open_error};
+    let failure = close_response(Err::<u8,u8>(7u8),
+        |e: Option<&u8>| -> (r: Result<(),u8>)
+            ensures e == Some(&7u8) ==> r == Err::<(),u8>(8u8)
+        { Err(8u8) }, |_: &u8, _: &'static str| {});
+    assert(failure == Err::<u8,u8>(8u8));
+    let other = open_error(6u8, false, |_: u8| { Ok(9u8) }, |_: &u8, _: &'static str| {});
+    assert(other == Err::<u8,u8>(6u8));
+    let child = child_reply(Err(5u8), true, || { Err(6u8) });
+    assert(child == Err::<(i32,Vec<u8>),u8>(5u8));
+    let inherited = child_reply(Ok(-9i32), false, || { Err(6u8) });
+    assert(inherited matches Ok((code, bytes)) && code == -9 && bytes@.len() == 0);
+    let ok = http_exit(399);
+    let failed = http_exit(400);
+    assert(ok == 0 && failed == 1);
+}
+
+fn failed_encoding_still_consumes_body() {
+    use release_command_policy::{attach_body, body_bytes};
+    let mut pending = Some(11u8);
+    let out = attach_body(&mut pending, "PATCH",
+        |body: u8, method: &str| -> (r: Result<(),u8>)
+            ensures body == 11 && method@ == "PATCH"@ ==> r == Err::<(),u8>(12u8)
+        { Err(12u8) });
+    assert(out == Err::<(),u8>(12u8) && pending == None::<u8>);
+    let bytes = body_bytes(true,
+        |s: &'static str| -> (r: u8) ensures s@ == "{\"draft\":false}"@ ==> r == 13 { 13 },
+        || { Err(14u8) });
+    assert(bytes == Ok::<u8,u8>(13u8));
+}
 
 fn judge_exit_precedes_json_and_binds_request() {
     use release_command_policy::invoke_judge;

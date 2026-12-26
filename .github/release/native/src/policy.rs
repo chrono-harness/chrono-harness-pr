@@ -18,6 +18,185 @@ pub fn publication_http(args: &[String]) -> (http: bool)
         && equal(args[1].as_str(), "--method") && equal(args[4].as_str(), "--include")
 }
 
+pub(super) open spec fn api(args: &[String]) -> bool {
+    args.len() > 0 && args@[0]@ == "api"@
+}
+
+pub(super) open spec fn with_status(args: &[String]) -> bool {
+    exists|i: int| 0 <= i < args.len() && (#[trigger] args@[i])@ == "--include"@
+}
+
+fn plain_api(args: &[String]) -> (plain: bool)
+    ensures plain == (api(args) && !with_status(args)),
+{
+    if args.len() == 0 || !equal(args[0].as_str(), "api") { return false; }
+    let marker = "--include".to_string();
+    let mut i = 1;
+    while i < args.len()
+        invariant
+            1 <= i <= args.len(),
+            marker@ == "--include"@,
+            forall|j: int| 0 <= j < i ==> (#[trigger] args@[j])@ != "--include"@,
+        decreases args.len() - i,
+    {
+        let arg = &args[i];
+        if *arg == marker { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Preserve the subprocess argv even for incomplete or nonstandard API calls.
+/// Only the exact HTTP layout passes a method and endpoint to urllib.
+pub(super) fn dispatch<'a, T, E, H, G>(
+    program: &'a str, args: &'a [String], http: H, run: G,
+) -> (out: Result<T, E>)
+    where H: FnOnce(&'a String, &'a String) -> Result<T, E>,
+          G: FnOnce(&'a str, &'a [String], bool) -> Result<T, E>,
+    requires forall|m: &'a String, p: &'a String| http.requires((m, p)),
+        run.requires((program, args, api(args))),
+    ensures if args.len() >= 5 && api(args) && args@[1]@ == "--method"@
+        && args@[4]@ == "--include"@ {
+        http.ensures((&args[2], &args[3]), out)
+    } else {
+        run.ensures((program, args, api(args)), out)
+    },
+{
+    if publication_http(args) {
+        http(&args[2], &args[3])
+    } else {
+        let capture = args.len() > 0 && equal(args[0].as_str(), "api");
+        run(program, args, capture)
+    }
+}
+
+/// errno is optional metadata on the original exception, never a new failure.
+pub(super) fn transport_reply<T, E, N, S, F>(
+    args: &[String], result: Result<T, E>, errno: N, system: S, message: F,
+) -> (out: Result<T, String>)
+    where N: FnOnce(&E) -> Option<i32>, S: FnOnce(i32) -> String, F: FnOnce(E) -> String,
+    requires forall|e: &E| errno.requires((e,)),
+        forall|code: i32| system.requires((code,)),
+        forall|e: E| message.requires((e,)),
+    ensures match result {
+        Ok(reply) => out == Ok::<T, String>(reply),
+        Err(e) => out matches Err(text) && (if api(args) && !with_status(args) {
+            exists|n: Option<i32>| #[trigger] errno.ensures((&e,), n) && match n {
+                Some(code) => exists|reason: String| #[trigger] system.ensures((code,), reason)
+                    && text@ == "E_RELEASE_PUBLICATION: "@ + reason@,
+                None => message.ensures((e,), text),
+            }
+        } else { message.ensures((e,), text) }),
+    },
+{
+    let e = match result { Ok(reply) => return Ok(reply), Err(e) => e };
+    if plain_api(args) {
+        let number = errno(&e);
+        assert(errno.ensures((&e,), number));
+        if let Some(code) = number {
+            let reason = system(code);
+            assert(system.ensures((code,), reason));
+            let mut text = "E_RELEASE_PUBLICATION: ".to_string();
+            text.push_str(reason.as_str());
+            return Err(text);
+        }
+    }
+    Err(message(e))
+}
+
+/// A context manager receives the load exception. If exit itself fails, it
+/// takes precedence and the original exception is not retained.
+pub(super) fn close_response<T, E, C, R>(
+    read: Result<T, E>, close: C, retain: R,
+) -> (out: Result<T, E>)
+    where C: FnOnce(Option<&E>) -> Result<(), E>, R: FnOnce(&E, &'static str),
+    requires forall|e: Option<&E>| close.requires((e,)),
+        forall|e: &E| retain.requires((e, "request.json")),
+    ensures exists|original: Option<&E>, done: Result<(), E>|
+        #[trigger] close.ensures((original,), done)
+        && original == (match read { Ok(_) => None::<&E>, Err(e) => Some(&e) }) && match done {
+        Err(e) => out == Err::<T, E>(e),
+        Ok(()) => match read {
+            Ok(t) => out == Ok::<T, E>(t),
+            Err(e) => out == Err::<T, E>(e) && retain.ensures((&e, "request.json"), ()),
+        }
+    },
+{
+    let original = match &read { Ok(_) => None, Err(e) => Some(e) };
+    let done = close(original);
+    assert(close.ensures((original,), done));
+    if let Err(e) = done { return Err(e); }
+    match read {
+        Ok(t) => Ok(t),
+        Err(e) => { retain(&e, "request.json"); Err(e) },
+    }
+}
+
+/// Only HTTPError carries a status line. Other exceptions retain their original site.
+pub(super) fn open_error<T, E, H, R>(e: E, http: bool, status: H, retain: R)
+    -> (out: Result<T, E>)
+    where H: FnOnce(E) -> Result<T, E>, R: FnOnce(&E, &'static str),
+    requires http ==> status.requires((e,)),
+        !http ==> retain.requires((&e, "request.open")),
+    ensures if http { status.ensures((e,), out) }
+        else { out == Err::<T, E>(e) && retain.ensures((&e, "request.open"), ()) },
+{
+    if http { status(e) } else { retain(&e, "request.open"); Err(e) }
+}
+
+/// The caller supplies JSON equality and both concrete encoders.
+pub(super) fn body_bytes<T, E, L, J>(undraft: bool, literal: L, encode: J)
+    -> (out: Result<T, E>)
+    where L: FnOnce(&'static str) -> T, J: FnOnce() -> Result<T, E>,
+    requires undraft ==> literal.requires(("{\"draft\":false}",)),
+        !undraft ==> encode.requires(()),
+    ensures if undraft { out matches Ok(bytes) && literal.ensures(("{\"draft\":false}",), bytes) }
+        else { encode.ensures((), out) },
+{
+    if undraft { Ok(literal("{\"draft\":false}")) } else { encode() }
+}
+
+/// A returncode lookup failure prevents reading stdout. A nonzero code is
+/// still a reply, with the original bytes if the command captured them.
+pub(super) fn child_reply<E, R>(status: Result<i32, E>, capture: bool, read: R)
+    -> (out: Result<(i32, Vec<u8>), E>)
+    where R: FnOnce() -> Result<Vec<u8>, E>,
+    requires status.is_ok() && capture ==> read.requires(()),
+    ensures match status {
+        Err(e) => out == Err::<(i32, Vec<u8>), _>(e),
+        Ok(code) => if capture {
+            exists|data: Result<Vec<u8>, E>| #[trigger] read.ensures((), data)
+                && out == match data { Ok(bytes) => Ok((code, bytes)), Err(e) => Err(e) }
+        } else {
+            out matches Ok((exit, bytes)) && exit == code && bytes@.len() == 0
+        },
+    },
+{
+    let code = match status { Ok(code) => code, Err(e) => return Err(e) };
+    if !capture { return Ok((code, Vec::new())); }
+    let data = read();
+    assert(read.ensures((), data));
+    match data { Ok(bytes) => Ok((code, bytes)), Err(e) => Err(e) }
+}
+
+/// Header construction precedes this step. Even a failed body conversion
+/// consumes the payload, while a bodyless request keeps urllib's default method.
+pub(super) fn attach_body<'a, T, E, W>(pending: &mut Option<T>, method: &'a str, write: W)
+    -> (out: Result<(), E>)
+    where W: FnOnce(T, &'a str) -> Result<(), E>,
+    requires forall|value: T| write.requires((value, method)),
+    ensures *final(pending) == None::<T>,
+        match *old(pending) {
+            None => out == Ok::<(), E>(()),
+            Some(value) => write.ensures((value, method), out),
+        },
+{
+    match pending.take() {
+        Some(value) => write(value, method),
+        None => Ok(()),
+    }
+}
+
 pub fn http_exit(status: i32) -> (exit: i32)
     ensures exit == if status < 400 { 0int } else { 1int },
 { if status >= 400 { 1 } else { 0 } }
