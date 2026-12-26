@@ -1,7 +1,5 @@
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_snapshot::{
-    self, CheckClass, CheckContext, CheckRunState, Events, LatestCheck,
-};
+use crate::verified_snapshot::{self, CheckContext, CheckRunState, Events, LatestCheck};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -459,7 +457,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e01f98f3635ffa191d66bb1236dd133129f6512f35dc5125ac42c44656531287 Project JSON and page caches for required_run, rerun_job, track_job, missing_workflows and selected_run_pin.
+// verus-boundary cca01039fc4061d65d85e1b26f23b5867646791516fd14d6ac67e544ad7d049b Index selected checks by required slot and encode required_rollup rows. Project GitHub JSON and page caches for required_run and rerun_job.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -498,7 +496,7 @@ pub(crate) fn evaluate_checks(
         .ok_or("missing check rollup field")?;
     let mut current = BTreeMap::new();
     let mut empty_names = BTreeSet::new();
-    let mut required_suites: BTreeMap<&str, (Option<u64>, BTreeSet<u64>)> = BTreeMap::new();
+    let mut required_suites: BTreeMap<usize, (Option<u64>, BTreeSet<u64>)> = BTreeMap::new();
     let mut suites_by_check = BTreeMap::new();
     let mut suites: BTreeMap<u64, (Option<&str>, Vec<u64>)> = BTreeMap::new();
     let pr = &value["data"]["repository"]["pullRequest"];
@@ -835,14 +833,14 @@ pub(crate) fn evaluate_checks(
             }
         }
         if empty {
-            empty_names.insert(name);
+            empty_names.insert(slot);
             continue;
         }
-        let (first_workflow, sources) = required_suites.entry(name).or_default();
+        let (first_workflow, sources) = required_suites.entry(slot).or_default();
         let new_suite = suite["databaseId"]
             .as_u64()
             .is_some_and(|id| sources.insert(id));
-        if let Some(previous) = current.insert(name, state) {
+        if let Some(previous) = current.insert(slot, state) {
             if !verified_snapshot::compatible_required_success(
                 previous,
                 state,
@@ -857,31 +855,27 @@ pub(crate) fn evaluate_checks(
         }
     }
     verified_snapshot::missing_workflows(&target_jobs, &mut unresolved);
-    result.empty_latest = !empty_names.is_empty();
-    let mut states = Vec::with_capacity(required.len());
-    for (slot, name) in required.iter().enumerate() {
-        let waiting = unresolved.contains(&slot);
-        let state = verified_snapshot::required_check_state(
-            current.get(name.as_str()).copied(),
-            result.empty_latest || waiting,
-            empty_names.contains(name.as_str()) || waiting,
-            legacy_receipt,
-        );
-        if let CheckClass::Unknown = verified_snapshot::classify_check(state) {
-            return Err(format!("unknown check conclusion {state}"));
-        }
-        states.push(verified_snapshot::receipt_state(state, legacy_receipt));
-        result.checks.push(json!({"name":name,"state":state}));
-    }
-    let checks = verified_snapshot::fold_required_checks(&states);
-    result.outcome = verified_snapshot::snapshot_outcome_label(
-        verified_snapshot::snapshot_mergeability(state, &result.mergeable, checks),
+    let checks = verified_snapshot::RequiredChecks {
+        observed: current,
+        empty: empty_names,
+        unresolved,
+    };
+    let (empty_latest, outcome) = verified_snapshot::required_rollup(
+        required,
+        &checks,
+        legacy_receipt,
+        state,
+        &result.mergeable,
+        &mut result.checks,
+        |name, state| json!({"name":name,"state":state}),
     );
+    result.empty_latest = empty_latest;
+    result.outcome = outcome.map_err(|raw| format!("unknown check conclusion {raw}"))?;
     let (hold, select_run) = verified_snapshot::pending_actions(
         result.outcome,
         shared,
         events.runs.values().any(|event| !event.target),
-        !unresolved.is_empty(),
+        !checks.unresolved.is_empty(),
         listing.is_some(),
         args.values.contains_key("--run"),
     );

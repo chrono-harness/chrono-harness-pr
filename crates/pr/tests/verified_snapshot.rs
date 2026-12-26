@@ -3049,6 +3049,91 @@ fn readback_needs_a_full_interval_and_time_for_the_next_query() {
     expect_snapshot_true(unlimited.0 == 3_600_000_000_000 && unlimited.1);
 }
 
+#[cfg(verus_keep_ghost)]
+fn required_rows_preserve_order_and_failure_after_a_gap() {
+    use policy::{RequiredChecks, required_rollup};
+    let mut names = Vec::new();
+    names.push("first".to_string());
+    names.push("second".to_string());
+    names.push("last".to_string());
+    let mut checks = RequiredChecks {
+        observed: std::collections::BTreeMap::new(),
+        empty: std::collections::BTreeSet::new(),
+        unresolved: std::collections::BTreeSet::new(),
+    };
+    checks.observed.insert(2, "ERROR");
+    checks.observed.insert(0, "SUCCESS");
+    checks.observed.insert(1, "SUCCESS");
+    checks.unresolved.insert(0);
+    let mut rows = Vec::new();
+    let (empty, outcome) = required_rollup(&names, &checks, false, "OPEN", "UNKNOWN", &mut rows,
+        |name: &String, raw: &str| -> (r: (String, String))
+            ensures r.0@ == name@, r.1@ == raw@,
+        { (name.clone(), raw.to_string()) });
+    assert(checks.class(2, false) == policy::CheckClass::Failed);
+    assert(exists|j: int| 0 <= j < 3 && #[trigger] checks.class(j as usize, false) == policy::CheckClass::Failed) by {
+        let j: int = 2;
+        assert(checks.class(j as usize, false) == policy::CheckClass::Failed);
+    }
+    assert(!empty);
+    assert(outcome matches Ok(s) && s@ == "failed"@);
+    assert(rows@.len() == 3);
+    assert(rows@[0].0@ == "first"@ && rows@[0].1@ == "MISSING"@);
+    assert(rows@[1].0@ == "second"@ && rows@[1].1@ == "SUCCESS"@);
+    assert(rows@[2].0@ == "last"@ && rows@[2].1@ == "ERROR"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_legacy_success_still_projects_the_raw_conclusion() {
+    use policy::{RequiredChecks, required_rollup};
+    let mut names = Vec::new();
+    names.push("audit".to_string());
+    let mut checks = RequiredChecks {
+        observed: std::collections::BTreeMap::new(),
+        empty: std::collections::BTreeSet::new(),
+        unresolved: std::collections::BTreeSet::new(),
+    };
+    checks.observed.insert(0, "SKIPPED");
+    let mut rows = Vec::new();
+    let render = |_: &String, raw: &str| -> (s: String) ensures s@ == raw@ { raw.to_string() };
+    let (_, legacy) = required_rollup(&names, &checks, true, "OPEN", "MERGEABLE", &mut rows, render);
+    assert(rows@.len() == 1 && rows@[0]@ == "SKIPPED"@);
+    let (_, strict) = required_rollup(&names, &checks, false, "OPEN", "MERGEABLE", &mut rows, render);
+    assert(checks.class(0, false) == policy::CheckClass::Failed);
+    assert(checks.has(1, false, policy::CheckClass::Failed));
+    assert(rows@.len() == 2 && rows@[0]@ == "SKIPPED"@ && rows@[1]@ == "SKIPPED"@);
+    let (_, unknown) = required_rollup(&names, &checks, true, "OPEN", "UNKNOWN", &mut rows, render);
+    assert(legacy matches Ok(s) && s@ == "passed"@);
+    assert(strict matches Ok(s) && s@ == "failed"@);
+    assert(unknown matches Ok(s) && s@ == "unknown"@);
+    assert(rows@.len() == 3 && rows@[0]@ == "SKIPPED"@ && rows@[2]@ == "SKIPPED"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn unknown_conclusion_stops_at_the_first_unencodable_row() {
+    use policy::{RequiredChecks, required_rollup};
+    let mut names = Vec::new();
+    names.push("a".to_string());
+    names.push("b".to_string());
+    names.push("c".to_string());
+    let mut checks = RequiredChecks {
+        observed: std::collections::BTreeMap::new(),
+        empty: std::collections::BTreeSet::new(),
+        unresolved: std::collections::BTreeSet::new(),
+    };
+    checks.observed.insert(1, "BAD");
+    checks.observed.insert(2, "LATER");
+    let mut rows = Vec::new();
+    let (_, outcome) = required_rollup(&names, &checks, false, "OPEN", "MERGEABLE", &mut rows,
+        |_: &String, raw: &str| -> (s: String) ensures s@ == raw@ { raw.to_string() });
+    assert(policy::check_class_spec("BAD"@) == policy::CheckClass::Unknown);
+    proof {
+        if rows@.len() > 1 { assert(rows@[1]@ == "BAD"@); assert(false); }
+    }
+    assert(outcome matches Err(e) && e@ == "BAD"@);
+    assert(rows@.len() == 1 && rows@[0]@ == "MISSING"@);
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn required_checks_settle_only_from_compatible_latest_facts() {
     proof {

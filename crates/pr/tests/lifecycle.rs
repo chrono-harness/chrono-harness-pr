@@ -1563,6 +1563,59 @@ fn status_can_bind_an_integration_base_with_the_registered_checks() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn a_third_required_failure_cannot_be_omitted_from_the_outcome() {
+    let mut reply = snapshot();
+    let rows = reply
+        .pointer_mut(CONTEXT_NODES)
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    for (name, state) in [("audit", "ERROR"), ("release", "SUCCESS")] {
+        rows.push(json!({
+            "__typename":"StatusContext","context":name,"state":state,"commit":{"oid":HEAD}
+        }));
+    }
+    let host = Host::new(vec![api(reply)]);
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(host.root.path().join(".chrono-harness/pr.json")).unwrap(),
+    )
+    .unwrap();
+    config["required_checks"] = json!(["release", "chrono / collection", "audit"]);
+    host.write_config(config);
+    let (exit, result) = host.status();
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!((exit, result["outcome"].as_str()), (1, Some("failed")));
+    assert_eq!(
+        result["checks"],
+        json!([
+            {"name":"release","state":"SUCCESS"},
+            {"name":"chrono / collection","state":"SUCCESS"},
+            {"name":"audit","state":"ERROR"}
+        ])
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_missing_check_cannot_hide_a_later_failure_from_the_receipt() {
+    let mut reply = snapshot();
+    reply.pointer_mut(CONTEXT_NODES).unwrap()[0]["conclusion"] = json!("FAILURE");
+    let name = "chrono / collection";
+    let (code, line) = receipt_case(
+        "--protected-receipt",
+        vec![branch_protection(&["absent", name]), api(reply)],
+        HEAD,
+        "10",
+    );
+    assert_eq!(code, 1, "{line}");
+    assert_eq!(
+        line,
+        format!("PR_WATCH_RESULT pr=42 outcome=red check={name} state=FAILURE head_sha={HEAD}\n")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn failure_skipped_and_missing_checks_cannot_pass() {
     for state in [
         "FAILURE",

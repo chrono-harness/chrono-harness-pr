@@ -4115,7 +4115,7 @@ pub fn compatible_required_success(
 }
 
 pub fn missing_check_state(observed: Option<&str>) -> (state: &str)
-    ensures state@ == match observed { Some(state) => state@, None => "MISSING"@ },
+    ensures state == match observed { Some(raw) => raw, None => "MISSING" },
 {
     match observed { Some(state) => state, None => "MISSING" }
 }
@@ -4131,17 +4131,23 @@ pub fn receipt_state(state: &str, legacy: bool) -> (effective: &str)
     if legacy && (same_text(state, "NEUTRAL") || same_text(state, "SKIPPED")) { "SUCCESS" } else { state }
 }
 
+pub open spec fn required_state_spec(observed: Option<&str>, any_empty: bool,
+    same_name_empty: bool, legacy: bool) -> &str
+{
+    match observed {
+        Some(raw) => if !any_empty || (!same_name_empty
+            && check_class_spec(receipt_state_spec(raw@, legacy)) == CheckClass::Failed)
+            { raw } else { "MISSING" },
+        None => "MISSING",
+    }
+}
+
 /// An unresolved suite prevents green. Keep the raw conclusion of a failure
 /// only when its name is independent and the selected policy considers it red.
 pub(crate) fn required_check_state(
     observed: Option<&str>, any_empty: bool, same_name_empty: bool, legacy: bool,
 ) -> (state: &str)
-    ensures state@ == match observed {
-        Some(raw) => if !any_empty || (!same_name_empty
-            && check_class_spec(receipt_state_spec(raw@, legacy)) == CheckClass::Failed)
-            { raw@ } else { "MISSING"@ },
-        None => "MISSING"@,
-    },
+    ensures state == required_state_spec(observed, any_empty, same_name_empty, legacy),
 {
     if !any_empty { return missing_check_state(observed); }
     if let Some(raw) = observed {
@@ -4226,6 +4232,146 @@ pub fn snapshot_mergeability(
     } else {
         checks
     }
+}
+
+mod rollup_inputs {
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Each output uses the required slot, never the map's iteration order.
+pub struct RequiredChecks<'a> {
+    pub observed: BTreeMap<usize, &'a str>,
+    pub empty: BTreeSet<usize>,
+    pub unresolved: BTreeSet<usize>,
+}
+}
+pub(crate) use self::rollup_inputs::RequiredChecks;
+
+impl<'a> RequiredChecks<'a> {
+    pub open spec fn valid(&self) -> bool {
+        btree_map_inv(&self.observed) && btree_set_inv(&self.empty) && btree_set_inv(&self.unresolved)
+    }
+
+    pub open spec fn raw(&self, i: usize, legacy: bool) -> &'a str {
+        let waiting = self.unresolved@.contains(i);
+        required_state_spec(
+            if self.observed@.contains_key(i) { Some(self.observed@[i]) } else { None },
+            !self.empty@.is_empty() || waiting, self.empty@.contains(i) || waiting, legacy)
+    }
+
+    pub open spec fn class(&self, i: usize, legacy: bool) -> CheckClass {
+        check_class_spec(receipt_state_spec(self.raw(i, legacy)@, legacy))
+    }
+
+    pub open spec fn has(&self, n: nat, legacy: bool, class: CheckClass) -> bool {
+        exists|j: int| 0 <= j < n && #[trigger] self.class(j as usize, legacy) == class
+    }
+
+    pub open spec fn verdict(&self, n: nat, legacy: bool,
+        state: Seq<char>, mergeable: Seq<char>) -> Seq<char>
+    {
+        if self.has(n, legacy, CheckClass::Failed) {
+            "failed"@
+        } else if self.has(n, legacy, CheckClass::Pending) {
+            "pending"@
+        } else if state == "OPEN"@ && mergeable == "UNKNOWN"@ { "unknown"@ }
+        else { "passed"@ }
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn check_row<'a, R, F: Fn(&String, &'a str) -> R>(
+    name: &String, raw: &'a str, row: R, project: F,
+) -> bool {
+    check_class_spec(raw@) != CheckClass::Unknown && project.ensures((name, raw), row)
+}
+
+#[verifier::prophetic]
+pub open spec fn ordered_rows<'a, R, F: Fn(&String, &'a str) -> R>(
+    names: Seq<String>, checks: &RequiredChecks<'a>, legacy: bool,
+    before: Seq<R>, rows: Seq<R>, project: F,
+) -> bool {
+    &&& rows.take(before.len() as int) == before
+    &&& before.len() <= rows.len() <= before.len() + names.len()
+    &&& forall|j: int| before.len() <= j < rows.len() ==>
+        check_row(&names[j - before.len()], checks.raw((j - before.len()) as usize, legacy),
+            #[trigger] rows[j], project)
+}
+
+/// Append raw rows in configured order. Fold the effective state of those same
+/// rows, including every row after a pending check. Report the first unknown.
+pub(crate) fn required_rollup<'a, R, F: Fn(&String, &'a str) -> R>(
+    names: &[String], checks: &RequiredChecks<'a>, legacy: bool, state: &str, mergeable: &str,
+    rows: &mut Vec<R>, project: F,
+) -> (out: (bool, Result<&'static str, &'a str>))
+    requires checks.valid(), forall|name: &String, raw: &'a str| project.requires((name, raw)),
+    ensures
+        out.0 == !checks.empty@.is_empty(),
+        ordered_rows(names@, checks, legacy, old(rows)@, final(rows)@, project),
+        match out.1 {
+            Ok(label) => final(rows)@.len() == old(rows)@.len() + names.len()
+                && label@ == checks.verdict(names@.len(), legacy, state@, mergeable@),
+            Err(raw) => {
+                let i = final(rows)@.len() - old(rows)@.len();
+                &&& i < names.len()
+                &&& raw == checks.raw(i as usize, legacy)
+                &&& check_class_spec(raw@) == CheckClass::Unknown
+            },
+        },
+{
+    let any_empty = !checks.empty.is_empty();
+    let mut states = Vec::with_capacity(names.len());
+    assert(rows@.take(rows@.len() as int) =~= rows@);
+    let mut i = 0;
+    while i < names.len()
+        invariant
+            checks.valid(), any_empty == !checks.empty@.is_empty(),
+            forall|name: &String, raw: &'a str| project.requires((name, raw)),
+            i <= names.len(), states@.len() == i, rows@.len() == old(rows)@.len() + i,
+            ordered_rows(names@, checks, legacy, old(rows)@, rows@, project),
+            forall|j: int| 0 <= j < i ==> (#[trigger] states@[j])@
+                == receipt_state_spec(checks.raw(j as usize, legacy)@, legacy),
+        decreases names.len() - i,
+    {
+        let waiting = checks.unresolved.contains(&i);
+        let observed = match checks.observed.get(&i) { Some(s) => Some(*s), None => None };
+        let raw = required_check_state(observed, any_empty || waiting,
+            checks.empty.contains(&i) || waiting, legacy);
+        assert(raw == checks.raw(i, legacy));
+        if matches!(classify_check(raw), CheckClass::Unknown) { return (any_empty, Err(raw)); }
+        states.push(receipt_state(raw, legacy));
+        let row = project(&names[i], raw);
+        assert(project.ensures((&names@[i as int], raw), row));
+        let ghost prev = rows@;
+        rows.push(row);
+        proof {
+            let n = old(rows)@.len();
+            assert(rows@.take(n as int) =~= old(rows)@);
+            assert forall|j: int| n <= j < rows@.len() implies
+                check_row(&names@[j-n], checks.raw((j-n) as usize, legacy), #[trigger] rows@[j], project) by {
+                if j < prev.len() {
+                    assert(check_row(&names@[j-n], checks.raw((j-n) as usize, legacy), prev[j], project));
+                }
+            }
+        }
+        i += 1;
+    }
+    proof {
+        assert forall|class: CheckClass| (exists|j: int| 0 <= j < names.len()
+            && check_class_spec((#[trigger] states@[j])@) == class)
+            == #[trigger] checks.has(names@.len(), legacy, class) by {
+            if exists|j: int| 0 <= j < names.len() && check_class_spec((#[trigger] states@[j])@) == class {
+                let j = choose|j: int| 0 <= j < names.len() && check_class_spec((#[trigger] states@[j])@) == class;
+                assert(checks.class(j as usize, legacy) == class);
+            }
+            if exists|j: int| 0 <= j < names.len() && #[trigger] checks.class(j as usize, legacy) == class {
+                let j = choose|j: int| 0 <= j < names.len() && #[trigger] checks.class(j as usize, legacy) == class;
+                assert(check_class_spec(states@[j]@) == class);
+            }
+        }
+    }
+    let folded = fold_required_checks(&states);
+    let outcome = snapshot_mergeability(state, mergeable, folded);
+    (any_empty, Ok(snapshot_outcome_label(outcome)))
 }
 
 pub fn wait_for_pr(outcome: &str) -> (wait: bool)
