@@ -410,7 +410,7 @@ fn run_target(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 56c0cd37fb40764047d962c816688535d50576fe81c6bbe27abf1fbe7fc4b732 Traverse GitHub rows in run ID order and pass selected JSON fields and source observations to record_action.
+// verus-boundary b80f07d5ecc23b5d698492d8fdcd1c3bcfeb26cf567519db7959744311b7d5fc Project GitHub JSON and source observations into scan_actions and record_action.
 fn action_events(
     pr: &Value,
     result: &Snapshot,
@@ -422,34 +422,36 @@ fn action_events(
     let id = |row: &Value, key: &str| {
         verified_snapshot::positive_id(row[key].as_u64()).ok_or("invalid Actions run ID")
     };
-    let (mut events, mut sequences) = verified_snapshot::start_actions();
-    for (&run_id, run) in runs {
-        let workflow = id(run, "workflow_id")?;
-        if !workflows.contains(&workflow) {
-            continue;
-        }
-        let target = run_target(pr, result, repo, shared, run)?;
-        let conclusion = match run.get("conclusion") {
-            Some(Value::Null) => "",
-            _ => field(run, "/conclusion")?,
-        };
-        let outcome = verified_snapshot::workflow_outcome(
-            field(run, "/status")?,
-            conclusion,
-            field(run, "/head_sha")?,
-            &result.head,
-        );
-        verified_snapshot::record_action(
-            &mut events,
-            &mut sequences,
-            run_id,
-            workflow,
-            target,
-            outcome,
-            || id(run, "run_number"),
-            || Ok((id(run, "check_suite_id")?, id(run, "run_attempt")?)),
-        )?;
-    }
+    let (events, _) = verified_snapshot::scan_actions(
+        runs,
+        workflows,
+        verified_snapshot::start_actions(),
+        |run| run["workflow_id"].as_u64(),
+        |(mut events, mut sequences), run_id, workflow, run| {
+            let target = run_target(pr, result, repo, shared, run)?;
+            let conclusion = match run.get("conclusion") {
+                Some(Value::Null) => "",
+                _ => field(run, "/conclusion")?,
+            };
+            let outcome = verified_snapshot::workflow_outcome(
+                field(run, "/status")?,
+                conclusion,
+                field(run, "/head_sha")?,
+                &result.head,
+            );
+            verified_snapshot::record_action(
+                &mut events,
+                &mut sequences,
+                run_id,
+                workflow,
+                target,
+                outcome,
+                || id(run, "run_number"),
+                || Ok((id(run, "check_suite_id")?, id(run, "run_attempt")?)),
+            )?;
+            Ok((events, sequences))
+        },
+    )?;
     Ok(events)
 }
 

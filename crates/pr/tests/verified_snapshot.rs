@@ -524,6 +524,56 @@ fn only_valid_unique_runs_reach_the_suite(target: bool, sequence: u64) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn only_selected_positive_workflows_can_change_the_accumulator() {
+    let mut selected = std::collections::BTreeSet::new();
+    selected.insert(7u64);
+    let workflow = |row: &Option<u64>| -> (id: Option<u64>) ensures id == *row, { *row };
+    let apply = |_prior: u64, run: u64, w: u64, _row: &Option<u64>| -> (out: Result<u64, String>)
+        ensures out == Ok::<u64, String>(run), { Ok(run) };
+    let row = 41u64;
+    let missing = policy::visit_action((&row, &None), &selected, workflow, apply, 0);
+    let zero = policy::visit_action((&row, &Some(0)), &selected, workflow, apply, 0);
+    let skipped = policy::visit_action((&row, &Some(8)), &selected, workflow, apply, 0);
+    let accepted = policy::visit_action((&row, &Some(7)), &selected, workflow, apply, 0);
+    assert(missing matches Err(e) && e@ == "invalid Actions run ID"@);
+    assert(zero matches Err(e) && e@ == "invalid Actions run ID"@);
+    assert(skipped == Ok::<u64, String>(0));
+    assert(accepted == Ok::<u64, String>(41));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_selected_error_precedes_an_invalid_workflow_in_a_later_run() {
+    let mut selected = std::collections::BTreeSet::new();
+    selected.insert(7u64);
+    let mut runs = std::collections::BTreeMap::new();
+    runs.insert(501u64, 0u64);
+    runs.insert(500u64, 7u64);
+    let workflow = |row: &u64| -> (id: Option<u64>) ensures id == Some(*row), { Some(*row) };
+    let apply = |_prior: (), _run: u64, _w: u64, _row: &u64| -> (out: Result<(), String>)
+        ensures out matches Err(e) && e@ == "bad status"@, { Err("bad status".to_string()) };
+    let result = policy::scan_actions(&runs, &selected, (), workflow, apply);
+    proof {
+        let (rows, states) = choose|rows: Seq<(&u64,&u64)>, states: Seq<()>|
+            #[trigger] policy::action_scan(runs@, selected@, workflow, apply, (), rows, states, result);
+        assert(rows.len() == 2);
+        assert(runs@.contains_key(500u64) && runs@[500u64] == 7);
+        assert(runs@.contains_key(501u64) && runs@[501u64] == 0);
+        assert(rows.contains((&500u64,&7u64)));
+        assert(rows.contains((&501u64,&0u64)));
+        let keys = rows.map_values(|kv: (&u64, &u64)| *kv.0);
+        assert(vstd::std_specs::btree::increasing_seq(keys));
+        assert(keys[0] < keys[1]);
+        assert(*rows[0].0 == 500 && *rows[0].1 == 7);
+        if states.len() > 1 {
+            assert(policy::action_step(rows[0], selected@, workflow, apply, states[0], Ok(states[1])));
+            assert(false);
+        }
+        assert(states.len() == 1);
+    }
+    assert(result matches Err(e) && e@ == "bad status"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn foreign_numbers_are_reserved_but_do_not_displace_target_runs() {
     let (mut events, mut seen) = policy::start_actions();
     let high = || -> (r: Result<u64,&'static str>) ensures r == Ok(900u64), { Ok(900) };
