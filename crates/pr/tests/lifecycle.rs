@@ -2526,6 +2526,75 @@ mod pr_event {
     }
 
     #[test]
+    fn unique_source_needs_every_link_field_unless_merge_evidence_wins() {
+        let mut sole = run(42, 500);
+        sole["pull_requests"].as_array_mut().unwrap().truncate(1);
+        sole["created_at"] = json!("2026-01-02T00:00:00Z");
+        for (path, value) in [
+            ("/base/ref", json!("other")),
+            ("/head/ref", json!("integration/other")),
+            ("/head/sha", json!(OTHER)),
+            ("/number", json!(43)),
+        ] {
+            let mut row = sole.clone();
+            *row["pull_requests"][0].pointer_mut(path).unwrap() = value;
+            if path == "/base/ref" {
+                let host = Host::new(vec![api(observation(false)), runs(vec![row.clone()])]);
+                assert_eq!((host.status().0, host.calls().len()), (0, 2));
+            }
+            row["referenced_workflows"] = json!([]);
+            let host = Host::new(vec![api(observation(false)), runs(vec![row])]);
+            let (exit, result) = host.status();
+            assert_eq!((exit, host.calls().len()), (2, 2), "{path}");
+            assert_eq!(result["outcome"], "unknown");
+            assert_eq!(result["error"], "missing Actions merge evidence");
+        }
+        sole["referenced_workflows"] = json!([]);
+        let host = Host::new(vec![api(observation(false)), runs(vec![sole])]);
+        assert_eq!((host.status().0, host.calls().len()), (0, 2));
+    }
+
+    #[test]
+    fn selected_rerun_pins_its_own_workflow_and_listed_attempt_before_waiting() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let mut extra = run(42, 857);
+        extra["workflow_id"] = json!(8);
+        extra["run_number"] = json!(53);
+        extra["run_attempt"] = json!(2);
+        for (workflow, attempt) in [(8, 1), (7, 2), (8, 2)] {
+            let mut view = push_run();
+            view["workflowDatabaseId"] = json!(workflow);
+            view["event"] = json!("pull_request");
+            view["headBranch"] = json!("integration/change");
+            view["headSha"] = json!(HEAD);
+            view["status"] = json!("completed");
+            view["conclusion"] = json!("success");
+            view["attempt"] = json!(attempt);
+            let host = Host::new(vec![
+                api(observation(true)),
+                runs(vec![extra.clone(), run(43, 500)]),
+                run_view(&view),
+                api(observation(true)),
+                runs(vec![run(42, 500)]),
+            ]);
+            let (exit, result) = host.watch(&args, b"");
+            let calls = host.calls();
+            assert_eq!(calls[2]["args"][2], "857");
+            assert!(host.waits().is_empty());
+            if (workflow, attempt) == (8, 2) {
+                assert_eq!((exit, calls.len()), (0, 5));
+            } else {
+                assert_eq!((exit, calls.len()), (2, 3), "{workflow}/{attempt}");
+                assert_eq!(result["outcome"], "unknown");
+                assert_eq!(
+                    result["error"],
+                    "selected Actions workflow or attempt changed"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pending_required_result_checks_selected_workflow_in_the_same_listing() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         for valid in [false, true] {

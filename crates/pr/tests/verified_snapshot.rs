@@ -2296,6 +2296,56 @@ fn a_selected_error_precedes_an_invalid_workflow_in_a_later_run() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn only_a_missing_link_allows_the_fork_fallback(base: &str) {
+    let row = (Some(42u64), Some("topic"), Some("head"), Some(base));
+    let pr = (42u64, "topic", "head", "dev");
+    let empty = policy::source_link(0, row, pr);
+    let one = policy::source_link(1, row, pr);
+    let many = policy::source_link(2, row, pr);
+    let malformed = policy::source_link(1, (Some(42), Some("topic"), Some("head"), None), pr);
+    let fork = policy::source_association(false, empty, true, false, false);
+    let single = policy::source_association(false, one, true, false, false);
+    let ambiguous = policy::source_association(false, many, true, false, false);
+    let broken = policy::source_association(false, malformed, true, false, false);
+    assert(fork && !ambiguous && !broken);
+    assert(single == (base@ == "dev"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn selected_and_required_runs_share_a_workflow_but_not_a_foreign_maximum() {
+    use policy::{record_action, required_run, selected_run_pin, LatestCheck};
+    let (mut events, mut seen) = policy::start_actions();
+    let high = || -> (r: Result<u64,&'static str>) ensures r == Ok(54u64), { Ok(54) };
+    let low = || -> (r: Result<u64,&'static str>) ensures r == Ok(53u64), { Ok(53) };
+    let ids = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((557u64,2u64)),
+        { Ok((557,2)) };
+    let absent = required_run(&events, 857, None, None, None);
+    let unlisted = selected_run_pin(&events, 857);
+    assert(absent matches Err(e) && e@ == "missing Actions run"@);
+    assert(unlisted matches Err(e) && e@ == "missing selected Actions run"@);
+    let pending = record_action(&mut events, &mut seen, 857, 8, true, Ok("pending"), low, ids);
+    let other = record_action(&mut events, &mut seen, 858, 7, true, Ok("passed"), high, ids);
+    let foreign = record_action(&mut events, &mut seen, 859, 8, false, Ok("passed"), high, ids);
+    assert(pending.is_ok() && other.is_ok() && foreign.is_ok());
+    let mismatch = required_run(&events, 859, Some(8), Some(557), Some(1));
+    let missing = required_run(&events, 857, Some(8), None, None);
+    let check = required_run(&events, 857, Some(8), Some(557), Some(2));
+    let selected = selected_run_pin(&events, 857);
+    let rejected = selected_run_pin(&events, 859);
+    assert(mismatch matches Err(e) && e@ == "Actions suite or attempt mismatch"@);
+    assert(missing matches Err(e) && e@ == "invalid suite"@);
+    assert(check == Ok::<_,&str>(Some((LatestCheck::Unresolved,8u64,2u64))));
+    assert(selected == Ok::<_,&str>((8u64,2u64)));
+    assert(rejected matches Err(e) && e@ == "selected Actions run does not belong to the current PR"@);
+    let next = || -> (r: Result<u64,&'static str>) ensures r == Ok(55u64), { Ok(55) };
+    let newer = record_action(&mut events, &mut seen, 856, 8, true, Ok("passed"), next, ids);
+    let old = required_run(&events, 857, Some(8), Some(557), Some(2));
+    let stale = selected_run_pin(&events, 857);
+    assert(newer.is_ok() && old == Ok::<_,&str>(Some((LatestCheck::Superseded,8u64,2u64))));
+    assert(stale matches Err(e) && e@ == "selected Actions run does not belong to the current PR"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn foreign_numbers_are_reserved_but_do_not_displace_target_runs() {
     let (mut events, mut seen) = policy::start_actions();
     let high = || -> (r: Result<u64,&'static str>) ensures r == Ok(900u64), { Ok(900) };

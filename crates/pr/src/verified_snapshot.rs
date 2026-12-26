@@ -3454,6 +3454,26 @@ pub(crate) fn target_event(
     else { Ok(true) }
 }
 
+/// No links permits a fork or merged-PR fallback. A malformed or ambiguous
+/// link must not be treated as absent.
+pub(crate) fn source_link(count: usize,
+    first: (Option<u64>, Option<&str>, Option<&str>, Option<&str>),
+    expected: (u64, &str, &str, &str),
+) -> (link: Option<bool>)
+    ensures link == if count == 0 { None } else { Some(count == 1
+        && first.0 == Some(expected.0) && first.1.is_some() && first.1.unwrap()@ == expected.1@
+        && first.2.is_some() && first.2.unwrap()@ == expected.2@
+        && first.3.is_some() && first.3.unwrap()@ == expected.3@) },
+{
+    if count == 0 { return None; }
+    if count != 1 || !matches_pr_number(first.0, expected.0) { return Some(false); }
+    match (first.1, first.2, first.3) {
+        (Some(branch), Some(head), Some(base)) => Some(same_text(branch, expected.1)
+            && same_text(head, expected.2) && same_text(base, expected.3)),
+        _ => Some(false),
+    }
+}
+
 /// An empty run list of PRs is permitted on a fork or after an actual merge.
 /// A reported link must still match and shared heads always need a merge ref.
 pub(crate) fn source_association(shared: bool, link: Option<bool>, fork: bool,
@@ -3606,6 +3626,89 @@ impl Events {
     pub(crate) closed spec fn valid(&self) -> bool {
         btree_map_inv(&self.runs) && btree_map_inv(&self.latest)
     }
+}
+
+/// Both consumers use the selected run's own workflow, never the run ID,
+/// suite ID or a newer run belonging to some other workflow.
+fn indexed_run(events: &Events, id: u64) -> (row: Option<(&ActionEvent, Option<u64>)>)
+    requires events.valid(),
+    ensures match row {
+        None => !events.runs@.contains_key(id),
+        Some((event, last)) => events.runs@.contains_key(id) && *event == events.runs@[id]
+            && last == if events.latest@.contains_key(event.workflow) {
+                Some(events.latest@[event.workflow])
+            } else { None },
+    },
+{
+    let event = match events.runs.get(&id) {
+        None => return None,
+        Some(event) => event,
+    };
+    let last = match events.latest.get(&event.workflow) {
+        Some(sequence) => Some(*sequence),
+        None => None,
+    };
+    Some((event, last))
+}
+
+/// Identity errors precede filtering a foreign or superseded check. Hand
+/// the caller the same workflow and attempt for grouping and job lookup.
+pub(crate) fn required_run(events: &Events, id: u64, workflow: Option<u64>,
+    suite: Option<u64>, attempt: Option<u64>,
+) -> (out: Result<Option<(LatestCheck, u64, u64)>, &'static str>)
+    requires events.valid(),
+    ensures out == if !events.runs@.contains_key(id) { Err("missing Actions run") }
+        else if workflow.is_none() { Err("missing Actions workflow") }
+        else if suite.is_none() { Err("invalid suite") }
+        else if attempt.is_none() { Err("missing run attempt") }
+        else {
+            let e = events.runs@[id];
+            if (suite, workflow, attempt) != (Some(e.suite), Some(e.workflow), Some(e.attempt)) {
+                Err("Actions suite or attempt mismatch")
+            } else if !e.target { Ok(None) }
+            else {
+                let state = if !events.latest@.contains_key(e.workflow)
+                    || events.latest@[e.workflow] != e.sequence { LatestCheck::Superseded }
+                else if e.attempt > 1 && !e.completed { LatestCheck::Unresolved }
+                else { LatestCheck::Current };
+                Ok(Some((state, e.workflow, e.attempt)))
+            }
+        },
+{
+    let (event, last) = match indexed_run(events, id) {
+        None => return Err("missing Actions run"),
+        Some(row) => row,
+    };
+    let w = match workflow { Some(w) => w, None => return Err("missing Actions workflow") };
+    let s = match suite { Some(s) => s, None => return Err("invalid suite") };
+    let a = match attempt { Some(a) => a, None => return Err("missing run attempt") };
+    match current_run((s, w, a), (event.suite, event.workflow, event.attempt),
+        event.sequence, last, event.target, event.completed) {
+        Err(e) => Err(e),
+        Ok(None) => Ok(None),
+        Ok(Some(state)) => Ok(Some((state, event.workflow, event.attempt))),
+    }
+}
+
+/// Pin the exact attempt, even when the selected run is still pending.
+pub(crate) fn selected_run_pin(events: &Events, id: u64) -> (out: Result<(u64, u64), &'static str>)
+    requires events.valid(),
+    ensures out == if !events.runs@.contains_key(id) { Err("missing selected Actions run") }
+        else {
+            let e = events.runs@[id];
+            if e.target && events.latest@.contains_key(e.workflow)
+                && events.latest@[e.workflow] == e.sequence { Ok((e.workflow, e.attempt)) }
+            else { Err("selected Actions run does not belong to the current PR") }
+        },
+{
+    let (event, last) = match indexed_run(events, id) {
+        None => return Err("missing selected Actions run"),
+        Some(row) => row,
+    };
+    if !event.target || last != Some(event.sequence) {
+        return Err("selected Actions run does not belong to the current PR");
+    }
+    Ok((event.workflow, event.attempt))
 }
 
 pub(crate) fn start_actions() -> (out: (Events, BTreeSet<(u64, u64)>))
