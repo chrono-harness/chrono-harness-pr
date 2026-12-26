@@ -8,7 +8,9 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::std_specs::btree::{btree_map_inv, btree_set_inv};
+use vstd::std_specs::btree::{btree_map_inv, btree_set_inv, increasing_seq};
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -3306,6 +3308,134 @@ pub(crate) fn record_action<N, I>(
     seen.insert((event.workflow, event.sequence));
     index_action(events, run, event);
     Ok(())
+}
+
+/// A workflow ID is mandatory even on an unrelated row. Only selected
+/// workflows can contribute a run or fail the remaining field observations.
+#[verifier::prophetic]
+pub open spec fn action_step<'a, R: 'a, S, W, A>(
+    row: (&'a u64, &'a R), selected: Set<u64>, workflow: W, apply: A, before: S,
+    after: Result<S, String>,
+) -> bool
+    where W: Fn(&'a R) -> Option<u64>, A: Fn(S, u64, u64, &'a R) -> Result<S, String>,
+{
+    exists|id: Option<u64>| #[trigger] workflow.ensures((row.1,), id) &&
+        match id {
+            Some(w) if w > 0 => if selected.contains(w) {
+                apply.ensures((before, *row.0, w, row.1), after)
+            } else { after == Ok::<S, String>(before) },
+            _ => after matches Err(e) && e@ == "invalid Actions run ID"@,
+        }
+}
+
+pub(crate) fn visit_action<'a, R: 'a, S, W, A>(
+    row: (&'a u64, &'a R), selected: &BTreeSet<u64>, workflow: W, apply: A, state: S,
+) -> (out: Result<S, String>)
+    where W: Fn(&'a R) -> Option<u64>, A: Fn(S, u64, u64, &'a R) -> Result<S, String>,
+    requires btree_set_inv(selected), workflow.requires((row.1,)),
+        forall|w: u64| selected@.contains(w) ==> apply.requires((state, *row.0, w, row.1)),
+    ensures action_step(row, selected@, workflow, apply, state, out),
+{
+    let raw = workflow(row.1);
+    assert(workflow.ensures((row.1,), raw));
+    let w = match positive_id(raw) {
+        Some(w) => w,
+        None => return Err("invalid Actions run ID".to_string()),
+    };
+    if !selected.contains(&w) { return Ok(state); }
+    apply(state, *row.0, w, row.1)
+}
+
+/// Each successful row, including a skipped workflow, contributes one state.
+/// A failed row must immediately follow that successful prefix.
+#[verifier::prophetic]
+pub open spec fn action_prefix<'a, R: 'a, S, W, A>(
+    rows: Seq<(&'a u64, &'a R)>, selected: Set<u64>, workflow: W, apply: A,
+    start: S, states: Seq<S>,
+) -> bool
+    where W: Fn(&'a R) -> Option<u64>, A: Fn(S, u64, u64, &'a R) -> Result<S, String>,
+{
+    &&& 0 < states.len() <= rows.len() + 1
+    &&& states[0] == start
+    &&& forall|i: int| 0 <= i < states.len() - 1 ==>
+        #[trigger] action_step(rows[i], selected, workflow, apply, states[i], Ok(states[i+1]))
+}
+
+#[verifier::prophetic]
+pub open spec fn action_scan<'a, R: 'a, S, W, A>(
+    runs: Map<u64, R>, selected: Set<u64>, workflow: W, apply: A, start: S,
+    rows: Seq<(&'a u64, &'a R)>, states: Seq<S>, out: Result<S, String>,
+) -> bool
+    where W: Fn(&'a R) -> Option<u64>, A: Fn(S, u64, u64, &'a R) -> Result<S, String>,
+{
+    &&& rows.len() == runs.dom().len()
+    &&& forall|k:u64| #[trigger] runs.contains_key(k) ==> rows.contains((&k, &runs[k]))
+    &&& increasing_seq(rows.map_values(|kv: (&u64, &R)| *kv.0))
+    &&& action_prefix(rows, selected, workflow, apply, start, states)
+    &&& match out {
+        Ok(s) => states.len() == rows.len() + 1 && states.last() == s,
+        Err(e) => states.len() <= rows.len() && action_step(rows[states.len()-1],
+            selected, workflow, apply, states.last(), Err(e)),
+    }
+}
+
+/// Walk the existing index once. The row and state histories are ghost values.
+pub(crate) fn scan_actions<'a, R: 'a, S, W, A>(
+    runs: &'a BTreeMap<u64, R>, selected: &BTreeSet<u64>, start: S, workflow: W, apply: A,
+) -> (out: Result<S, String>)
+    where W: Fn(&'a R) -> Option<u64> + Copy, A: Fn(S, u64, u64, &'a R) -> Result<S, String> + Copy,
+    requires btree_map_inv(runs), btree_set_inv(selected),
+        forall|r: &'a R| workflow.requires((r,)),
+        forall|s:S, id:u64, w:u64, r:&'a R| selected@.contains(w) ==> apply.requires((s,id,w,r)),
+    ensures exists|rows: Seq<(&'a u64, &'a R)>, states: Seq<S>|
+        #[trigger] action_scan(runs@, selected@, workflow, apply, start, rows, states, out),
+{
+    let mut iter = runs.iter();
+    let ghost rows = iter.remaining();
+    let ghost mut states = seq![start];
+    let mut state = start;
+    loop
+        invariant
+            btree_set_inv(selected),
+            forall|r: &'a R| workflow.requires((r,)),
+            forall|s:S, id:u64, w:u64, r:&'a R| selected@.contains(w) ==> apply.requires((s,id,w,r)),
+            rows.len() == runs@.dom().len(),
+            forall|k:u64| #[trigger] runs@.contains_key(k) ==> rows.contains((&k, &runs@[k])),
+            increasing_seq(rows.map_values(|kv: (&u64, &R)| *kv.0)),
+            action_prefix(rows, selected@, workflow, apply, start, states),
+            state == states.last(),
+            iter.remaining() == rows.skip((states.len()-1) as int),
+        decreases iter.remaining().len(),
+    {
+        let row = match iter.next() {
+            None => {
+                assert(action_scan(runs@, selected@, workflow, apply, start, rows, states, Ok(state)));
+                return Ok(state);
+            },
+            Some(pair) => pair,
+        };
+        let ghost i = states.len() - 1;
+        assert(row == rows[i]);
+        let next = match visit_action(row, selected, workflow, apply, state) {
+            Err(e) => {
+                assert(action_scan(runs@, selected@, workflow, apply, start, rows, states, Err(e)));
+                return Err(e);
+            },
+            Ok(s) => s,
+        };
+        proof {
+            let before = states;
+            states = states.push(next);
+            assert forall|j:int| 0 <= j < states.len()-1 implies
+                #[trigger] action_step(rows[j], selected@, workflow, apply, states[j], Ok(states[j+1])) by {
+                if j < i {
+                    assert(action_step(rows[j], selected@, workflow, apply, before[j], Ok(before[j+1])));
+                }
+            }
+            assert(iter.remaining() =~= rows.skip(i+1));
+        }
+        state = next;
+    }
 }
 
 /// An absent required job is pending even before its workflow is known.

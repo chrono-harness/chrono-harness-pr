@@ -2490,6 +2490,61 @@ mod pr_event {
     }
 
     #[test]
+    fn a_later_missing_workflow_cannot_hide_or_displace_the_first_error() {
+        for invalid in [false, true] {
+            let mut first = run(42, 500);
+            if invalid {
+                first["status"] = json!("invalid");
+            }
+            let host = Host::new(vec![
+                api(observation(true)),
+                runs(vec![json!({"id":501}), first]),
+            ]);
+            let (code, result) = host.status();
+            assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+            let expected = if invalid {
+                "unknown or inconsistent workflow status"
+            } else {
+                "invalid Actions run ID"
+            };
+            assert_eq!(result["error"], expected);
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_unrelated_event_fails_before_its_missing_conclusion() {
+        let mut row = run(42, 500);
+        row["event"] = json!("push");
+        row.as_object_mut().unwrap().remove("conclusion");
+        let host = Host::new(vec![api(observation(true)), runs(vec![row])]);
+        let (code, result) = host.status();
+        assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(result["error"], "Actions run identity mismatch");
+        assert_eq!(host.calls().len(), 2);
+    }
+
+    #[test]
+    fn selected_run_must_be_latest_in_its_own_workflow() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let mut selected = run(42, 857);
+        selected["workflow_id"] = json!(8);
+        let mut newer = run(42, 858);
+        newer["workflow_id"] = json!(8);
+        let host = Host::new(vec![
+            api(observation(true)),
+            runs(vec![newer, run(43, 500), selected]),
+        ]);
+        let (code, result) = host.watch(&args, b"");
+        assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(
+            result["error"],
+            "selected Actions run does not belong to the current PR"
+        );
+        assert_eq!(host.calls().len(), 2);
+    }
+
+    #[test]
     fn foreign_number_survives_an_intervening_workflow_but_cannot_set_the_maximum() {
         let (mut raw, _, _) = same_name_rerun(false);
         raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
