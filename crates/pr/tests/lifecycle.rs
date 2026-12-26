@@ -1140,6 +1140,28 @@ fn protection_rejects_the_first_bad_field_before_reading_the_pr() {
     let bad_name = "invalid protected check name";
     for (branch, protected, contexts, checks, why) in [
         ("other", true, Value::Null, Value::Null, wrong_branch),
+        (
+            "dev",
+            true,
+            json!([]),
+            json!([{"context":"a","app_id":0},{"context":""}]),
+            bad_name,
+        ),
+        (
+            "dev",
+            true,
+            json!([]),
+            json!([{"context":"a","app_id":null},{"context":"b","app_id":123},
+                {"context":"a","app_id":123},{"context":"x","app_id":0}]),
+            "conflicting required App IDs",
+        ),
+        (
+            "dev",
+            true,
+            json!([]),
+            json!([{"context":"a","app_id":123},{"context":"a","app_id":"123"}]),
+            "invalid required App ID",
+        ),
         ("dev", false, json!([]), json!([]), wrong_branch),
         (
             "dev",
@@ -1869,6 +1891,134 @@ mod pr_event {
         json!({"prefix":["api",path],"stdin":"","stdout":json!({"total_count":1,
             "jobs":[{"id":id,"run_id":500,"run_attempt":attempt,"head_sha":HEAD,
                 "name":NAME,"status":"completed","conclusion":"success"}]}).to_string()})
+    }
+
+    fn protection_rows(checks: Value) -> Value {
+        let mut read = branch_protection(&[]);
+        read["stdout"] = json!(
+            json!({"name":"dev","protected":true,"protection":{
+                "required_status_checks":{"contexts":[],"checks":checks}
+            }})
+            .to_string()
+        );
+        read
+    }
+
+    #[test]
+    fn protection_conflicts_stop_before_snapshot() {
+        let conflict = protection_rows(json!([
+            {"context":NAME,"app_id":15368},{"context":NAME,"app_id":123}
+        ]));
+        // A last-write-wins implementation would accept this green App 123 snapshot.
+        let host = Host::new(vec![conflict.clone(), api(snapshot()), conflict]);
+        let output = host.wait_output(&[&WATCH[..], &["--protected-receipt"]].concat(), b"");
+        assert_eq!(output.status.code(), Some(69));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=required-set attempts=1 head_sha={HEAD}\n"
+            )
+        );
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("conflicting required App IDs")
+        );
+        assert_eq!(
+            host.calls(),
+            [json!({"args":["api","repos/example/host/branches/dev"],"stdin":""})]
+        );
+        assert!(host.waits().is_empty());
+    }
+
+    #[test]
+    fn unrestricted_app_rows_agree_with_a_context_only_confirmation() {
+        let first = protection_rows(json!([
+            {"context":NAME,"app_id":-1},{"context":NAME,"app_id":null},{"context":NAME}
+        ]));
+        let mut last = branch_protection(&[NAME]);
+        let mut body: Value = serde_json::from_str(last["stdout"].as_str().unwrap()).unwrap();
+        body["protection"]["required_status_checks"]["checks"] = json!([]);
+        last["stdout"] = json!(body.to_string());
+        let host = Host::new(vec![first, api(snapshot()), last]);
+        assert_eq!(
+            host.receipt(&[&WATCH[..], &["--protected-receipt"]].concat(), b""),
+            (
+                0,
+                format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+            )
+        );
+        assert_eq!(host.calls().len(), 3);
+        assert!(host.waits().is_empty());
+    }
+
+    #[test]
+    fn protection_conflicts_stop_before_queue() {
+        let conflict = protection_rows(json!([
+            {"context":NAME,"app_id":15368},{"context":NAME,"app_id":123}
+        ]));
+        let mut observed = pending();
+        observed["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+        let host = Host::new(vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(observed),
+            conflict,
+            auto_merge_queue_reply(),
+        ]);
+        let mut args = open_args();
+        args.push("--auto-merge");
+        let (code, result) = host.run(&args);
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(result["error"], "conflicting required App IDs");
+        let calls = host.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(!calls.iter().any(is_auto_merge_call));
+    }
+
+    #[test]
+    fn repeated_app_is_idempotent_and_confirmation_uses_the_fresh_policy() {
+        let first = protection_rows(json!([
+            {"context":NAME,"app_id":15368},{"context":NAME,"app_id":15368}
+        ]));
+        let conflict = protection_rows(json!([
+            {"context":NAME,"app_id":15368},{"context":NAME,"app_id":123}
+        ]));
+        for (last, code) in [(policy(15368), 0), (conflict, 69)] {
+            let host = Host::new(vec![
+                first.clone(),
+                api(observation(true)),
+                runs(vec![run(42, 500)]),
+                last,
+            ]);
+            let output = host.wait_output(&[&WATCH[..], &["--protected-receipt"]].concat(), b"");
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            let line = String::from_utf8(output.stdout).unwrap();
+            if code == 0 {
+                assert_eq!(
+                    line,
+                    format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+                );
+                assert!(output.stderr.is_empty());
+            } else {
+                assert_eq!(
+                    line,
+                    format!(
+                        "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=required-set attempts=1 head_sha={HEAD}\n"
+                    )
+                );
+                assert!(
+                    String::from_utf8(output.stderr)
+                        .unwrap()
+                        .contains("conflicting required App IDs")
+                );
+            }
+            let calls = host.calls();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[3], calls[0]);
+            assert!(host.waits().is_empty());
+        }
     }
 
     #[test]
