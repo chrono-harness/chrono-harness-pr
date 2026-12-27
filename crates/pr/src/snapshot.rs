@@ -377,7 +377,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 242e125715445c9a5bcd5e8685f0921a69b0e73468bbf55a672172daed6dcfbe Bind JSON accessors for project_context, supply readers and render check rows for open_checks, evaluate_required and report_pin.
+// verus-boundary b56ef8ff3d9809469b40b9fa4bfe366ddb954c9864aebf7c36b253de53965569 Bind JSON accessors for project_context and project_suite, move the selected checkRuns, supply readers and render check rows for open_checks, evaluate_required and report_pin.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -523,7 +523,7 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 },
                 |fetch, suite_id, key, origin, latest| {
                     let loaded = read_pages(latest, |cursor| {
-                        let mut reply = verified_snapshot::read_suite(
+                        verified_snapshot::read_suite(
                             &target,
                             suite_id,
                             key,
@@ -536,19 +536,16 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                                 ))
                             },
                             |raw| {
-                                let page = &raw["data"]["node"];
-                                verified_snapshot::SuitePage {
-                                    app: &page["app"],
-                                    run: &page["workflowRun"],
-                                    node: text_at(page, "/id"),
-                                    id: page["databaseId"].as_u64(),
-                                    commit: text_at(page, "/commit/oid"),
-                                    repo: text_at(page, "/commit/repository/nameWithOwner"),
-                                }
+                                verified_snapshot::project_suite(
+                                    raw,
+                                    |value, key| &value[key],
+                                    text_at,
+                                    Value::as_u64,
+                                )
                             },
                             |a, b| a == b,
-                        )?;
-                        Ok(reply["data"]["node"]["checkRuns"].take())
+                            |mut reply, data, node, checks| reply[data][node][checks].take(),
+                        )
                     });
                     (fetch, loaded)
                 },
