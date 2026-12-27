@@ -1996,25 +1996,30 @@ pub open spec fn pending_run_status(text: Seq<char>) -> bool {
     text == "waiting"@ || text == "in_progress"@
 }
 
+pub open spec fn workflow_result(status: &str, conclusion: &str, head: &str, expected: &str,
+    out: Result<&'static str, &'static str>) -> bool
+{
+    match out {
+        Err(error) => if status@ == "completed"@ {
+            !completed_conclusion(conclusion@) && error@ == "unknown completed workflow conclusion"@
+        } else {
+            (!pending_run_status(status@) || conclusion@ != ""@) &&
+                error@ == "unknown or inconsistent workflow status"@
+        },
+        Ok(value) => {
+            (if status@ == "completed"@ { completed_conclusion(conclusion@) }
+             else { pending_run_status(status@) && conclusion@ == ""@ }) &&
+            value@ == (if head@ != expected@ { "stale"@ } else if status@ == "completed"@ {
+                if conclusion@ == "success"@ { "passed"@ } else { "failed"@ }
+            } else { "pending"@ })
+        },
+    }
+}
+
 /// Validate the provider's observation before reporting its outcome.
 pub fn workflow_outcome(status: &str, conclusion: &str, head: &str, expected: &str)
     -> (out: Result<&'static str, &'static str>)
-    ensures
-        match out {
-            Err(error) => if status@ == "completed"@ {
-                !completed_conclusion(conclusion@) && error@ == "unknown completed workflow conclusion"@
-            } else {
-                (!pending_run_status(status@) || conclusion@ != ""@) &&
-                    error@ == "unknown or inconsistent workflow status"@
-            },
-            Ok(value) => {
-                (if status@ == "completed"@ { completed_conclusion(conclusion@) }
-                 else { pending_run_status(status@) && conclusion@ == ""@ }) &&
-                value@ == (if head@ != expected@ { "stale"@ } else if status@ == "completed"@ {
-                    if conclusion@ == "success"@ { "passed"@ } else { "failed"@ }
-                } else { "pending"@ })
-            },
-        },
+    ensures workflow_result(status, conclusion, head, expected, out),
 {
     let completed = same_text(status, "completed");
     if completed {
@@ -6174,6 +6179,116 @@ fn index_action(events: &mut Events, run: u64, event: ActionEvent)
     events.runs.insert(run, event);
 }
 
+/// Explicit JSON null means an empty conclusion. Absence and type errors do not.
+/// Read the status and head in order before classifying even an unknown status.
+pub(crate) fn action_outcome<'a, F>(expected: &str, field: F)
+    -> (out: Result<&'static str, &'static str>)
+    where F: Fn(&'static str) -> (bool, Option<&'a str>),
+    requires
+        field.requires(("conclusion",)),
+        forall|c: (bool, Option<&'a str>)| #[trigger] field.ensures(("conclusion",), c)
+            && (c.0 || c.1.is_some()) ==> field.requires(("status",)),
+        forall|c: (bool, Option<&'a str>), s: (bool, Option<&'a str>)|
+            #[trigger] field.ensures(("conclusion",), c) && (c.0 || c.1.is_some())
+            && #[trigger] field.ensures(("status",), s) && s.1.is_some() ==> field.requires(("head_sha",)),
+    ensures exists|c: (bool, Option<&'a str>)| #[trigger] field.ensures(("conclusion",), c) &&
+        if !c.0 && c.1.is_none() { out == Err::<&str,&str>("invalid remote field /conclusion") }
+        else { exists|s: (bool, Option<&'a str>)| #[trigger] field.ensures(("status",), s) &&
+            match s.1 {
+                None => out == Err::<&str,&str>("invalid remote field /status"),
+                Some(status) => exists|h: (bool, Option<&'a str>)| #[trigger] field.ensures(("head_sha",), h)
+                    && match h.1 {
+                        None => out == Err::<&str,&str>("invalid remote field /head_sha"),
+                        Some(head) => workflow_result(status, if c.0 { "" } else { c.1.unwrap() },
+                            head, expected, out),
+                    },
+            }
+        },
+{
+    let c = field("conclusion");
+    assert(field.ensures(("conclusion",), c));
+    let conclusion = match c {
+        (true, _) => "",
+        (false, Some(value)) => value,
+        _ => return Err("invalid remote field /conclusion"),
+    };
+    let s = field("status");
+    assert(field.ensures(("status",), s));
+    let Some(status) = s.1 else { return Err("invalid remote field /status"); };
+    let h = field("head_sha");
+    assert(field.ensures(("head_sha",), h));
+    let Some(head) = h.1 else { return Err("invalid remote field /head_sha"); };
+    workflow_outcome(status, conclusion, head, expected)
+}
+
+pub(crate) fn action_number<F: FnOnce(&'static str) -> Option<u64>>(field: F)
+    -> (out: Result<u64, &'static str>)
+    requires field.requires(("run_number",)),
+    ensures exists|raw: Option<u64>| #[trigger] field.ensures(("run_number",), raw) &&
+        out == match raw { Some(n) if n > 0 => Ok(n), _ => Err("invalid Actions run ID") },
+{
+    let raw = field("run_number");
+    assert(field.ensures(("run_number",), raw));
+    match positive_id(raw) { Some(n) => Ok(n), None => Err("invalid Actions run ID") }
+}
+
+/// A duplicate sequence never reaches either identity read.
+pub(crate) fn action_identity<F: Fn(&'static str) -> Option<u64>>(field: F)
+    -> (out: Result<(u64,u64), &'static str>)
+    requires field.requires(("check_suite_id",)),
+        forall|n: u64| n > 0 && #[trigger] field.ensures(("check_suite_id",), Some(n))
+            ==> field.requires(("run_attempt",)),
+    ensures exists|raw: Option<u64>| #[trigger] field.ensures(("check_suite_id",), raw) &&
+        match raw {
+            Some(suite) if suite > 0 => exists|a: Option<u64>| #[trigger] field.ensures(("run_attempt",), a)
+                && out == match a {
+                    Some(n) if n > 0 => Ok((suite,n)), _ => Err("invalid Actions run ID"),
+                },
+            _ => out == Err::<(u64,u64),&str>("invalid Actions run ID"),
+        },
+{
+    let raw = field("check_suite_id");
+    assert(field.ensures(("check_suite_id",), raw));
+    let Some(suite) = positive_id(raw) else { return Err("invalid Actions run ID"); };
+    let a = field("run_attempt");
+    assert(field.ensures(("run_attempt",), a));
+    let Some(attempt) = positive_id(a) else { return Err("invalid Actions run ID"); };
+    Ok((suite, attempt))
+}
+
+#[verifier::prophetic]
+pub open spec fn recorded_action<N, I>(
+    events: &Events, seen: &BTreeSet<(u64,u64)>, run: u64, workflow: u64,
+    target: bool, outcome: Result<&'static str, &'static str>, number: N, identity: I,
+    next: &Events, keys: &BTreeSet<(u64,u64)>, out: Result<(), &'static str>,
+) -> bool
+    where N: FnOnce() -> Result<u64, &'static str>,
+          I: FnOnce() -> Result<(u64,u64), &'static str>,
+{
+    match outcome {
+        Err(e) => out == Err::<(), &str>(e),
+        Ok(state) => exists|seq: Result<u64, &'static str>| #[trigger] number.ensures((), seq)
+            && match seq {
+                Err(e) => out == Err::<(), &str>(e),
+                Ok(n) => if seen@.contains((workflow, n)) {
+                    out == Err::<(), &str>("duplicate Actions run number")
+                } else {
+                    exists|ids: Result<(u64, u64), &'static str>| #[trigger] identity.ensures((), ids)
+                        && match ids {
+                            Err(e) => out == Err::<(), &str>(e),
+                            Ok((suite, attempt)) => out.is_ok()
+                                && keys@ == seen@.insert((workflow, n))
+                                && next.latest@ == latest_after(events.latest@, workflow, n, target)
+                                && next.runs@ == events.runs@.insert(run, ActionEvent {
+                                    suite, workflow, sequence: n, attempt, target,
+                                    completed: state@ != "pending"@,
+                                }),
+                        }
+                },
+            },
+    }
+}
+
 /// Check freshness at the original decision point. Publish the key and
 /// both indexes together only after the suite and attempt have succeeded.
 pub(crate) fn record_action<N, I>(
@@ -6190,28 +6305,8 @@ pub(crate) fn record_action<N, I>(
     ensures
         final(events).valid(), btree_set_inv(final(seen)),
         out.is_err() ==> *final(events) == *old(events) && *final(seen) == *old(seen),
-        match outcome {
-            Err(e) => out == Err::<(), &str>(e),
-            Ok(state) => exists|seq: Result<u64, &'static str>| #[trigger] number.ensures((), seq)
-                && match seq {
-                    Err(e) => out == Err::<(), &str>(e),
-                    Ok(n) => if old(seen)@.contains((workflow, n)) {
-                        out == Err::<(), &str>("duplicate Actions run number")
-                    } else {
-                        exists|ids: Result<(u64, u64), &'static str>| #[trigger] identity.ensures((), ids)
-                            && match ids {
-                                Err(e) => out == Err::<(), &str>(e),
-                                Ok((suite, attempt)) => out.is_ok()
-                                    && final(seen)@ == old(seen)@.insert((workflow, n))
-                                    && final(events).latest@ == latest_after(old(events).latest@, workflow, n, target)
-                                    && final(events).runs@ == old(events).runs@.insert(run, ActionEvent {
-                                        suite, workflow, sequence: n, attempt, target,
-                                        completed: state@ != "pending"@,
-                                    }),
-                            }
-                    },
-                },
-        },
+        recorded_action(old(events), old(seen), run, workflow, target,
+            outcome, number, identity, final(events), final(seen), out),
 {
     let prior = &*seen;
     let fresh = |key: (u64, u64)| -> (yes: bool)
@@ -6226,6 +6321,43 @@ pub(crate) fn record_action<N, I>(
     seen.insert((event.workflow, event.sequence));
     index_action(events, run, event);
     Ok(())
+}
+
+/// Target errors retain their original text and bypass all remaining fields.
+/// Otherwise pass this row's classification and readers to the same transaction.
+pub(crate) fn record_observation<O, N, I>(
+    events: &mut Events, seen: &mut BTreeSet<(u64,u64)>, run: u64, workflow: u64,
+    target: Result<bool,String>, observe: O, number: N, identity: I,
+) -> (out: Result<(),String>)
+    where O: FnOnce() -> Result<&'static str, &'static str>,
+          N: FnOnce() -> Result<u64, &'static str>,
+          I: FnOnce() -> Result<(u64,u64), &'static str>,
+    requires old(events).valid(), btree_set_inv(old(seen)),
+        target.is_ok() ==> observe.requires(()),
+        forall|s: Result<&'static str,&'static str>| target.is_ok() && s.is_ok() && #[trigger] observe.ensures((), s)
+            ==> number.requires(()),
+        forall|s: Result<&'static str,&'static str>, n: u64| target.is_ok() && s.is_ok() && #[trigger] observe.ensures((), s)
+            && #[trigger] number.ensures((), Ok(n)) && !old(seen)@.contains((workflow,n))
+            ==> identity.requires(()),
+    ensures final(events).valid(), btree_set_inv(final(seen)),
+        out.is_err() ==> *final(events) == *old(events) && *final(seen) == *old(seen),
+        match target {
+            Err(e) => out == Err::<(),String>(e),
+            Ok(selected) => exists|state: Result<&'static str,&'static str>, result: Result<(),&'static str>|
+                observe.ensures((),state) &&
+                #[trigger] recorded_action(old(events), old(seen), run, workflow, selected,
+                    state, number, identity, final(events), final(seen), result)
+                && match result {
+                    Err(reason) => out matches Err(e) && e@ == reason@,
+                    Ok(()) => out.is_ok(),
+                },
+        },
+{
+    let selected = match target { Err(e) => return Err(e), Ok(value) => value };
+    let state = observe();
+    assert(observe.ensures((),state));
+    let result = record_action(events, seen, run, workflow, selected, state, number, identity);
+    match result { Err(reason) => Err(reason.to_string()), Ok(()) => Ok(()) }
 }
 
 /// A workflow ID is mandatory even on an unrelated row. Only selected
