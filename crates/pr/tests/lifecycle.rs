@@ -3936,6 +3936,127 @@ mod pr_event {
     }
 
     #[test]
+    fn a_bad_continuation_stops_before_the_selected_run() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let (first, mut last) = context_pages();
+        last["data"]["repository"]["object"]["oid"] = json!(OTHER);
+        let host = Host::new(vec![api(first), api(last), runs(vec![])]);
+        let (exit, result) = host.watch(&args, b"");
+        let calls = host.calls();
+        assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(result["error"], "check continuation identity mismatch");
+        assert_eq!(result["checks"], json!([]));
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[1]["args"]
+                .as_array()
+                .unwrap()
+                .ends_with(&[json!("-f"), json!("cursor=c1")])
+        );
+        assert!(host.waits().is_empty());
+    }
+
+    #[test]
+    fn selected_run_scan_failure_survives_both_listing_paths() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        for delayed in [false, true] {
+            let mut raw = observation(true);
+            if delayed {
+                raw["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+            }
+            let mut selected = run(42, 857);
+            selected["workflow_id"] = json!(8);
+            selected["referenced_workflows"] = json!([]);
+            let host = Host::new(vec![
+                api(raw),
+                runs(vec![selected, run(43, 500)]),
+                run_view(&push_run()),
+            ]);
+            let (exit, result) = host.watch(&args, b"");
+            assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(
+                result["error"], "missing Actions merge evidence",
+                "{delayed}"
+            );
+            assert_eq!(result["checks"], json!([]));
+            assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+            assert_eq!(host.calls().len(), 2);
+            assert!(host.waits().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_third_attempt_must_match_before_wait_and_at_readback() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let mut selected = run(42, 857);
+        selected["workflow_id"] = json!(8);
+        selected["run_attempt"] = json!(3);
+        selected["status"] = json!("in_progress");
+        selected["conclusion"] = Value::Null;
+        for (initial, workflow, exit, count) in [(2, 8, 2, 3), (3, 9, 2, 5), (3, 8, 0, 7)] {
+            let mut view = push_run();
+            view["workflowDatabaseId"] = json!(8);
+            view["event"] = json!("pull_request");
+            view["headBranch"] = json!("integration/change");
+            view["headSha"] = json!(HEAD);
+            view["attempt"] = json!(initial);
+            let mut last = view.clone();
+            last["workflowDatabaseId"] = json!(workflow);
+            last["status"] = json!("completed");
+            last["conclusion"] = json!("success");
+            last["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/3");
+            let host = Host::new(vec![
+                api(observation(true)),
+                runs(vec![selected.clone(), run(43, 500)]),
+                run_view(&view),
+                json!({"prefix":["run","watch"]}),
+                run_view(&last),
+                api(observation(true)),
+                runs(vec![run(42, 500)]),
+            ]);
+            let (code, result) = host.watch(&args, b"");
+            let calls = host.calls();
+            assert_eq!((code, calls.len()), (exit, count), "{result}");
+            assert_eq!(result["receipts"].as_array().unwrap().len(), count);
+            assert_eq!(calls[2]["args"][2], "857");
+            if initial == 3 {
+                assert_eq!(
+                    calls[3]["args"],
+                    json!([
+                        "run",
+                        "watch",
+                        "857",
+                        "--repo",
+                        "example/host",
+                        "--interval",
+                        "60",
+                        "--compact"
+                    ])
+                );
+                assert_eq!(calls[3]["stdin"], "");
+                assert!(
+                    calls[4]["args"]
+                        .as_array()
+                        .unwrap()
+                        .ends_with(&[json!("--attempt"), json!("3")])
+                );
+            }
+            if exit == 0 {
+                assert_eq!(result["outcome"], "passed");
+                assert_eq!(result["run"], last);
+            } else {
+                assert_eq!(result["outcome"], "unknown");
+                assert_eq!(
+                    result["error"],
+                    "selected Actions workflow or attempt changed"
+                );
+            }
+            assert!(host.waits().is_empty());
+        }
+    }
+
+    #[test]
     fn selected_rerun_pins_its_own_workflow_and_listed_attempt_before_waiting() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         let mut extra = run(42, 857);

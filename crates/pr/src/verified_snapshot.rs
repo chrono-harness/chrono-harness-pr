@@ -6893,6 +6893,39 @@ pub(crate) fn finish_required<'a, R, T, F: Fn(&String, &'a str) -> T>(
 type Pin = Option<(u64,u64)>;
 type PinResult = Result<Pin, String>;
 
+/// The page reader distinguishes a terminal PR from an empty connection.
+/// Only a successful evaluation can replace the binding used by run-watch.
+pub(crate) fn deliver_rollup<'a,T,S,F>(
+    opened: (S, Result<Option<(Target<'a>,Vec<T>)>,String>), pin: &mut Pin, evaluate: F,
+) -> (out: Result<(),String>)
+    where F: FnOnce(S,Target<'a>,Vec<T>,Pin) -> PinResult,
+    requires opened.1 matches Ok(Some((target,rows))) ==>
+        evaluate.requires((opened.0,target,rows,*old(pin))),
+    ensures match opened.1 {
+        Err(e) => out == Err::<(),String>(e) && *final(pin) == *old(pin),
+        Ok(None) => out.is_ok() && *final(pin) == *old(pin),
+        Ok(Some((target,rows))) => match out {
+            Err(e) => *final(pin) == *old(pin)
+                && evaluate.ensures((opened.0,target,rows,*old(pin)),Err(e)),
+            Ok(()) => evaluate.ensures((opened.0,target,rows,*old(pin)),Ok(*final(pin))),
+        },
+    },
+{
+    let (target,rows) = match opened.1 {
+        Err(e) => return Err(e),
+        Ok(None) => return Ok(()),
+        Ok(Some(pair)) => pair,
+    };
+    let reply = evaluate(opened.0,target,rows,*pin);
+    match reply {
+        Err(e) => Err(e),
+        Ok(selected) => {
+            *pin = selected;
+            Ok(())
+        },
+    }
+}
+
 pub open spec fn pinned(events: &Events, id: u64, result: PinResult) -> bool {
     match pin_result(events, id) {
         Ok(pair) => result == Ok::<Pin,String>(Some(pair)),

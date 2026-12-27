@@ -3606,6 +3606,118 @@ fn null_rollup_returns_the_bound_target_and_empty_rows_without_reading() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn opening_failures_and_terminal_outcomes_preserve_the_original_pin() {
+    use policy::{deliver_rollup, Target};
+    let mut pin = Some((7u64,2u64));
+    let skip = |s:u8,_:Target,_:Vec<u8>,_:Option<(u64,u64)>| -> (r:Result<Option<(u64,u64)>,String>)
+        requires s == 99,
+    { Ok(None) };
+    let rejected = deliver_rollup((4u8,Err("continuation".to_string())),&mut pin,skip);
+    assert(rejected matches Err(e) && e@ == "continuation"@);
+    assert(pin == Some((7u64,2u64)));
+    let terminal = deliver_rollup((5u8,Ok(None)),&mut pin,skip);
+    assert(terminal.is_ok() && pin == Some((7u64,2u64)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn opened_rows_carry_the_reader_target_and_prior_to_the_same_pin_or_error(
+    fail:bool, selected:bool, empty:bool,
+) {
+    use policy::{deliver_rollup, open_checks, matches_attempt, RollupInput, Target};
+    let page = 9u8;
+    let input = RollupInput { observed:"head", state:"OPEN", mergeable:"MERGEABLE", allow_conflict:false,
+        commit:Some("head"), rollup:Some((empty,&page)), base:Some("dev"), number:31, repo:"source",
+        head:"head", recorded:"record", protected:true, auto:false };
+    let mut outcome = "pending";
+    let opened = open_checks(input,&mut outcome,4u8,
+        |s:u8,_:&Target,p:&u8| -> (reply:(u8,Result<Vec<u8>,String>))
+            ensures s == 4 && *p == 9 ==> reply.0 == 5 && (reply.1 matches Ok(v) && v@ == seq![9u8,2u8]),
+        {
+            let mut rows = Vec::new();
+            rows.push(*p); rows.push(2u8);
+            assert(rows@ =~= seq![*p,2u8]);
+            (5,Ok(rows))
+        });
+    assert(opened.1 matches Ok(Some((t,v))) && t.number == 31 && t.protected && !t.auto);
+    if empty {
+        assert(opened.0 == 4 && (opened.1 matches Ok(Some((_,v))) && v@ =~= Seq::<u8>::empty()));
+    } else {
+        assert(opened.0 == 5 && (opened.1 matches Ok(Some((_,v))) && v@ == seq![9u8,2u8]));
+    }
+    let mut pin = Some((7u64,2u64));
+    let finish = |s:u8,t:Target,rows:Vec<u8>,prior:Option<(u64,u64)>|
+        -> (r:Result<Option<(u64,u64)>,String>)
+        requires
+            s == (if empty { 4u8 } else { 5u8 }),
+            rows@ == (if empty { Seq::<u8>::empty() } else { seq![9u8,2u8] }),
+            t.number == 31 && t.repo@ == "source"@ && t.base@ == "dev"@ && t.head@ == "head"@
+                && t.recorded@ == "record"@ && t.protected && !t.auto,
+            prior == Some((7u64,2u64)),
+        ensures if fail { r matches Err(e) && e@ == "selection"@ }
+            else { r == Ok::<_,String>(if selected { Some((8u64,3u64)) } else { prior }) },
+    {
+        if fail { Err("selection".to_string()) }
+        else if selected { Ok(Some((8,3))) } else { Ok(prior) }
+    };
+    let result = deliver_rollup(opened,&mut pin,finish);
+    if fail {
+        assert(result matches Err(e) && e@ == "selection"@);
+        assert(pin == Some((7u64,2u64)));
+    } else {
+        assert(result.is_ok());
+        let new_attempt = matches_attempt(pin,8,3);
+        let previous = matches_attempt(pin,7,2);
+        let mixed = matches_attempt(pin,8,2);
+        assert(new_attempt == selected && previous != selected && !mixed);
+        assert(pin == if selected { Some((8u64,3u64)) } else { Some((7u64,2u64)) });
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn an_indexed_run_reaches_the_waiter_only_for_its_own_pr(current:bool, select:bool) {
+    use std::collections::{BTreeMap,BTreeSet};
+    use policy::{deliver_rollup, matches_attempt, record_action, resolve_pin, Target};
+    let target = Target { number:42, repo:"repo", head:"head", base:"dev",
+        recorded:"head", protected:false, auto:false };
+    let mut pin = None;
+    let status = deliver_rollup((857u64,Ok(Some((target,Vec::<u8>::new())))),&mut pin,
+        |id:u64,_:Target,_:Vec<u8>,prior:Option<(u64,u64)>| -> (out:Result<Option<(u64,u64)>,String>)
+            requires id == 857 && prior.is_none(),
+            ensures if !select { out == Ok::<Option<(u64,u64)>,String>(None) }
+                else if current { out == Ok::<_,String>(Some((8u64,3u64))) }
+                else { out matches Err(e) && e@ == "selected Actions run does not belong to the current PR"@ },
+        {
+            let (mut events, mut seen) = policy::start_actions();
+            let number = || -> (n:Result<u64,&'static str>) ensures n == Ok(53u64), { Ok(53) };
+            let ids = || -> (r:Result<(u64,u64),&'static str>) ensures r == Ok((557u64,3u64)), { Ok((557,3)) };
+            let inserted = record_action(&mut events,&mut seen,857,8,current,Ok("pending"),number,ids);
+            assert(inserted.is_ok());
+            let head = "head".to_string();
+            let rev = policy::RunRevision { pr_head:&head, live:&head, shared:false, merge:None };
+            let choose = || -> (r:Result<u64,String>) ensures r == Ok(id), { Ok(id) };
+            let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+                ensures r.0 == 1, r.1.is_err(), { (1, Err("unexpected listing".to_string())) };
+            let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+                ensures r.is_err(), { Err("unexpected scan".to_string()) };
+            let selected = policy::Selection { select, events, listing:None };
+            let (n,result) = resolve_pin(selected,prior,choose,&rev,0u8,read,|w:&u64| Some(*w),scan);
+            assert(n == 0);
+            result
+        });
+    if !select {
+        assert(status.is_ok() && pin.is_none());
+    } else if current {
+        let same = matches_attempt(pin,8,3);
+        let earlier = matches_attempt(pin,8,2);
+        let other = matches_attempt(pin,9,3);
+        assert(status.is_ok() && same && !earlier && !other);
+    } else {
+        assert(status matches Err(e) && e@ == "selected Actions run does not belong to the current PR"@);
+        assert(pin.is_none());
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn check_reader_receives_the_target_and_returns_the_same_rows_or_error(fail:bool) {
     use policy::{RollupInput,Target,open_checks};
     let page = 9u8;
