@@ -2202,6 +2202,75 @@ mod pr_event {
     }
 
     #[test]
+    fn the_second_required_name_uses_its_own_app_for_both_context_types() {
+        for (app, legacy, green) in [
+            (123, true, false),
+            (-1, true, true),
+            (123, false, true),
+            (456, false, false),
+        ] {
+            let protection = protection_rows(json!([
+                {"context":NAME,"app_id":app},{"context":"audit","app_id":-1}
+            ]));
+            let mut value = snapshot();
+            let rows = value
+                .pointer_mut(CONTEXT_NODES)
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            if legacy {
+                rows[0] = json!({"__typename":"StatusContext","context":NAME,"state":"SUCCESS","commit":{"oid":HEAD}});
+            }
+            rows.push(json!({"__typename":"StatusContext","context":"audit","state":"SUCCESS","commit":{"oid":HEAD}}));
+            let host = Host::new(vec![protection.clone(), api(value), protection]);
+            let (exit, line) = host.receipt(
+                &[
+                    &WATCH[..],
+                    &["--protected-receipt", "--timeout-seconds", "10"],
+                ]
+                .concat(),
+                b"",
+            );
+            let calls = host.calls();
+            if green {
+                assert_eq!(
+                    (exit, line),
+                    (
+                        0,
+                        format!("PR_WATCH_RESULT pr=42 outcome=green head_sha={HEAD}\n")
+                    )
+                );
+                assert_eq!(calls.len(), 3);
+                assert_eq!(calls[0], calls[2]);
+                assert!(host.waits().is_empty());
+            } else {
+                assert_eq!(
+                    (exit, line),
+                    (
+                        124,
+                        format!(
+                            "PR_WATCH_RESULT pr=42 outcome=timeout pending=0 missing=1 head_sha={HEAD}\n"
+                        )
+                    )
+                );
+                assert_eq!(calls.len(), 2);
+                assert_deadline(&host, &[], 2);
+            }
+            assert_eq!(
+                calls[0]["args"],
+                json!(["api", "repos/example/host/branches/dev"])
+            );
+            assert_eq!(calls[1]["args"][1], "graphql");
+            assert!(
+                calls[1]["args"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(format!("head={HEAD}")))
+            );
+        }
+    }
+
+    #[test]
     fn protection_conflicts_stop_before_snapshot() {
         let conflict = protection_rows(json!([
             {"context":NAME,"app_id":15368},{"context":NAME,"app_id":123}
@@ -4158,6 +4227,133 @@ fn repeated_success_requires_distinct_suites_of_the_same_workflow() {
         checks.push(second);
         assert_eq!(Host::new(vec![api(value)]).status().0, expected_exit);
     }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_legacy_success_requires_its_own_commit_before_state_and_context() {
+    let name = "chrono / collection";
+    for (oid, state, reason) in [
+        (json!(OTHER), json!("SUCCESS"), "status commit mismatch"),
+        (json!(OTHER), json!("INVALID"), "status commit mismatch"),
+        (Value::Null, Value::Null, "invalid remote field /commit/oid"),
+        (json!(HEAD), Value::Null, "invalid remote field /state"),
+        (json!(HEAD), json!("INVALID"), "unknown commit status"),
+    ] {
+        let mut value = snapshot();
+        *value.pointer_mut(CONTEXT_NODES).unwrap() = json!([{
+            "__typename":"StatusContext","context":name,"state":state,"commit":{"oid":oid}
+        }]);
+        let host = Host::new(vec![api(value)]);
+        let (exit, result) = host.status();
+        assert_eq!(
+            (exit, result["outcome"].as_str()),
+            (2, Some("unknown")),
+            "{result}"
+        );
+        assert_eq!(result["error"], reason);
+        assert_eq!(result["checks"], json!([]));
+        assert_eq!(
+            (
+                host.calls().len(),
+                result["receipts"].as_array().unwrap().len()
+            ),
+            (1, 1)
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn context_errors_precede_optional_filtering_and_later_suite_reads() {
+    for (kind, context, state, reason) in [
+        (
+            json!("StatusContext"),
+            json!("optional"),
+            json!("UNKNOWN"),
+            "unknown commit status",
+        ),
+        (
+            json!("StatusContext"),
+            Value::Null,
+            json!("INVALID"),
+            "unknown commit status",
+        ),
+        (
+            json!("StatusContext"),
+            Value::Null,
+            json!("SUCCESS"),
+            "invalid remote field /context",
+        ),
+        (
+            json!("StatusContext"),
+            json!(""),
+            json!("PENDING"),
+            "empty or ambiguous check name",
+        ),
+        (
+            json!("Other"),
+            json!("optional"),
+            json!("SUCCESS"),
+            "unknown check context type",
+        ),
+        (
+            Value::Null,
+            json!("optional"),
+            json!("SUCCESS"),
+            "invalid remote field /__typename",
+        ),
+    ] {
+        let mut value = snapshot();
+        let rows = value
+            .pointer_mut(CONTEXT_NODES)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        let suite = &mut rows[0]["checkSuite"];
+        suite["id"] = json!("next-suite");
+        suite["checkRuns"]["totalCount"] = json!(2);
+        suite["checkRuns"]["pageInfo"] = json!({"hasNextPage":true,"endCursor":"next"});
+        rows.insert(
+            0,
+            json!({"__typename":kind,"context":context,"state":state,"commit":{"oid":HEAD}}),
+        );
+        let host = Host::new(vec![
+            api(value),
+            api(json!({"errors":[{"message":"later"}]})),
+        ]);
+        let (exit, result) = host.status();
+        assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(result["error"], reason);
+        assert_eq!(result["checks"], json!([]));
+        let calls = host.calls();
+        assert_eq!(
+            (calls.len(), result["receipts"].as_array().unwrap().len()),
+            (1, 1)
+        );
+        assert!(
+            calls[0]["args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("head={HEAD}")))
+        );
+        assert_eq!(calls[0]["stdin"], "");
+    }
+    let (first, mut last) = context_pages();
+    last.pointer_mut(CONTEXT_NODES).unwrap()[0]["state"] = json!("INVALID");
+    let host = Host::new(vec![api(first), api(last)]);
+    let (exit, result) = host.status();
+    assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+    assert_eq!(result["error"], "unknown commit status");
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1]["args"]
+            .as_array()
+            .unwrap()
+            .ends_with(&[json!("-f"), json!("cursor=c1")])
+    );
 }
 
 #[test]

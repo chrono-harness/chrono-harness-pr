@@ -1174,7 +1174,7 @@ pub(crate) fn same_requirements(
             },
         decreases names.len() - i,
     {
-        if names[i] != observed[i] || required_app(initial, &names[i]) != required_app(current, &observed[i]) {
+        if names[i] != observed[i] || required_app(initial, names[i].as_str()) != required_app(current, observed[i].as_str()) {
             assert(!same_policy(names@, initial, observed@, current)) by {
                 assert(names@[i as int]@ != observed@[i as int]@ ||
                     effective_app(initial.deep_view(), names@[i as int]@) !=
@@ -2944,9 +2944,13 @@ pub fn pending_check_status(status: &str) -> (accepted: bool)
     }
 }
 
+pub open spec fn commit_state(state:Seq<char>) -> bool {
+    state == "SUCCESS"@ || state == "FAILURE"@ || state == "ERROR"@
+        || state == "PENDING"@ || state == "EXPECTED"@
+}
+
 pub fn supported_commit_status(state: &str) -> (accepted: bool)
-    ensures accepted == (state@ == "SUCCESS"@ || state@ == "FAILURE"@ || state@ == "ERROR"@
-        || state@ == "PENDING"@ || state@ == "EXPECTED"@),
+    ensures accepted == commit_state(state@),
 {
     same_text(state, "SUCCESS") || same_text(state, "FAILURE") || same_text(state, "ERROR")
         || same_text(state, "PENDING") || same_text(state, "EXPECTED")
@@ -3161,15 +3165,36 @@ pub open spec fn effective_app(apps: Map<Seq<char>, Option<u64>>, name: Seq<char
 }
 
 /// A context without a checks row and an explicit any-source row agree.
-pub(crate) fn required_app(apps: &AppBindings, name: &String) -> (out: Option<u64>)
+pub(crate) fn required_app(apps: &AppBindings, name: &str) -> (out: Option<u64>)
     requires hash_map_inv(apps),
     ensures out == effective_app(apps.deep_view(), name@),
 {
+    let found = apps.get(name);
     proof {
+        use vstd::std_specs::borrow::BorrowSpec;
+        use vstd::std_specs::cmp::PartialEqSpec;
         reveal(vstd::laws_eq::obeys_deep_eq);
         assert(vstd::laws_eq::obeys_deep_eq::<String>());
+        broadcast use {vstd::map::group_map_lemmas, vstd::set::group_set_lemmas, Set::lemma_map_contains};
+        reveal(vstd::std_specs::hash::hash_map_deep_view_impl);
+        match found {
+            Some(v) => {
+                let stored = choose|k:String| #[trigger] apps@.contains_key(k)
+                    && name.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&k)) && apps@[k] == *v;
+                assert(stored@ == name@);
+                assert(apps.deep_view().contains_key(name@));
+                let key = choose|k:String| apps@.contains_key(k) && #[trigger] k.deep_view() == name@;
+                assert(key == stored);
+            },
+            None => {
+                if apps.deep_view().contains_key(name@) {
+                    let key = choose|k:String| apps@.contains_key(k) && #[trigger] k.deep_view() == name@;
+                    assert(name.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&key)));
+                }
+            },
+        }
     }
-    match apps.get(name) { Some(id) => *id, None => None }
+    match found { Some(id) => *id, None => None }
 }
 
 /// Association alone never identifies the triggering run. A fork can
@@ -3797,6 +3822,40 @@ impl<'a,T> MemberPage<'a,T> {
     }
 }
 
+#[verifier::prophetic]
+pub open spec fn run_delivery<'a,T,S,L,I>(
+    input:RunInput<'a>, page:MemberPage<'a,T>, head:&str, protected:bool, state:&str,
+    owners:&BTreeMap<u64,u64>, suites:&SuiteIndex<'a>, origins:&SuiteOrigins<'a,T>, cache:&SuiteCache<'a,T>,
+    next_owners:&BTreeMap<u64,u64>, next_suites:&SuiteIndex<'a>, next_origins:&SuiteOrigins<'a,T>,
+    next_cache:&SuiteCache<'a,T>, source:S, read:L, id:I, out:(S,CheckDelivery<'a>),
+) -> bool
+    where L:FnOnce(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>), I:Fn(&T) -> Option<u64>,
+{
+    ({
+        let unchanged = next_owners@ == owners@ && next_suites@ == suites@;
+        let unread = next_cache@ == cache@ && out.0 == source;
+        match input.header(owners@,head) {
+            Err(reason) => unread && unchanged && next_origins@ == origins@
+                && (out.1 matches Err(e) && e@ == reason@),
+            Ok(row) => {
+                let suite = row.3;
+                &&& next_origins@ == origins@.insert(suite,page.origin)
+                &&& if origins@.contains_key(suite) && origins@[suite] != page.origin {
+                    unread && unchanged && (out.1 matches Err(e) && e@ == "inconsistent check suite origin"@)
+                } else {
+                    exists|loaded:(S,Result<Vec<u64>,String>)|
+                        #[trigger] page.loaded(suite,suites,cache,next_cache,source,read,id,loaded)
+                        && out.0 == loaded.0 && match loaded.1 {
+                            Err(e) => unchanged && out.1 == Err::<Option<(&str,&str,bool)>,_>(e),
+                            Ok(ids) => page.recorded(owners,suites,next_owners,next_suites,
+                                row,protected,state,ids,out.1),
+                        }
+                }
+            },
+        }
+    })
+}
+
 /// Check the row before touching a suite. A conflicting source takes
 /// precedence over a stale page, and no failed read can bind an owner.
 pub(crate) fn evaluate_run<'a,T,S,L,F,I>(
@@ -3815,29 +3874,8 @@ pub(crate) fn evaluate_run<'a,T,S,L,F,I>(
         forall|row:&T| id.requires((row,)),
     ensures btree_map_inv(final(owners)), btree_map_inv(final(suites)),
         btree_map_inv(final(origins)), btree_map_inv(final(cache)),
-        ({
-            let unchanged = final(owners)@ == old(owners)@ && final(suites)@ == old(suites)@;
-            let unread = final(cache)@ == old(cache)@ && out.0 == source;
-            match input.header(old(owners)@,head) {
-                Err(reason) => unread && unchanged && final(origins)@ == old(origins)@
-                    && (out.1 matches Err(e) && e@ == reason@),
-                Ok(row) => {
-                    let suite = row.3;
-                    &&& final(origins)@ == old(origins)@.insert(suite,page.origin)
-                    &&& if old(origins)@.contains_key(suite) && old(origins)@[suite] != page.origin {
-                        unread && unchanged && (out.1 matches Err(e) && e@ == "inconsistent check suite origin"@)
-                    } else {
-                        exists|loaded:(S,Result<Vec<u64>,String>)|
-                            #[trigger] page.loaded(suite,old(suites),old(cache),final(cache),source,read,id,loaded)
-                            && out.0 == loaded.0 && match loaded.1 {
-                                Err(e) => unchanged && out.1 == Err::<Option<(&str,&str,bool)>,_>(e),
-                                Ok(ids) => page.recorded(old(owners),old(suites),final(owners),final(suites),
-                                    row,protected,state,ids,out.1),
-                            }
-                    }
-                },
-            }
-        }),
+        run_delivery(input,page,head,protected,state,old(owners),old(suites),old(origins),old(cache),
+            final(owners),final(suites),final(origins),final(cache),source,read,id,out),
 {
     let row = match input.validate(owners,head) {
         Err(e) => return (source,Err(e.to_string())),
@@ -3853,6 +3891,292 @@ pub(crate) fn evaluate_run<'a,T,S,L,F,I>(
         Ok(ids) => page.record(owners,suites,row,protected,state,ids),
     };
     (loaded.0,result)
+}
+
+impl<'a> StatusInput<'a> {
+    pub open spec fn checked(&self, head:&str) -> Result<(&'a str,&'a str,bool),&'static str> {
+        if self.commit.is_none() { Err("invalid remote field /commit/oid") }
+        else if self.commit.unwrap()@ != head@ { Err("status commit mismatch") }
+        else if self.state.is_none() { Err("invalid remote field /state") }
+        else if !commit_state(self.state.unwrap()@) { Err("unknown commit status") }
+        else if self.context.is_none() { Err("invalid remote field /context") }
+        else { Ok((self.context.unwrap(),self.state.unwrap(),false)) }
+    }
+
+    fn validate(&self, head:&str) -> (row:Result<(&'a str,&'a str,bool),&'static str>)
+        ensures row == self.checked(head),
+    {
+        let commit = match self.commit { Some(c) => c, None => return Err("invalid remote field /commit/oid") };
+        if !same_text(commit,head) { return Err("status commit mismatch"); }
+        let state = match self.state { Some(s) => s, None => return Err("invalid remote field /state") };
+        if !supported_commit_status(state) { return Err("unknown commit status"); }
+        let name = match self.context { Some(n) => n, None => return Err("invalid remote field /context") };
+        Ok((name,state,false))
+    }
+}
+
+pub open spec fn delivered<'a>(
+    rows:Seq<RequiredRow<'a>>, ids:Set<u64>, after:Seq<RequiredRow<'a>>, added:Set<u64>,
+    names:Seq<String>, apps:&AppBindings, shared:bool, source:CheckSource, row:CheckDelivery<'a>,
+    out:Result<(),String>,
+) -> bool {
+    let unchanged = rows == after && ids == added;
+    match row {
+        Err(e) => unchanged && out == Err::<(),_>(e),
+        Ok(None) => unchanged && out == Ok::<_,String>(()),
+        Ok(Some((name,state,empty))) => if name@.len() == 0 {
+            unchanged && (out matches Err(e) && e@ == "empty or ambiguous check name"@)
+        } else {
+            exists|slot:Option<usize>| #[trigger] slot_result(names,name,empty,slot) && match slot {
+                None => unchanged && out == Ok::<_,String>(()),
+                Some(i) => exists|d:Result<(),&'static str>| #[trigger] source_result(
+                    rows,ids,after,added,effective_app(apps.deep_view(),name@),shared,source,i,name,state,empty,d)
+                    && match d {
+                        Ok(()) => out == Ok::<_,String>(()),
+                        Err(reason) => out matches Err(e) && e@ == reason@,
+                    },
+            }
+        },
+    }
+}
+
+/// Validate the row even for optional names. Empty suites can hold a slot
+/// beyond the policy, so look up the App by name, never by slot or position.
+pub(crate) fn deliver_context<'a>(
+    rows:&mut Vec<RequiredRow<'a>>, ids:&mut BTreeSet<u64>, names:&[String],
+    apps:&AppBindings, shared:bool, source:CheckSource, row:CheckDelivery<'a>,
+) -> (out:Result<(),String>)
+    requires btree_set_inv(old(ids)), hash_map_inv(apps),
+    ensures btree_set_inv(final(ids)),
+        delivered(old(rows)@,old(ids)@,final(rows)@,final(ids)@,names@,apps,shared,source,row,out),
+{
+    let (name,state,empty) = match row {
+        Err(e) => return Err(e),
+        Ok(None) => return Ok(()),
+        Ok(Some(fields)) => fields,
+    };
+    if !nonempty_check_name(name) { return Err("empty or ambiguous check name".to_string()); }
+    let slot = match required_slot(names,name,empty) { None => return Ok(()), Some(i) => i };
+    let app = required_app(apps,name);
+    match select_source(rows,ids,app,shared,source,slot,name,state,empty) {
+        Err(e) => Err(e.to_string()),
+        Ok(()) => Ok(()),
+    }
+}
+
+impl<'a,T,S> ContextState<'a,T,S> {
+    pub open spec fn valid(&self) -> bool {
+        &&& btree_map_inv(&self.owners)
+        &&& btree_map_inv(&self.suites)
+        &&& btree_map_inv(&self.origins)
+        &&& btree_map_inv(&self.cache)
+        &&& btree_set_inv(&self.workflows)
+    }
+
+    pub open spec fn empty(&self, source:S) -> bool {
+        &&& self.source == source
+        &&& self.owners@ == Map::<u64,u64>::empty()
+        &&& self.suites@ == Map::empty()
+        &&& self.origins@ == Map::empty()
+        &&& self.cache@ == Map::empty()
+        &&& self.rows@ == Seq::empty()
+        &&& self.workflows@ == Set::empty()
+    }
+}
+
+pub(crate) fn start_contexts<'a,T,S>(source:S) -> (d:ContextState<'a,T,S>)
+    ensures d.valid(), d.empty(source),
+{
+    ContextState { source, owners:BTreeMap::new(), suites:BTreeMap::new(), origins:BTreeMap::new(),
+        cache:BTreeMap::new(), rows:Vec::new(), workflows:BTreeSet::new() }
+}
+
+impl<'a,T> ContextInput<'a,T> {
+    pub open spec fn identity(&self) -> CheckSource<'a> {
+        CheckSource { app:self.app, status:self.legacy, has_run:self.has_run, event:self.event,
+            workflow:self.workflow, suite:self.run.suite, run:self.run_id, attempt:self.attempt, check:self.run.check }
+    }
+
+    #[verifier::prophetic]
+    pub open spec fn dispatched<S,L,I>(
+        &self, head:&str, protected:bool, state:&str, before:&ContextState<'a,T,S>,
+        after:&ContextState<'a,T,S>, read:L, id:I, row:CheckDelivery<'a>,
+    ) -> bool
+        where L:FnOnce(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>), I:Fn(&T) -> Option<u64>,
+    {
+        if self.kind.is_some() && self.kind.unwrap()@ == "CheckRun"@ {
+            run_delivery(self.run,self.page,head,protected,state,
+                &before.owners,&before.suites,&before.origins,&before.cache,
+                &after.owners,&after.suites,&after.origins,&after.cache,before.source,read,id,(after.source,row))
+        } else {
+            &&& after.source == before.source && after.owners@ == before.owners@ && after.suites@ == before.suites@
+            &&& after.origins@ == before.origins@ && after.cache@ == before.cache@
+            &&& if self.kind.is_none() {
+                row matches Err(e) && e@ == "invalid remote field /__typename"@
+            } else if self.kind.unwrap()@ != "StatusContext"@ {
+                row matches Err(e) && e@ == "unknown check context type"@
+            } else {
+                match self.status.checked(head) {
+                    Err(reason) => row matches Err(e) && e@ == reason@,
+                    Ok(fields) => row == Ok::<_,String>(Some(fields)),
+                }
+            }
+        }
+    }
+
+    #[verifier::prophetic]
+    pub open spec fn step<S,L,I>(
+        &self, head:&str, protected:bool, state:&str, names:Seq<String>, apps:&AppBindings, shared:bool,
+        before:&ContextState<'a,T,S>, after:&ContextState<'a,T,S>, read:L, id:I, out:Result<(),String>,
+    ) -> bool
+        where L:FnOnce(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>), I:Fn(&T) -> Option<u64>,
+    {
+        exists|row:CheckDelivery<'a>| #[trigger] self.dispatched(head,protected,state,before,after,read,id,row)
+            && delivered(before.rows@,before.workflows@,after.rows@,after.workflows@,
+                names,apps,shared,self.identity(),row,out)
+    }
+}
+
+/// Dispatch before filtering. A status or type error cannot touch the suite
+/// reader. Both kinds use the IDs from this same projected node.
+pub(crate) fn context_step<'a,T,S,L,F,I>(
+    input:ContextInput<'a,T>, head:&str, protected:bool, state:&str, names:&[String], apps:&AppBindings,
+    shared:bool, start:ContextState<'a,T,S>, read:L, equal:F, id:I,
+) -> (out:(ContextState<'a,T,S>,Result<(),String>))
+    where L:FnOnce(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>),
+        F:Fn(&T,&T) -> bool + Copy, I:Fn(&T) -> Option<u64>,
+    requires start.valid(), hash_map_inv(apps),
+        forall|s:u64,k:&str| input.run.suite == Some(s) && input.page.key == Some(k) ==>
+            read.requires((start.source,s,k,input.page.origin,input.page.first)),
+        forall|a:&T,b:&T| equal.requires((a,b)),
+        forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+        forall|row:&T| id.requires((row,)),
+    ensures out.0.valid(), input.step(head,protected,state,names@,apps,shared,&start,&out.0,read,id,out.1),
+{
+    let mut d = start;
+    let source = CheckSource { app:input.app, status:input.legacy, has_run:input.has_run, event:input.event,
+        workflow:input.workflow, suite:input.run.suite, run:input.run_id, attempt:input.attempt, check:input.run.check };
+    let row = match input.kind {
+        None => Err("invalid remote field /__typename".to_string()),
+        Some(kind) => match check_context(kind) {
+            CheckContext::Unknown => Err("unknown check context type".to_string()),
+            CheckContext::Status => match input.status.validate(head) {
+                Err(e) => Err(e.to_string()),
+                Ok(fields) => Ok(Some(fields)),
+            },
+            CheckContext::Run => {
+                let result = evaluate_run(input.run,input.page,head,protected,state,&mut d.owners,&mut d.suites,
+                    &mut d.origins,&mut d.cache,d.source,read,equal,id);
+                d.source = result.0;
+                result.1
+            },
+        },
+    };
+    let result = deliver_context(&mut d.rows,&mut d.workflows,names,apps,shared,source,row);
+    assert(input.dispatched(head,protected,state,&start,&d,read,id,row));
+    (d,result)
+}
+
+#[verifier::prophetic]
+pub open spec fn projected_step<'a,T:'a,S,P,L,I>(
+    node:&'a T, head:&str, protected:bool, state:&str, names:Seq<String>, apps:&AppBindings, shared:bool,
+    before:&ContextState<'a,T,S>, after:&ContextState<'a,T,S>, project:P, read:L, id:I, out:Result<(),String>,
+) -> bool
+    where P:Fn(&'a T) -> ContextInput<'a,T>, L:Fn(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>),
+        I:Fn(&T) -> Option<u64>,
+{
+    exists|input:ContextInput<'a,T>| #[trigger] project.ensures((node,),input)
+        && input.step(head,protected,state,names,apps,shared,before,after,read,id,out)
+}
+
+#[verifier::prophetic]
+pub open spec fn context_prefix<'a,T:'a,S,P,L,I>(
+    nodes:Seq<T>, head:&str, protected:bool, state:&str, names:Seq<String>, apps:&AppBindings, shared:bool,
+    start:ContextState<'a,T,S>, project:P, read:L, id:I, states:Seq<ContextState<'a,T,S>>,
+) -> bool
+    where P:Fn(&'a T) -> ContextInput<'a,T>, L:Fn(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>),
+        I:Fn(&T) -> Option<u64>,
+{
+    &&& 0 < states.len() <= nodes.len()+1
+    &&& states[0] == start
+    &&& forall|j:int| 0 <= j < states.len()-1 ==>
+        #[trigger] projected_step(&nodes[j],head,protected,state,names,apps,shared,
+            &states[j],&states[j+1],project,read,id,Ok(()))
+}
+
+#[verifier::prophetic]
+pub open spec fn context_scan<'a,T:'a,S,P,L,I>(
+    nodes:Seq<T>, head:&str, protected:bool, state:&str, names:Seq<String>, apps:&AppBindings, shared:bool,
+    start:ContextState<'a,T,S>, project:P, read:L, id:I, states:Seq<ContextState<'a,T,S>>,
+    last:ContextState<'a,T,S>, out:Result<ContextState<'a,T,S>,String>,
+) -> bool
+    where P:Fn(&'a T) -> ContextInput<'a,T>, L:Fn(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>),
+        I:Fn(&T) -> Option<u64>,
+{
+    &&& context_prefix(nodes,head,protected,state,names,apps,shared,start,project,read,id,states)
+    &&& match out {
+        Ok(d) => states.len() == nodes.len()+1 && states.last() == d && last == d,
+        Err(e) => states.len() <= nodes.len() && projected_step(&nodes[states.len()-1],
+            head,protected,state,names,apps,shared,&states.last(),&last,project,read,id,Err(e)),
+    }
+}
+
+/// The same scan consumes one complete page or the joined pages in response
+/// order. An error ends the scan before another node or suite is requested.
+pub(crate) fn collect_contexts<'a,T:'a,S,P,L,F,I>(
+    nodes:&'a [T], head:&str, protected:bool, state:&str, names:&[String], apps:&AppBindings, shared:bool,
+    start:ContextState<'a,T,S>, project:P, read:L, equal:F, id:I,
+) -> (out:Result<ContextState<'a,T,S>,String>)
+    where P:Fn(&'a T) -> ContextInput<'a,T>, L:Fn(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>) + Copy,
+        F:Fn(&T,&T) -> bool + Copy, I:Fn(&T) -> Option<u64> + Copy,
+    requires start.valid(), hash_map_inv(apps),
+        forall|node:&'a T| project.requires((node,)),
+        forall|s:S,n:u64,k:&str,o:(&T,&T),p:&T| read.requires((s,n,k,o,p)),
+        forall|a:&T,b:&T| equal.requires((a,b)),
+        forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+        forall|row:&T| id.requires((row,)),
+    ensures out matches Ok(d) ==> d.valid(),
+        exists|states:Seq<ContextState<'a,T,S>>, last:ContextState<'a,T,S>|
+            #[trigger] context_scan(nodes@,head,protected,state,names@,apps,shared,start,project,read,id,states,last,out),
+{
+    let ghost mut states = seq![start];
+    let mut d = start;
+    let mut i = 0;
+    while i < nodes.len()
+        invariant i <= nodes.len(), d.valid(), hash_map_inv(apps),
+            states.len() == i+1, d == states.last(),
+            context_prefix(nodes@,head,protected,state,names@,apps,shared,start,project,read,id,states),
+            forall|node:&'a T| project.requires((node,)),
+            forall|s:S,n:u64,k:&str,o:(&T,&T),p:&T| read.requires((s,n,k,o,p)),
+            forall|a:&T,b:&T| equal.requires((a,b)),
+            forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+            forall|row:&T| id.requires((row,)),
+        decreases nodes.len()-i,
+    {
+        let input = project(&nodes[i]);
+        let (next,result) = context_step(input,head,protected,state,names,apps,shared,d,read,equal,id);
+        assert(projected_step(&nodes@[i as int],head,protected,state,names@,apps,shared,&d,&next,project,read,id,result));
+        if let Err(e) = result {
+            assert(context_scan(nodes@,head,protected,state,names@,apps,shared,start,project,read,id,states,next,Err(e)));
+            return Err(e);
+        }
+        proof {
+            let before = states;
+            states = states.push(next);
+            assert forall|j:int| 0 <= j < states.len()-1 implies
+                #[trigger] projected_step(&nodes@[j],head,protected,state,names@,apps,shared,
+                    &states[j],&states[j+1],project,read,id,Ok(())) by {
+                if j < i {
+                    assert(projected_step(&nodes@[j],head,protected,state,names@,apps,shared,
+                        &before[j],&before[j+1],project,read,id,Ok(())));
+                }
+            }
+        }
+        d = next;
+        i += 1;
+    }
+    assert(context_scan(nodes@,head,protected,state,names@,apps,shared,start,project,read,id,states,d,Ok(d)));
+    Ok(d)
 }
 
 pub open spec fn origin_spec(required: Option<u64>, app: Option<u64>, status: bool,
@@ -3880,6 +4204,23 @@ impl<'a> CheckSource<'a> {
     }
 }
 
+pub open spec fn source_result<'a>(
+    rows:Seq<RequiredRow<'a>>, ids:Set<u64>, after:Seq<RequiredRow<'a>>, added:Set<u64>,
+    required:Option<u64>, shared:bool, source:CheckSource, slot:usize, name:&'a str, state:&'a str,
+    empty:bool, out:Result<(),&'static str>,
+) -> bool {
+    match source.decision(required,shared) {
+        Err(reason) => out == Err(reason) && after == rows && added == ids,
+        Ok(Origin::Ignore) => out == Ok(()) && after == rows && added == ids,
+        Ok(origin) => out == Ok(()) && after == rows.push(RequiredRow {
+            slot, name, state, empty, origin, workflow: positive(source.workflow), suite: source.suite,
+            run: source.run, attempt: source.attempt, check: source.check,
+        }) && added == if origin == Origin::PullRequest {
+            ids.insert(source.workflow.unwrap())
+        } else { ids },
+    }
+}
+
 /// A foreign App contributes neither a row nor a listing. Only PR events
 /// add workflow IDs, and the row keeps the source that made that decision.
 pub(crate) fn select_source<'a>(
@@ -3888,16 +4229,8 @@ pub(crate) fn select_source<'a>(
 ) -> (out: Result<(),&'static str>)
     requires btree_set_inv(old(workflows)),
     ensures btree_set_inv(final(workflows)),
-        match source.decision(required,shared) {
-            Err(reason) => out == Err(reason) && final(selected)@ == old(selected)@ && final(workflows)@ == old(workflows)@,
-            Ok(Origin::Ignore) => out == Ok(()) && final(selected)@ == old(selected)@ && final(workflows)@ == old(workflows)@,
-            Ok(origin) => out == Ok(()) && final(selected)@ == old(selected)@.push(RequiredRow {
-                slot, name, state, empty, origin, workflow: positive(source.workflow), suite: source.suite,
-                run: source.run, attempt: source.attempt, check: source.check,
-            }) && final(workflows)@ == if origin == Origin::PullRequest {
-                old(workflows)@.insert(source.workflow.unwrap())
-            } else { old(workflows)@ },
-        },
+        source_result(old(selected)@,old(workflows)@,final(selected)@,final(workflows)@,
+            required,shared,source,slot,name,state,empty,out),
 {
     let workflow = positive_id(source.workflow);
     let valid_run = workflow.is_some() && positive_id(source.run).is_some()
@@ -4264,16 +4597,20 @@ pub(crate) fn current_run(expected: (u64,u64,u64), observed: (u64,u64,u64),
     else { Ok(Some(LatestCheck::Current)) }
 }
 
+pub open spec fn slot_result(names:Seq<String>, name:&str, empty:bool, slot:Option<usize>) -> bool {
+    match slot {
+        Some(i) => i <= names.len() && (if i == names.len() { empty }
+            else { names[i as int]@ == name@ })
+            && forall|j:int| 0 <= j < i ==> (#[trigger] names[j])@ != name@,
+        None => !empty && forall|j:int| 0 <= j < names.len() ==> (#[trigger] names[j])@ != name@,
+    }
+}
+
 /// Use the first exact required name as the grouping key. Only empty
 /// suites may pass the filter without a match. Such rows can create a
 /// hold, but cannot supply a result for any required name.
 pub(crate) fn required_slot(names: &[String], name: &str, empty: bool) -> (slot: Option<usize>)
-    ensures match slot {
-        Some(i) => i <= names.len() && (if i == names.len() { empty }
-            else { names@[i as int]@ == name@ })
-            && forall|j:int| 0 <= j < i ==> (#[trigger] names@[j])@ != name@,
-        None => !empty && forall|j:int| 0 <= j < names.len() ==> (#[trigger] names@[j])@ != name@,
-    },
+    ensures slot_result(names@,name,empty,slot),
 {
     let mut i = 0;
     while i < names.len()
@@ -5321,6 +5658,36 @@ pub struct MemberPage<'a,T> {
     pub null_cursor: bool,
 }
 
+pub struct StatusInput<'a> {
+    pub commit: Option<&'a str>,
+    pub state: Option<&'a str>,
+    pub context: Option<&'a str>,
+}
+
+pub struct ContextInput<'a,T> {
+    pub kind: Option<&'a str>,
+    pub status: StatusInput<'a>,
+    pub run: RunInput<'a>,
+    pub page: MemberPage<'a,T>,
+    pub app: Option<u64>,
+    pub legacy: bool,
+    pub has_run: bool,
+    pub event: Option<&'a str>,
+    pub workflow: Option<u64>,
+    pub run_id: Option<u64>,
+    pub attempt: Option<u64>,
+}
+
+pub struct ContextState<'a,T,S> {
+    pub source: S,
+    pub owners: BTreeMap<u64,u64>,
+    pub suites: super::SuiteIndex<'a>,
+    pub origins: super::SuiteOrigins<'a,T>,
+    pub cache: super::SuiteCache<'a,T>,
+    pub rows: Vec<RequiredRow<'a>>,
+    pub workflows: BTreeSet<u64>,
+}
+
 pub struct RunRevision<'a> {
     pub pr_head: &'a String,
     pub live: &'a String,
@@ -5343,7 +5710,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, StatusInput, ContextInput, ContextState, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {
