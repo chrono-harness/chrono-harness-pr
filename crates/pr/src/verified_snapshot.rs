@@ -5092,15 +5092,18 @@ pub(crate) fn collect_actions<S, R, F, I>(start: S, read: F, id: I)
     }
 }
 
+pub open spec fn valid_workflow_pin(oid: &str, version: &str, named: Option<(&str, &str)>) -> bool {
+    sha_format(oid.spec_bytes()) && (version@ == oid@ || match named {
+        Some((reference, name)) => version@ == name@ || version@ == reference@,
+        None => false,
+    })
+}
+
 /// Named dependencies carry a tag or branch. Without a ref the version
 /// must be the exact revision. Neither identifies the triggering PR.
 pub(crate) fn workflow_pin(oid: &str, version: &str, named: Option<(&str, &str)>)
     -> (valid: bool)
-    ensures valid == (sha_format(oid.spec_bytes()) && (version@ == oid@ ||
-        match named {
-            Some((reference, name)) => version@ == name@ || version@ == reference@,
-            None => false,
-        })),
+    ensures valid == valid_workflow_pin(oid, version, named),
 {
     valid_sha_text(oid) && (same_text(version, oid) || match named {
         Some((reference, name)) => same_text(version, name) || same_text(version, reference),
@@ -5108,13 +5111,19 @@ pub(crate) fn workflow_pin(oid: &str, version: &str, named: Option<(&str, &str)>
     })
 }
 
+pub open spec fn merge_reference<'a>(prior: Option<(u64, &'a str)>, number: u64, oid: &'a str,
+    local: bool) -> Result<(u64, &'a str), &'static str>
+{
+    if local && sha_format(oid.spec_bytes()) &&
+        (prior.is_none() || (prior.unwrap().0 == number && prior.unwrap().1@ == oid@))
+        { Ok((number, oid)) } else { Err("ambiguous Actions merge reference") }
+}
+
 /// A run may call multiple reusable workflows. Every local merge reference
 /// must describe the same PR and revision. Other refs supply no evidence.
 pub(crate) fn event_ref<'a>(prior: Option<(u64, &'a str)>, number: u64, oid: &'a str,
     local: bool) -> (result: Result<(u64, &'a str), &'static str>)
-    ensures result == if local && sha_format(oid.spec_bytes()) &&
-        (prior.is_none() || (prior.unwrap().0 == number && prior.unwrap().1@ == oid@))
-        { Ok((number, oid)) } else { Err("ambiguous Actions merge reference") },
+    ensures result == merge_reference(prior, number, oid, local),
 {
     if local && valid_sha_text(oid) {
         match prior {
@@ -5125,21 +5134,198 @@ pub(crate) fn event_ref<'a>(prior: Option<(u64, &'a str)>, number: u64, oid: &'a
     Err("ambiguous Actions merge reference")
 }
 
+pub open spec fn event_target_result(
+    pr: u64, merge: &str, event_pr: u64, event_sha: &str,
+    repo_head: bool, source: bool, event: &str,
+) -> Result<bool, &'static str> {
+    if !repo_head || (event_pr == pr && !source) || event@ != "pull_request"@ {
+        Err("Actions run identity mismatch")
+    } else if event_pr != pr { Ok(false) }
+    else if merge@ != event_sha@ { Err("Actions merge revision mismatch") }
+    else { Ok(true) }
+}
+
 pub(crate) fn target_event(
     pr: u64, merge: &str, event_pr: u64, event_sha: &str,
     repo_head: bool, source: bool, event: &str,
 ) -> (result: Result<bool, &'static str>)
-    ensures result == if !repo_head || (event_pr == pr && !source) || event@ != "pull_request"@ {
-        Err("Actions run identity mismatch")
-    } else if event_pr != pr { Ok(false) }
-    else if merge@ != event_sha@ { Err("Actions merge revision mismatch") }
-    else { Ok(true) },
+    ensures result == event_target_result(pr,merge,event_pr,event_sha,repo_head,source,event),
 {
     if !repo_head || (event_pr == pr && !source) || !same_text(event, "pull_request") {
         Err("Actions run identity mismatch")
     } else if event_pr != pr { Ok(false) }
     else if !same_text(merge, event_sha) { Err("Actions merge revision mismatch") }
     else { Ok(true) }
+}
+
+/// The adapter supplies one decoded row at a time, in response order.
+pub enum WorkflowRef<'a> {
+    Dependency { oid: &'a str, version: &'a str, named: Option<(&'a str, &'a str)> },
+    Merge { number: u64, oid: &'a str, owner: &'a str, version: &'a str, canonical: bool },
+}
+
+type Evidence<'a> = Option<(u64, &'a str)>;
+type EvidenceResult<'a> = Result<Evidence<'a>, String>;
+
+pub open spec fn next_evidence<'a>(prior: Evidence<'a>, repo: &str, row: WorkflowRef<'a>)
+    -> Result<Evidence<'a>, &'static str>
+{
+    match row {
+        WorkflowRef::Dependency { oid, version, named } =>
+            if valid_workflow_pin(oid, version, named) { Ok(prior) }
+            else { Err("invalid Actions workflow reference") },
+        WorkflowRef::Merge { number, oid, owner, version, canonical } =>
+            match merge_reference(prior, number, oid, owner@ == repo@ && version@ == oid@ && canonical) {
+                Ok(pair) => Ok(Some(pair)),
+                Err(e) => Err(e),
+            },
+    }
+}
+
+fn include_reference<'a>(prior: Evidence<'a>, repo: &str, row: WorkflowRef<'a>)
+    -> (out: Result<Evidence<'a>, &'static str>)
+    ensures out == next_evidence(prior, repo, row),
+{
+    match row {
+        WorkflowRef::Dependency { oid, version, named } => {
+            if !workflow_pin(oid, version, named) { return Err("invalid Actions workflow reference"); }
+            Ok(prior)
+        },
+        WorkflowRef::Merge { number, oid, owner, version, canonical } => {
+            let local = same_text(owner, repo) && same_text(version, oid) && canonical;
+            Ok(Some(event_ref(prior, number, oid, local)?))
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn reference_rows<'a, T:'a, F: Fn(&'a T) -> Result<WorkflowRef<'a>,String>>(
+    rows: Seq<T>, read: F, repo: &str, prior: Evidence<'a>, out: EvidenceResult<'a>,
+) -> bool
+    decreases rows.len(),
+{
+    if rows.len() == 0 { out == Ok::<_,String>(prior) }
+    else {
+        exists|row:Result<WorkflowRef<'a>,String>| #[trigger] read.ensures((&rows[0],),row) &&
+            match row {
+                Err(e) => out == Err::<Evidence,String>(e),
+                Ok(r) => match next_evidence(prior, repo, r) {
+                    Err(reason) => out matches Err(e) && e@ == reason@,
+                    Ok(next) => reference_rows(rows.skip(1), read, repo, next, out),
+                },
+            }
+    }
+}
+
+/// A valid dependency does not terminate the scan or replace a local revision.
+/// Stop at the first decoding or evidence error, even if the PR link is unique.
+fn scan_references<'a,T:'a,F: Fn(&'a T) -> Result<WorkflowRef<'a>,String>>(
+    rows: &'a [T], read: F, repo: &str,
+) -> (out: EvidenceResult<'a>)
+    requires forall|r:&'a T| read.requires((r,)),
+    ensures reference_rows(rows@, read, repo, None, out),
+{
+    let mut prior = None;
+    let mut i = 0;
+    assert(rows@.skip(0) =~= rows@);
+    while i < rows.len()
+        invariant
+            i <= rows.len(), forall|r:&'a T| read.requires((r,)),
+            forall|end:EvidenceResult<'a>|
+                #[trigger] reference_rows(rows@.skip(i as int), read, repo, prior, end)
+                    ==> reference_rows(rows@, read, repo, None, end),
+        decreases rows.len() - i,
+    {
+        let ghost rest = rows@.skip(i as int);
+        let ghost before = prior;
+        let row = read(&rows[i]);
+        assert(read.ensures((&rest[0],),row));
+        let item = match row {
+            Err(e) => {
+                assert(reference_rows(rest, read, repo, prior, Err(e)));
+                return Err(e);
+            },
+            Ok(r) => r,
+        };
+        prior = match include_reference(prior, repo, item) {
+            Err(reason) => {
+                let e = reason.to_string();
+                assert(reference_rows(rest, read, repo, prior, Err(e)));
+                return Err(e);
+            },
+            Ok(next) => next,
+        };
+        assert(rest.skip(1) =~= rows@.skip(i + 1));
+        assert forall|end:EvidenceResult<'a>|
+            #[trigger] reference_rows(rows@.skip(i + 1), read, repo, prior, end)
+                implies reference_rows(rows@, read, repo, None, end) by {
+            assert(reference_rows(rest, read, repo, before, end));
+        }
+        i += 1;
+    }
+    assert(reference_rows(rows@.skip(i as int), read, repo, prior, Ok(prior)));
+    Ok(prior)
+}
+
+#[verifier::prophetic]
+pub open spec fn resolved_target<'a,'p,M:FnOnce() -> Result<&'p str,String>,F:FnOnce() -> Result<bool,String>>(
+    evidence: EvidenceResult<'a>, pr:u64, current:M, repo_head:bool, source:bool, event:&str,
+    fallback:F, out:Result<bool,String>,
+) -> bool {
+    match evidence {
+        Err(e) => out == Err::<bool,String>(e),
+        Ok(None) => fallback.ensures((),out),
+        Ok(Some((number,oid))) => exists|revision:Result<&'p str,String>|
+            #[trigger] current.ensures((),revision) && match revision {
+                Err(e) => out == Err::<bool,String>(e),
+                Ok(merge) => if !sha_format(merge.spec_bytes()) {
+                    out matches Err(e) && e@ == "missing current merge revision"@
+                } else {
+                    match event_target_result(pr,merge,number,oid,repo_head,source,event) {
+                        Err(reason) => out matches Err(e) && e@ == reason@,
+                        Ok(target) => out == Ok::<bool,String>(target),
+                    }
+                },
+            },
+    }
+}
+
+/// Only a complete list without local merge evidence admits the source fallback.
+pub(crate) fn resolve_run_target<'a,'p,T:'a,R,M,F>(
+    rows: Option<&'a [T]>, read:R, repo:&str, pr:u64, current:M,
+    repo_head:bool, source:bool, event:&str, fallback:F,
+) -> (out: Result<bool,String>)
+    where R:Fn(&'a T) -> Result<WorkflowRef<'a>,String>,
+          M:FnOnce() -> Result<&'p str,String>, F:FnOnce() -> Result<bool,String>,
+    requires
+        forall|r:&'a T| read.requires((r,)),
+        rows matches Some(items) ==> (
+            reference_rows(items@, read, repo, None, Ok(None)) ==> fallback.requires(())),
+        rows matches Some(items) ==> (forall|pair:(u64,&'a str)|
+            #[trigger] reference_rows(items@, read, repo, None, Ok(Some(pair))) ==> current.requires(())),
+    ensures match rows {
+        None => out matches Err(e) && e@ == "missing Actions merge evidence"@,
+        Some(items) => exists|evidence:EvidenceResult<'a>|
+            #[trigger] reference_rows(items@, read, repo, None, evidence) &&
+                resolved_target(evidence,pr,current,repo_head,source,event,fallback,out),
+    },
+{
+    let items = match rows {
+        None => return Err("missing Actions merge evidence".to_string()),
+        Some(items) => items,
+    };
+    let evidence = scan_references(items, read, repo);
+    let (number, oid) = match evidence {
+        Err(e) => return Err(e),
+        Ok(None) => return fallback(),
+        Ok(Some(pair)) => pair,
+    };
+    let merge = match current() { Ok(merge) => merge, Err(e) => return Err(e) };
+    if !valid_sha_text(merge) { return Err("missing current merge revision".to_string()); }
+    match target_event(pr, merge, number, oid, repo_head, source, event) {
+        Err(e) => Err(e.to_string()),
+        Ok(target) => Ok(target),
+    }
 }
 
 /// No links permits a fork or merged-PR fallback. A malformed or ambiguous

@@ -2703,6 +2703,118 @@ fn reusable_pins_check_the_revision_and_named_version(sha: &str, other: &str) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_dependency_preserves_the_first_local_revision_and_the_first_failure<'a>(
+    a:&'a str, b:&'a str, bad_before:bool, malformed:bool,
+)
+    requires policy::sha_format(a.spec_bytes()), policy::sha_format(b.spec_bytes()),
+{
+    use policy::WorkflowRef;
+    let mut rows = Vec::new();
+    rows.push(1u8);
+    rows.push(2);
+    if bad_before { rows.push(0); }
+    rows.push(3);
+    if malformed { rows.push(0); }
+    let read = |k:&u8| -> (r:Result<WorkflowRef<'_>,String>)
+        ensures
+            if *k == 0 { r matches Err(e) && e@ == "bad field"@ }
+            else if *k == 2 { r == Ok::<_,String>(WorkflowRef::Dependency {
+                oid:b, version:b, named:None }) }
+            else { let oid = if *k == 1 { a } else { b };
+                r == Ok::<_,String>(WorkflowRef::Merge { number:42, oid, owner:"x/y", version:oid, canonical:true }) },
+    {
+        if *k == 0 { Err("bad field".to_string()) }
+        else if *k == 2 { Ok(WorkflowRef::Dependency { oid:b, version:b, named:None }) }
+        else {
+            let oid = if *k == 1 { a } else { b };
+            Ok(WorkflowRef::Merge { number:42, oid, owner:"x/y", version:oid, canonical:true })
+        }
+    };
+    let current = || -> (r:Result<&'a str,String>)
+        requires !bad_before && !malformed && a@ == b@,
+        ensures r == Ok::<_,String>(a),
+        { Ok(a) };
+    let fallback = || -> (r:Result<bool,String>) ensures r == Ok::<_,String>(false), { Ok(false) };
+    proof { reveal_with_fuel(policy::reference_rows, 6); }
+    let result = policy::resolve_run_target(Some(rows.as_slice()),read,"x/y",42,current,
+        true,true,"pull_request",fallback);
+    proof {
+        if bad_before {
+            assert(result matches Err(e) && e@ == "bad field"@);
+        } else if a@ != b@ {
+            assert(result matches Err(e) && e@ == "ambiguous Actions merge reference"@);
+        } else if malformed {
+            assert(result matches Err(e) && e@ == "bad field"@);
+        } else {
+            assert(result == Ok::<bool,String>(true));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn an_explicit_revision_precedes_even_a_matching_association<'a>(
+    actual:&'a str, observed:&'a str, foreign:bool, canonical:bool, local:bool, version:&'a str,
+)
+    requires policy::sha_format(observed.spec_bytes()),
+{
+    use policy::WorkflowRef;
+    let number = if foreign { 43u64 } else { 42u64 };
+    let owner = if local { "x/y" } else { "z/t" };
+    let mut rows = Vec::new();
+    rows.push(());
+    let read = |_:&()| -> (r:Result<WorkflowRef<'_>,String>)
+        ensures r == Ok::<_,String>(WorkflowRef::Merge { number, oid:observed, owner, version, canonical }),
+        { Ok(WorkflowRef::Merge { number, oid:observed, owner, version, canonical }) };
+    let current = || -> (r:Result<&'a str,String>) ensures r == Ok::<_,String>(actual), { Ok(actual) };
+    let fallback = || -> (r:Result<bool,String>) ensures r == Ok::<_,String>(true), { Ok(true) };
+    proof { reveal_with_fuel(policy::reference_rows, 2); }
+    let result = policy::resolve_run_target(Some(rows.as_slice()),read,"x/y",42,current,
+        true,true,"pull_request",fallback);
+    proof {
+        if !local || !canonical || version@ != observed@ {
+            assert(result matches Err(e) && e@ == "ambiguous Actions merge reference"@);
+        } else if !policy::sha_format(actual.spec_bytes()) {
+            assert(result matches Err(e) && e@ == "missing current merge revision"@);
+        } else if foreign {
+            assert(result == Ok::<bool,String>(false));
+        } else if actual@ != observed@ {
+            assert(result matches Err(e) && e@ == "Actions merge revision mismatch"@);
+        } else {
+            assert(result == Ok::<bool,String>(true));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_a_complete_dependency_list_admits_the_link<'a>(oid:&'a str, version:&'a str)
+    requires policy::sha_format(oid.spec_bytes()),
+{
+    use policy::WorkflowRef;
+    let mut rows = Vec::new();
+    rows.push(());
+    let read = |_:&()| -> (r:Result<WorkflowRef<'_>,String>)
+        ensures r == Ok::<_,String>(WorkflowRef::Dependency { oid, version, named:None }),
+        { Ok(WorkflowRef::Dependency { oid, version, named:None }) };
+    let current = || -> (r:Result<&'a str,String>) ensures r.is_err(), { Err("revision".to_string()) };
+    let fallback = || -> (r:Result<bool,String>)
+        requires version@ == oid@,
+        ensures r matches Err(e) && e@ == "first link error"@,
+        { Err("first link error".to_string()) };
+    proof { reveal_with_fuel(policy::reference_rows, 2); }
+    let missing = policy::resolve_run_target(None,read,"x/y",42,current,true,true,"pull_request",fallback);
+    assert(missing matches Err(e) && e@ == "missing Actions merge evidence"@);
+    let result = policy::resolve_run_target(Some(rows.as_slice()),read,"x/y",42,current,
+        true,true,"pull_request",fallback);
+    proof {
+        if version@ == oid@ {
+            assert(result matches Err(e) && e@ == "first link error"@);
+        } else {
+            assert(result matches Err(e) && e@ == "invalid Actions workflow reference"@);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn empty_links_need_a_unique_fork_or_recorded_merge(shared: bool, fork: bool,
     merged: bool, absent: bool, since_open: bool) {
     let empty = policy::source_association(shared, None, fork, merged, absent);

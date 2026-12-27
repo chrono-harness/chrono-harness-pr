@@ -226,56 +226,52 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c522cad3bc6922faac7c2daf0a4274689935d3e69ea20f458212eb8761df822b Decode reusable workflow pins and project repository-local merge refs into event_ref.
-fn merge_evidence<'a>(run: &'a Value, repo: &str) -> Result<Option<(u64, &'a str)>, String> {
-    let mut evidence = None;
-    let references = run["referenced_workflows"]
-        .as_array()
-        .ok_or("missing Actions merge evidence")?;
-    for item in references {
-        let invalid = "invalid Actions workflow reference";
-        let oid = field(item, "/sha")?;
-        let (owner_repo, workflow) = field(item, "/path")?
-            .split_once("/.github/workflows/")
-            .ok_or(invalid)?;
-        let (file, version) = workflow.split_once('@').ok_or(invalid)?;
-        if !crate::valid_repository(owner_repo)
-            || file.contains('/')
-            || !(file.ends_with(".yml") || file.ends_with(".yaml"))
-        {
-            return Err(invalid.into());
-        }
-        let raw = item
-            .get("ref")
-            .map(|value| value.as_str().ok_or(invalid))
-            .transpose()?;
-        let Some(reference) = raw.and_then(|s| s.strip_prefix("refs/pull/")) else {
-            let named = raw
-                .map(|s| {
-                    s.strip_prefix("refs/tags/")
-                        .or_else(|| s.strip_prefix("refs/heads/"))
-                        .filter(|name| crate::branch(name))
-                        .map(|name| (s, name))
-                        .ok_or(invalid)
-                })
-                .transpose()?;
-            if !verified_snapshot::workflow_pin(oid, version, named) {
-                return Err(invalid.into());
-            }
-            continue;
-        };
-        let number = reference
-            .strip_suffix("/merge")
-            .and_then(|s| verified_snapshot::parse_pr_number(s.as_bytes(), 0))
-            .ok_or("invalid Actions merge reference")?;
-        evidence = Some(verified_snapshot::event_ref(
-            evidence,
-            number,
-            oid,
-            owner_repo == repo && version == oid && reference == format!("{number}/merge"),
-        )?);
+// verus-boundary a314b36dfa6397eefe6a0c19297431679728f4be05f55f7ec3bbd7e116a4f0e8 Decode a single JSON workflow path, ref syntax and SHA for the ordered reference scan.
+fn workflow_reference(item: &Value) -> Result<verified_snapshot::WorkflowRef<'_>, String> {
+    use verified_snapshot::WorkflowRef;
+    let invalid = "invalid Actions workflow reference";
+    let oid = field(item, "/sha")?;
+    let (owner_repo, workflow) = field(item, "/path")?
+        .split_once("/.github/workflows/")
+        .ok_or(invalid)?;
+    let (file, version) = workflow.split_once('@').ok_or(invalid)?;
+    if !crate::valid_repository(owner_repo)
+        || file.contains('/')
+        || !(file.ends_with(".yml") || file.ends_with(".yaml"))
+    {
+        return Err(invalid.into());
     }
-    Ok(evidence)
+    let raw = item
+        .get("ref")
+        .map(|value| value.as_str().ok_or(invalid))
+        .transpose()?;
+    let Some(reference) = raw.and_then(|s| s.strip_prefix("refs/pull/")) else {
+        let named = raw
+            .map(|s| {
+                s.strip_prefix("refs/tags/")
+                    .or_else(|| s.strip_prefix("refs/heads/"))
+                    .filter(|name| crate::branch(name))
+                    .map(|name| (s, name))
+                    .ok_or(invalid)
+            })
+            .transpose()?;
+        return Ok(WorkflowRef::Dependency {
+            oid,
+            version,
+            named,
+        });
+    };
+    let number = reference
+        .strip_suffix("/merge")
+        .and_then(|s| verified_snapshot::parse_pr_number(s.as_bytes(), 0))
+        .ok_or("invalid Actions merge reference")?;
+    Ok(WorkflowRef::Merge {
+        number,
+        oid,
+        owner: owner_repo,
+        version,
+        canonical: reference == format!("{number}/merge"),
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -309,7 +305,7 @@ struct RunSource<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b38192ce13207df853ff4855e57b552e9852c76d78b89e22eeb53f926a46b785 Decode run sources, UTC seconds and merge_evidence for source_link, source_event and target_event.
+// verus-boundary 17714952909d5cc9318c6e9210aefbbb927431102d2dcd538dc64cc2be989a28 Supply the reference list, merge revision and lazy association and time projections to resolve_run_target.
 fn run_target(
     pr: &Value,
     origin: &RunSource<'_>,
@@ -321,58 +317,56 @@ fn run_target(
     let source = field(run, "/head_repository/full_name")? == origin.head_repository
         && field(run, "/head_branch")? == origin.branch;
     let event = field(run, "/event")?;
-    if let Some((number, oid)) = merge_evidence(run, repo)? {
-        let merge = field(pr, "/potentialMergeCommit/oid")?;
-        if !sha(merge) {
-            return Err("missing current merge revision".into());
-        }
-        return Ok(verified_snapshot::target_event(
-            origin.number,
-            merge,
-            number,
-            oid,
-            repo_head,
-            source,
-            event,
-        )?);
-    }
-    let links = run["pull_requests"]
-        .as_array()
-        .ok_or("missing Actions associations")?;
-    let first = links.first().unwrap_or(&Value::Null);
-    let link = verified_snapshot::source_link(
-        links.len(),
-        (
-            first["number"].as_u64(),
-            first["head"]["ref"].as_str(),
-            first["head"]["sha"].as_str(),
-            first["base"]["ref"].as_str(),
-        ),
-        (
-            origin.number,
-            origin.branch,
-            origin.head,
-            field(pr, "/baseRefName")?,
-        ),
-    );
-    let unique = verified_snapshot::source_association(
-        shared,
-        link,
-        origin.head_repository != repo,
-        origin.merged,
-        pr.get("potentialMergeCommit").is_some_and(Value::is_null),
-    );
-    let opened = field(pr, "/createdAt")?;
-    let created = field(run, "/created_at")?;
-    let utc =
-        |time: &str| time.len() == 20 && crate::offline_contract::timestamp_shape(time.as_bytes());
-    Ok(verified_snapshot::source_event(
+    verified_snapshot::resolve_run_target(
+        run["referenced_workflows"].as_array().map(Vec::as_slice),
+        workflow_reference,
+        repo,
+        origin.number,
+        || field(pr, "/potentialMergeCommit/oid"),
         repo_head,
-        event == "pull_request",
         source,
-        unique,
-        utc(opened) && utc(created) && created >= opened,
-    )?)
+        event,
+        || {
+            let links = run["pull_requests"]
+                .as_array()
+                .ok_or("missing Actions associations")?;
+            let first = links.first().unwrap_or(&Value::Null);
+            let link = verified_snapshot::source_link(
+                links.len(),
+                (
+                    first["number"].as_u64(),
+                    first["head"]["ref"].as_str(),
+                    first["head"]["sha"].as_str(),
+                    first["base"]["ref"].as_str(),
+                ),
+                (
+                    origin.number,
+                    origin.branch,
+                    origin.head,
+                    field(pr, "/baseRefName")?,
+                ),
+            );
+            let unique = verified_snapshot::source_association(
+                shared,
+                link,
+                origin.head_repository != repo,
+                origin.merged,
+                pr.get("potentialMergeCommit").is_some_and(Value::is_null),
+            );
+            let opened = field(pr, "/createdAt")?;
+            let created = field(run, "/created_at")?;
+            let utc = |time: &str| {
+                time.len() == 20 && crate::offline_contract::timestamp_shape(time.as_bytes())
+            };
+            Ok(verified_snapshot::source_event(
+                repo_head,
+                event == "pull_request",
+                source,
+                unique,
+                utc(opened) && utc(created) && created >= opened,
+            )?)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
