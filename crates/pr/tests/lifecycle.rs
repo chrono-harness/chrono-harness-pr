@@ -4802,6 +4802,50 @@ mod pr_event {
     }
 
     #[test]
+    fn merge_references_keep_the_first_error_across_dependencies_and_a_valid_link() {
+        let mut row = run(42, 500);
+        row["pull_requests"].as_array_mut().unwrap().truncate(1);
+        let current = row["referenced_workflows"][0].clone();
+        let mut stale = current.clone();
+        stale["sha"] = json!(OTHER);
+        stale["path"] = json!(format!("example/host/.github/workflows/test.yml@{OTHER}"));
+        let external = dependency(OTHER);
+        let malformed = json!({"path": "bad"});
+        let conflict = "ambiguous Actions merge reference";
+        let missing = "invalid remote field /sha";
+        for (references, error) in [
+            (json!([current, external, stale]), Some(conflict)),
+            (json!([current, external, stale, malformed]), Some(conflict)),
+            (json!([current, external, malformed, stale]), Some(missing)),
+            (json!([stale]), Some("Actions merge revision mismatch")),
+            (json!([current, external, current]), None),
+            (json!([external]), None),
+        ] {
+            row["referenced_workflows"] = references;
+            let host = Host::new(vec![api(observation(false)), runs(vec![row.clone()])]);
+            let (exit, result) = host.status();
+            assert_eq!(host.calls().len(), 2, "{result}");
+            assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+            if let Some(reason) = error {
+                assert_eq!(
+                    (exit, result["outcome"].as_str()),
+                    (2, Some("unknown")),
+                    "{row}"
+                );
+                assert_eq!(result["error"], reason, "{row}");
+                assert_eq!(result["checks"], json!([]));
+            } else {
+                assert_eq!(
+                    (exit, result["outcome"].as_str()),
+                    (0, Some("passed")),
+                    "{row}"
+                );
+                assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+            }
+        }
+    }
+
+    #[test]
     fn a_dependency_cannot_erase_explicit_merge_evidence() {
         for (number, code) in [(42, 0), (43, 3)] {
             let mut row = run(number, 500);
