@@ -2,7 +2,7 @@
 #![allow(unexpected_cfgs)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -10,7 +10,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::btree::{btree_map_inv, btree_set_inv, increasing_seq};
 #[cfg(verus_keep_ghost)]
-use vstd::std_specs::hash::hash_map_inv;
+use vstd::std_specs::hash::{hash_map_inv, hash_set_inv};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 #[cfg(verus_keep_ghost)]
@@ -328,6 +328,204 @@ pub(crate) fn continuation_nodes(count: usize) -> (valid: bool)
     ensures valid == (count > 0),
 {
     count != 0
+}
+
+impl<T> CheckPage<T> {
+    pub open spec fn opening(&self) -> Result<Option<u64>,&'static str> {
+        if self.nodes.is_none() { Err("invalid check page nodes") }
+        else if self.more.is_none() { Err("missing check page information") }
+        else if !self.more.unwrap() {
+            if self.count.is_some() && self.count.unwrap() != Some(self.nodes.unwrap()@.len() as u64) {
+                Err("incomplete check page")
+            } else { Ok(None) }
+        } else if self.count.is_none() || self.count.unwrap().is_none() { Err("missing check page count") }
+        else { Ok(self.count.unwrap()) }
+    }
+
+    pub open spec fn continuation(&self, total:u64) -> Result<Vec<T>,&'static str> {
+        if self.count != Some(Some(total)) { Err("check page count changed") }
+        else if self.nodes.is_none() { Err("invalid check page nodes") }
+        else if self.nodes.unwrap()@.len() == 0 { Err("empty check continuation") }
+        else { Ok(self.nodes.unwrap()) }
+    }
+
+    /// The first page checks nodes before page info. A continuation checks
+    /// the original total before nodes, then page info on the next iteration.
+    fn first(&self) -> (out:Result<Option<u64>,&'static str>)
+        ensures out == self.opening(),
+    {
+        let size = match &self.nodes { Some(rows) => rows.len(), None => return Err("invalid check page nodes") };
+        let more = match self.more { Some(m) => m, None => return Err("missing check page information") };
+        let count = match self.count { Some(n) => n, None => None };
+        if !more {
+            if !single_page_count(self.count.is_some(),count,size) { return Err("incomplete check page"); }
+            return Ok(None);
+        }
+        if count.is_none() { return Err("missing check page count"); }
+        Ok(count)
+    }
+
+    fn entries(self, total:u64) -> (out:Result<(Vec<T>,Option<bool>,Option<String>),&'static str>)
+        ensures out == match self.continuation(total) {
+            Err(e) => Err(e),
+            Ok(rows) => Ok((rows,self.more,self.cursor)),
+        },
+    {
+        let count = match self.count { Some(n) => n, None => None };
+        if !continuation_count(count,total) { return Err("check page count changed"); }
+        let rows = match self.nodes { Some(r) => r, None => return Err("invalid check page nodes") };
+        if !continuation_nodes(rows.len()) { return Err("empty check continuation"); }
+        Ok((rows,self.more,self.cursor))
+    }
+}
+
+pub open spec fn check_progress(
+    size:nat, total:u64, more:Option<bool>, cursor:Option<String>, seen:Set<Seq<char>>,
+) -> Result<Option<String>,&'static str> {
+    if more.is_none() { Err("missing check page information") }
+    else if !more.unwrap() {
+        if size == total { Ok(None) } else { Err("incomplete check connection") }
+    } else if size == 0 || size >= total { Err("inconsistent check page count") }
+    else if cursor.is_none() { Err("invalid remote field /pageInfo/endCursor") }
+    else if cursor.unwrap()@.len() == 0 || seen.contains(cursor.unwrap()@) {
+        Err("check page cursor did not advance")
+    } else { Ok(cursor) }
+}
+
+pub(crate) fn check_cursor(
+    size:usize, total:u64, more:Option<bool>, cursor:Option<String>, seen:&HashSet<String>,
+) -> (out:Result<Option<String>,&'static str>)
+    requires hash_set_inv(seen),
+    ensures out == check_progress(size as nat,total,more,cursor,seen.deep_view()),
+{
+    let more = match more { Some(m) => m, None => return Err("missing check page information") };
+    if !page_count_agrees(size,total,more) {
+        return if more { Err("inconsistent check page count") } else { Err("incomplete check connection") };
+    }
+    if !more { return Ok(None); }
+    let key = match cursor { Some(k) => k, None => return Err("invalid remote field /pageInfo/endCursor") };
+    proof {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        assert(vstd::laws_eq::obeys_deep_eq::<String>());
+    }
+    if !advancing_cursor(key.as_str(),!seen.contains(&key)) { return Err("check page cursor did not advance"); }
+    Ok(Some(key))
+}
+
+/// Only an accepted cursor can advance the reader. A nonempty reply
+/// decreases the remaining advertised count, even on the last read.
+#[verifier::prophetic]
+pub open spec fn remaining_pages<T,S,L>(
+    rows:Seq<T>, total:u64, more:Option<bool>, cursor:Option<String>, seen:Set<Seq<char>>,
+    source:S, read:L, out:(S,Result<Vec<T>,String>),
+) -> bool
+    where L:Fn(S,&String) -> (S,Result<CheckPage<T>,String>),
+    decreases if rows.len() < total { total - rows.len() } else { 0int },
+{
+    match check_progress(rows.len(),total,more,cursor,seen) {
+        Err(reason) => out.0 == source && (out.1 matches Err(e) && e@ == reason@),
+        Ok(None) => out.0 == source && (out.1 matches Ok(delivered) && delivered@ == rows),
+        Ok(Some(key)) => exists|reply:(S,Result<CheckPage<T>,String>)|
+            #[trigger] read.ensures((source,&key),reply) && match reply.1 {
+                Err(e) => out == (reply.0,Err::<Vec<T>,_>(e)),
+                Ok(page) => match page.continuation(total) {
+                    Err(reason) => out.0 == reply.0 && (out.1 matches Err(e) && e@ == reason@),
+                    Ok(next) => remaining_pages(rows+next@,total,page.more,page.cursor,
+                        seen.insert(key@),reply.0,read,out),
+                },
+            },
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn connection_result<T,S,L>(
+    first:CheckPage<T>, source:S, read:L, out:(S,Result<Vec<T>,String>),
+) -> bool
+    where L:Fn(S,&String) -> (S,Result<CheckPage<T>,String>),
+{
+    match first.opening() {
+        Err(reason) => out.0 == source && (out.1 matches Err(e) && e@ == reason@),
+        Ok(None) => out == (source,Ok::<_,String>(first.nodes.unwrap())),
+        Ok(Some(total)) => remaining_pages(first.nodes.unwrap()@,total,first.more,first.cursor,
+            Set::empty(),source,read,out),
+    }
+}
+
+pub(crate) fn check_pages<T,S,L>(
+    first:CheckPage<T>, source:S, read:L,
+) -> (out:(S,Result<Vec<T>,String>))
+    where L:Fn(S,&String) -> (S,Result<CheckPage<T>,String>),
+    requires forall|s:S,key:&String| read.requires((s,key)),
+    ensures connection_result(first,source,read,out),
+{
+    let count = match first.first() {
+        Err(e) => return (source,Err(e.to_string())),
+        Ok(n) => n,
+    };
+    let mut rows = first.nodes.unwrap();
+    let total = match count { None => return (source,Ok(rows)), Some(n) => n };
+    let mut seen = HashSet::<String>::new();
+    let mut more = first.more;
+    let mut cursor = first.cursor;
+    let mut s = source;
+    proof {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        assert(vstd::laws_eq::obeys_deep_eq::<String>());
+        assert(seen.deep_view() =~= Set::empty());
+    }
+    loop
+        invariant
+            hash_set_inv(&seen), vstd::laws_eq::obeys_deep_eq::<String>(),
+            forall|s:S,key:&String| read.requires((s,key)),
+            forall|end:(S,Result<Vec<T>,String>)|
+                #[trigger] remaining_pages(rows@,total,more,cursor,seen.deep_view(),s,read,end)
+                    ==> connection_result(first,source,read,end),
+        decreases if rows.len() < total { total - rows.len() } else { 0int },
+    {
+        let ghost before = (rows@,more,cursor,seen.deep_view(),s);
+        let key = match check_cursor(rows.len(),total,more,cursor,&seen) {
+            Err(e) => {
+                let out = (s,Err(e.to_string()));
+                assert(remaining_pages(rows@,total,more,cursor,seen.deep_view(),s,read,out));
+                return out;
+            },
+            Ok(None) => {
+                let out = (s,Ok(rows));
+                assert(remaining_pages(rows@,total,more,cursor,seen.deep_view(),s,read,out));
+                return out;
+            },
+            Ok(Some(k)) => k,
+        };
+        let reply = read(s,&key);
+        assert(read.ensures((s,&key),reply));
+        let page = match reply.1 {
+            Err(e) => {
+                let out = (reply.0,Err(e));
+                assert(remaining_pages(rows@,total,more,cursor,seen.deep_view(),s,read,out));
+                return out;
+            },
+            Ok(page) => page,
+        };
+        let (mut next,flag,tail) = match page.entries(total) {
+            Err(e) => {
+                let out = (reply.0,Err(e.to_string()));
+                assert(remaining_pages(rows@,total,more,cursor,seen.deep_view(),s,read,out));
+                return out;
+            },
+            Ok(fields) => fields,
+        };
+        assert(rows.len() < total && next.len() > 0);
+        seen.insert(key);
+        rows.append(&mut next);
+        s = reply.0;
+        more = flag;
+        cursor = tail;
+        assert forall|end:(S,Result<Vec<T>,String>)|
+            #[trigger] remaining_pages(rows@,total,more,cursor,seen.deep_view(),s,read,end)
+            implies connection_result(first,source,read,end) by {
+            assert(remaining_pages(before.0,total,before.1,before.2,before.3,before.4,read,end));
+        }
+    }
 }
 
 pub(crate) fn recorded_merge<'a>(state: &str, null: bool, oid: Option<&'a str>)
@@ -5648,6 +5846,15 @@ pub struct RunInput<'a> {
     pub suite: Option<u64>,
 }
 
+/// Fields projected from a top-level or suite check connection. A present
+/// but malformed total is different from an absent one on a single page.
+pub struct CheckPage<T> {
+    pub nodes: Option<Vec<T>>,
+    pub count: Option<Option<u64>>,
+    pub more: Option<bool>,
+    pub cursor: Option<String>,
+}
+
 pub struct MemberPage<'a,T> {
     pub key: Option<&'a str>,
     pub origin: (&'a T,&'a T),
@@ -5710,7 +5917,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, StatusInput, ContextInput, ContextState, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, CheckPage, StatusInput, ContextInput, ContextState, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {

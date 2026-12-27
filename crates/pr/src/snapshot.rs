@@ -73,62 +73,24 @@ pub(crate) enum Query {
 
 /// Concatenate a GitHub connection only after all pages agree on its size.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2a74514321891d0d3904fbba15a750223edf8c2e1a46b737a7dfa82618022674 Follow GraphQL cursors with page_count_agrees and a seen-cursor set.
+// verus-boundary 2d7498f7454307e6c1453821e8eda4e398f20e57b0ceff617498d9a51620e7f1 Project JSON and forward each requested cursor to the existing GraphQL reader.
 fn read_pages(
     first: &Value,
     mut next: impl FnMut(&str) -> Result<Value, String>,
 ) -> Result<Vec<Value>, String> {
-    let nodes = |page: &Value| {
-        page["nodes"]
-            .as_array()
-            .cloned()
-            .ok_or("invalid check page nodes")
+    let project = |page: &Value| verified_snapshot::CheckPage {
+        nodes: page["nodes"].as_array().cloned(),
+        count: page.get("totalCount").map(Value::as_u64),
+        more: page
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool),
+        cursor: text_at(page, "/pageInfo/endCursor").map(str::to_owned),
     };
-    let more = |page: &Value| {
-        page.pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool)
-            .ok_or("missing check page information")
-    };
-    let mut rows = nodes(first)?;
-    if !more(first)? {
-        if !verified_snapshot::single_page_count(
-            first.get("totalCount").is_some(),
-            first["totalCount"].as_u64(),
-            rows.len(),
-        ) {
-            return Err("incomplete check page".into());
-        }
-        return Ok(rows);
-    }
-    let count = first["totalCount"]
-        .as_u64()
-        .ok_or("missing check page count")?;
-    let mut page = first;
-    let mut following;
-    let mut cursors = BTreeSet::new();
-    while more(page)? {
-        if !verified_snapshot::page_count_agrees(rows.len(), count, true) {
-            return Err("inconsistent check page count".into());
-        }
-        let cursor = field(page, "/pageInfo/endCursor")?;
-        if !verified_snapshot::advancing_cursor(cursor, cursors.insert(cursor.to_owned())) {
-            return Err("check page cursor did not advance".into());
-        }
-        following = next(cursor)?;
-        if !verified_snapshot::continuation_count(following["totalCount"].as_u64(), count) {
-            return Err("check page count changed".into());
-        }
-        let entries = nodes(&following)?;
-        if !verified_snapshot::continuation_nodes(entries.len()) {
-            return Err("empty check continuation".into());
-        }
-        rows.extend(entries);
-        page = &following;
-    }
-    if !verified_snapshot::page_count_agrees(rows.len(), count, false) {
-        return Err("incomplete check connection".into());
-    }
-    Ok(rows)
+    let (_, result) = verified_snapshot::check_pages(project(first), &mut next, |next, key| {
+        let page = next(key).map(|raw| project(&raw));
+        (next, page)
+    });
+    result
 }
 
 #[cfg(not(verus_keep_ghost))]
