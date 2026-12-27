@@ -430,7 +430,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f0a842ffc6c9d4ba22db14c30ea440e79bed279cdc86404b3643d94cbf437acb Project JSON, supply readers to open_checks and evaluate_required, and render the report and pin through deliver_rollup.
+// verus-boundary 84498f461115cd16b7a675c29682c8bcd0d0f8f9c60ce6f42e09859d67a6eb56 Project JSON, supply readers and render check rows for open_checks, evaluate_required and report_pin.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -660,11 +660,11 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                     )
                 },
                 |delivered, events, listing| {
-                    let mut checks = delivered.checks;
-                    let selection = verified_snapshot::finish_required(
+                    verified_snapshot::report_pin(
+                        delivered,
+                        events,
+                        listing,
                         required,
-                        &delivered.jobs,
-                        &mut checks,
                         legacy_receipt,
                         state,
                         &result.mergeable,
@@ -673,23 +673,14 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                         &mut result.empty_latest,
                         &mut result.outcome,
                         &mut result.defer_queue,
-                        shared,
                         args.values.contains_key("--run"),
-                        events,
-                        listing,
-                    )
-                    .map_err(|raw| format!("unknown check conclusion {raw}"))?;
-                    let (_, pin) = verified_snapshot::resolve_pin(
-                        selection,
                         prior,
                         || args.run_id(),
                         &revision,
-                        delivered.source,
                         read,
                         |row| row["workflow_id"].as_u64(),
                         |workflows, rows| action_events(pr, &origin, repo, shared, workflows, rows),
-                    );
-                    pin
+                    )
                 },
             )
         },

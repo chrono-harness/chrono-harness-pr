@@ -6847,6 +6847,40 @@ fn has_foreign(events: &Events) -> (found: bool)
     }
 }
 
+#[verifier::prophetic]
+pub open spec fn required_report<'a,R,T,F: Fn(&String, &'a str) -> T>(
+    names: &[String], jobs: &BTreeMap<(usize,u64),bool>,
+    before: &RequiredChecks<'a>, checks: &RequiredChecks<'a>,
+    legacy: bool, state: &str, mergeable: &str, prefix: Seq<T>, rows: Seq<T>, project: F,
+    empty: bool, previous: &'static str, outcome: &'static str, held: bool, defer: bool,
+    shared: bool, requested: bool, events: Events, listing: Option<BTreeMap<u64,R>>,
+    result: Result<Selection<R>, &'a str>,
+) -> bool {
+    &&& checks.valid() && checks.observed == before.observed && checks.empty == before.empty
+    &&& forall|i:usize| #[trigger] checks.unresolved@.contains(i) ==
+        (before.unresolved@.contains(i)
+            || exists|w:u64| jobs@.contains_key((i,w)) && !jobs@[(i,w)])
+    &&& empty == !before.empty@.is_empty()
+    &&& ordered_rows(names@, checks, legacy, prefix, rows, project)
+    &&& match result {
+        Err(raw) => {
+            let i = rows.len() - prefix.len();
+            &&& i < names.len() && raw == checks.raw(i as usize, legacy)
+            &&& check_class_spec(raw@) == CheckClass::Unknown
+            &&& outcome == previous && defer == held
+        },
+        Ok(s) => {
+            let pending = outcome@ == "pending"@;
+            let foreign = exists|id:u64| events.runs@.contains_key(id) && !events.runs@[id].target;
+            &&& rows.len() == prefix.len() + names.len()
+            &&& outcome@ == checks.verdict(names@.len(), legacy, state@, mergeable@)
+            &&& defer == (pending && (shared || foreign || !checks.unresolved@.is_empty()))
+            &&& s.select == (pending && requested && (shared || listing.is_some()))
+            &&& s.events == events && s.listing == listing
+        },
+    }
+}
+
 /// Finish the required report before consulting the optional wake-up run.
 /// Keep its index and listing together across the snapshot borrow boundary.
 pub(crate) fn finish_required<'a, R, T, F: Fn(&String, &'a str) -> T>(
@@ -6857,32 +6891,9 @@ pub(crate) fn finish_required<'a, R, T, F: Fn(&String, &'a str) -> T>(
 ) -> (out: Result<Selection<R>, &'a str>)
     requires old(checks).valid(), btree_map_inv(jobs), events.valid(),
         forall|name: &String, raw: &'a str| project.requires((name, raw)),
-    ensures
-        final(checks).valid(), final(checks).observed == old(checks).observed,
-        final(checks).empty == old(checks).empty,
-        forall|i:usize| #[trigger] final(checks).unresolved@.contains(i) ==
-            (old(checks).unresolved@.contains(i)
-                || exists|w:u64| jobs@.contains_key((i,w)) && !jobs@[(i,w)]),
-        *final(empty) == !old(checks).empty@.is_empty(),
-        ordered_rows(names@, final(checks), legacy, old(rows)@, final(rows)@, project),
-        match out {
-            Err(raw) => {
-                let i = final(rows)@.len() - old(rows)@.len();
-                &&& i < names.len() && raw == final(checks).raw(i as usize, legacy)
-                &&& check_class_spec(raw@) == CheckClass::Unknown
-                &&& *final(outcome) == *old(outcome) && *final(defer) == *old(defer)
-            },
-            Ok(s) => {
-                let pending = (*final(outcome))@ == "pending"@;
-                let foreign = exists|id:u64| events.runs@.contains_key(id) && !events.runs@[id].target;
-                &&& final(rows)@.len() == old(rows)@.len() + names.len()
-                &&& (*final(outcome))@ == final(checks).verdict(names@.len(), legacy, state@, mergeable@)
-                &&& *final(defer) == (pending &&
-                    (shared || foreign || !final(checks).unresolved@.is_empty()))
-                &&& s.select == (pending && requested && (shared || listing.is_some()))
-                &&& s.events == events && s.listing == listing
-            },
-        },
+    ensures required_report(names,jobs,old(checks),final(checks),legacy,state,mergeable,
+        old(rows)@,final(rows)@,project,*final(empty),*old(outcome),*final(outcome),
+        *old(defer),*final(defer),shared,requested,events,listing,out),
 {
     missing_workflows(jobs, &mut checks.unresolved);
     let (any_empty, report) = required_rollup(names, checks, legacy, state, mergeable, rows, project);
@@ -7254,6 +7265,25 @@ pub open spec fn pin_lookup<R,S,L,W,A>(
     }}
 }
 
+#[verifier::prophetic]
+pub open spec fn pin_resolution<R,S,I,L,W,A>(
+    s: &Selection<R>, prior: Pin, get_id: I, rev: &RunRevision, source: S, read: L, workflow: W, scan: A,
+    out: (S, PinResult),
+) -> bool
+    where I: FnOnce() -> Result<u64,String>,
+          L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+          W: FnOnce(&R) -> Option<u64>,
+          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+{
+    if !s.select { out == (source, Ok::<Pin,String>(prior)) }
+    else { exists|request:Result<u64,String>| #[trigger] get_id.ensures((),request)
+        && match request {
+            Err(e) => out == (source, Err::<Pin,String>(e)),
+            Ok(id) => pin_lookup(s, id, rev, source, read, workflow, scan, out),
+        }
+    }
+}
+
 /// A hit is authoritative even when it rejects a foreign or stale run.
 /// Consume the reader only on a double miss. No selection preserves the pin.
 pub(crate) fn resolve_pin<R,S,I,L,W,A>(
@@ -7273,13 +7303,7 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
             btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((keys,data)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>, events:Events|
             scan.ensures((keys,data),Ok(events)) ==> events.valid(),
-    ensures if !s.select { out == (source, Ok::<Pin,String>(prior)) }
-        else { exists|request:Result<u64,String>| #[trigger] get_id.ensures((),request)
-            && match request {
-                Err(e) => out == (source, Err::<Pin,String>(e)),
-                Ok(id) => pin_lookup(&s, id, rev, source, read, workflow, scan, out),
-            }
-        },
+    ensures pin_resolution(&s,prior,get_id,rev,source,read,workflow,scan,out),
 {
     if !s.select { return (source, Ok(prior)); }
     let id = match get_id() {
@@ -7302,6 +7326,53 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
     assert(pin_from_rows(&rows, id, workflow, scan, result));
     assert(pin_lookup(&s, id, rev, source, read, workflow, scan, (next, result)));
     (next, result)
+}
+
+/// Build the required rows before consulting the selected run. The exact
+/// reader, inventory and event index that supplied those jobs determine the pin.
+pub(crate) fn report_pin<'a,S,R,T,F,I,L,W,A>(
+    delivered: Delivery<'a,S,R>, events: Events, listing: Option<BTreeMap<u64,R>>,
+    names: &[String], legacy: bool, state: &str, mergeable: &str, rows: &mut Vec<T>, project: F,
+    empty: &mut bool, outcome: &mut &'static str, defer: &mut bool,
+    requested: bool, prior: Pin, get_id: I, rev: &RunRevision, read: L, workflow: W, scan: A,
+) -> (out: PinResult)
+    where F: Fn(&String, &'a str) -> T,
+          I: FnOnce() -> Result<u64,String>,
+          L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+          W: FnOnce(&R) -> Option<u64>,
+          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+    requires delivered.valid(), events.valid(), listing matches Some(m) ==> btree_map_inv(&m),
+        forall|name: &String, raw: &'a str| project.requires((name,raw)),
+        get_id.requires(()), read.requires((delivered.source,)),
+        forall|next:S, m:BTreeMap<u64,R>| read.ensures((delivered.source,),(next,Ok(m))) ==> btree_map_inv(&m),
+        forall|row:&R| workflow.requires((row,)),
+        forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>|
+            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((keys,data)),
+        forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>, events:Events|
+            scan.ensures((keys,data),Ok(events)) ==> events.valid(),
+    ensures exists|checks:RequiredChecks<'a>, report:Result<Selection<R>, &'a str>|
+        #[trigger] required_report(names,&delivered.jobs,&delivered.checks,&checks,legacy,state,mergeable,
+            old(rows)@,final(rows)@,project,*final(empty),*old(outcome),*final(outcome),
+            *old(defer),*final(defer),rev.shared,requested,events,listing,report)
+        && match report {
+            Err(raw) => out matches Err(e) && e@ == "unknown check conclusion "@ + raw@,
+            Ok(s) => exists|next:S| #[trigger] pin_resolution(&s,prior,get_id,rev,delivered.source,
+                read,workflow,scan,(next,out)),
+        },
+{
+    let mut checks = delivered.checks;
+    let report = finish_required(names,&delivered.jobs,&mut checks,legacy,state,mergeable,rows,project,
+        empty,outcome,defer,rev.shared,requested,events,listing);
+    let selection = match report {
+        Err(raw) => {
+            let mut error = "unknown check conclusion ".to_string();
+            error.push_str(raw);
+            return Err(error);
+        },
+        Ok(s) => s,
+    };
+    let (_, pin) = resolve_pin(selection,prior,get_id,rev,delivered.source,read,workflow,scan);
+    pin
 }
 
 pub fn wait_for_pr(outcome: &str) -> (wait: bool)

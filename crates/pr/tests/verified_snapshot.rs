@@ -4416,6 +4416,197 @@ fn the_listing_reader_reaches_the_job_and_the_same_report(fail:bool) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn the_first_bad_conclusion_preserves_the_report_prefix_and_precedes_pin_errors() {
+    use std::collections::{BTreeMap,BTreeSet};
+    // Raw unknown states are rejected earlier on the API path. Inject them at
+    // the report boundary to distinguish its diagnostic from a run ID error.
+    let mut d = policy::start_delivery::<u8,u64>(3);
+    d.checks.observed.insert(0, "SUCCESS");
+    d.checks.observed.insert(1, "BAD");
+    d.checks.observed.insert(2, "LATER");
+    let mut names = Vec::new();
+    names.push("green".to_string());
+    names.push("first".to_string());
+    names.push("second".to_string());
+    let mut rows = Vec::new();
+    rows.push("old".to_string());
+    let mut empty = true;
+    let mut outcome = "initial";
+    let mut defer = true;
+    let (events, _) = policy::start_actions();
+    let head = "head".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:true, merge:None };
+    let project = |_:&String, raw:&str| -> (s:String) ensures s@ == raw@ { raw.to_string() };
+    let choose = || -> (r:Result<u64,String>) ensures r.is_err(), { Err("bad ID".to_string()) };
+    let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.1.is_err(), { (s,Err("late".to_string())) };
+    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        ensures r.is_err(), { Err("scan".to_string()) };
+    let prior:Option<(u64,u64)> = None;
+    let workflow = |w:&u64| -> (key:Option<u64>) ensures key == Some(*w), { Some(*w) };
+    let names = names.as_slice();
+    let ghost prefix = rows@;
+    let result = policy::report_pin(d,events,None,names,false,"OPEN","MERGEABLE",&mut rows,project,
+        &mut empty,&mut outcome,&mut defer,true,prior,choose,&rev,read,workflow,scan);
+    proof {
+        let (checks,report) = choose|c:policy::RequiredChecks, r:Result<policy::Selection<u64>,&str>|
+            #[trigger] policy::required_report(names,&d.jobs,&d.checks,&c,false,"OPEN","MERGEABLE",
+                prefix,rows@,project,empty,"initial",outcome,true,defer,rev.shared,true,events,None,r)
+            && match r {
+                Err(raw) => result matches Err(e) && e@ == "unknown check conclusion "@ + raw@,
+                Ok(s) => exists|next:u8| #[trigger] policy::pin_resolution(&s,prior,choose,&rev,d.source,
+                    read,workflow,scan,(next,result)),
+            };
+        assert(checks.raw(0,false)@ == "SUCCESS"@);
+        assert(checks.raw(1,false)@ == "BAD"@);
+        if rows@.len() > 2 {
+            assert(rows@[2]@ == "BAD"@);
+            assert(false);
+        }
+        assert(rows@.len() == 2 && report.is_err());
+        assert(rows@.take(1)[0] == rows@[0]);
+    }
+    assert(rows@.len() == 2);
+    assert(rows@[0]@ == "old"@ && rows@[1]@ == "SUCCESS"@);
+    assert(!empty && outcome@ == "initial"@ && defer);
+    assert(result matches Err(e) && e@ == "unknown check conclusion "@ + "BAD"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_missing_job_uses_the_original_listing_even_on_an_unshared_head(requested:bool, present:bool) {
+    use std::collections::{BTreeMap,BTreeSet};
+    let mut d = policy::start_delivery::<u8,u64>(3);
+    d.jobs.insert((0usize,7u64),false);
+    d.jobs.insert((0usize,8u64),true);
+    d.checks.observed.insert(0,"SUCCESS");
+    let mut names = Vec::new();
+    names.push("audit".to_string());
+    let mut rows = Vec::new();
+    let mut empty = true;
+    let mut outcome = "passed";
+    let mut defer = false;
+    let (mut events, mut seen) = policy::start_actions();
+    let mut listing = BTreeMap::new();
+    listing.insert(501u64,8u64);
+    if present {
+        let number = || -> (n:Result<u64,&'static str>) ensures n == Ok(53u64), { Ok(53) };
+        let ids = || -> (r:Result<(u64,u64),&'static str>) ensures r == Ok((557u64,2u64)), { Ok((557,2)) };
+        let added = policy::record_action(&mut events,&mut seen,857,7,true,Ok("pending"),number,ids);
+        assert(added.is_ok());
+        listing.insert(857,7);
+    }
+    let head = "head".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:false, merge:None };
+    let project = |name:&String,raw:&str| -> (row:(String,String))
+        ensures row.0@ == name@, row.1@ == raw@, { (name.clone(),raw.to_string()) };
+    let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
+    let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.1 matches Err(e) && e@ == "extra read"@, { (s,Err("extra read".to_string())) };
+    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        ensures r.is_err(), { Err("unexpected scan".to_string()) };
+    let prior = Some((8u64,1u64));
+    let workflow = |w:&u64| -> (key:Option<u64>) ensures key == Some(*w), { Some(*w) };
+    let names = names.as_slice();
+    let ghost prefix = rows@;
+    let result = policy::report_pin(d,events,Some(listing),names,false,"OPEN","MERGEABLE",
+        &mut rows,project,&mut empty,&mut outcome,&mut defer,requested,prior,choose,&rev,read,
+        workflow,scan);
+    proof {
+        let (checks,report) = choose|c:policy::RequiredChecks, r:Result<policy::Selection<u64>,&str>|
+            #[trigger] policy::required_report(names,&d.jobs,&d.checks,&c,false,"OPEN","MERGEABLE",
+                prefix,rows@,project,empty,"passed",outcome,false,defer,rev.shared,requested,events,Some(listing),r)
+            && match r {
+                Err(raw) => result matches Err(e) && e@ == "unknown check conclusion "@ + raw@,
+                Ok(s) => exists|next:u8| #[trigger] policy::pin_resolution(&s,prior,choose,&rev,d.source,
+                    read,workflow,scan,(next,result)),
+            };
+        assert(d.jobs@.contains_key((0usize,7u64)) && !d.jobs@[(0usize,7u64)]);
+        assert(exists|w:u64| d.jobs@.contains_key((0usize,w)) && !d.jobs@[(0usize,w)]);
+        assert(checks.unresolved@.contains(0usize) && checks.raw(0,false)@ == "MISSING"@);
+        assert(report.is_ok());
+        assert(exists|j:int| 0 <= j < 1 && #[trigger] checks.class(j as usize,false) == policy::CheckClass::Pending) by {
+            let j:int = 0;
+            assert(checks.class(j as usize,false) == policy::CheckClass::Pending);
+        }
+        assert(checks.has(1,false,policy::CheckClass::Pending));
+        assert(!checks.has(1,false,policy::CheckClass::Failed));
+        assert(report.unwrap().select == requested);
+    }
+    assert(!empty && outcome@ == "pending"@ && defer);
+    assert(rows@.len() == 1 && rows@[0].0@ == "audit"@ && rows@[0].1@ == "MISSING"@);
+    if !requested {
+        assert(result == Ok::<_,String>(prior));
+    } else if present {
+        assert(result == Ok::<_,String>(Some((7u64,2u64))));
+    } else {
+        assert(result matches Err(e) && e@ == "missing selected Actions workflow"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_a_selected_pending_report_can_use_the_job_readers_next_state(pending:bool,merge:&str)
+    requires policy::sha_format(merge.spec_bytes()),
+{
+    use std::collections::{BTreeMap,BTreeSet};
+    let mut d = policy::start_delivery::<u8,u64>(3);
+    d.checks.observed.insert(0,if pending { "IN_PROGRESS" } else { "SUCCESS" });
+    let mut names = Vec::new();
+    names.push("audit".to_string());
+    let (events, _) = policy::start_actions();
+    let head = "head".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:true,
+        merge:Some(merge) };
+    let mut rows = Vec::new();
+    let mut empty = true;
+    let mut outcome = "initial";
+    let mut defer = false;
+    let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
+    let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.1 matches Err(e) && e@ == if s == 3 { "denied"@ } else { "wrong source"@ },
+        { (4,Err(if s == 3 { "denied" } else { "wrong source" }.to_string())) };
+    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        ensures r.is_err(), { Err("scan".to_string()) };
+    let project = |_:&String,raw:&str| -> (s:String) ensures s@ == raw@ { raw.to_string() };
+    let prior:Option<(u64,u64)> = None;
+    let workflow = |w:&u64| -> (key:Option<u64>) ensures key == Some(*w), { Some(*w) };
+    let names = names.as_slice();
+    let ghost prefix = rows@;
+    let result = policy::report_pin(d,events,None,names,false,"OPEN","MERGEABLE",
+        &mut rows,project,
+        &mut empty,&mut outcome,&mut defer,true,prior,choose,&rev,read,workflow,scan);
+    proof {
+        let (checks,report) = choose|c:policy::RequiredChecks, r:Result<policy::Selection<u64>,&str>|
+            #[trigger] policy::required_report(names,&d.jobs,&d.checks,&c,false,"OPEN","MERGEABLE",
+                prefix,rows@,project,empty,"initial",outcome,false,defer,rev.shared,true,events,None,r)
+            && match r {
+                Err(raw) => result matches Err(e) && e@ == "unknown check conclusion "@ + raw@,
+                Ok(s) => exists|next:u8| #[trigger] policy::pin_resolution(&s,prior,choose,&rev,d.source,
+                    read,workflow,scan,(next,result)),
+            };
+        assert(checks.raw(0,false)@ == if pending { "IN_PROGRESS"@ } else { "SUCCESS"@ });
+        assert(report.is_ok());
+        assert(!checks.has(1,false,policy::CheckClass::Failed));
+        if pending {
+            assert(exists|j:int| 0 <= j < 1 && #[trigger] checks.class(j as usize,false) == policy::CheckClass::Pending) by {
+                let j:int = 0;
+                assert(checks.class(j as usize,false) == policy::CheckClass::Pending);
+            }
+        }
+        assert(checks.has(1,false,policy::CheckClass::Pending) == pending);
+        assert(report.unwrap().select == pending);
+        assert(rev.current());
+    }
+    assert(!empty && rows@.len() == 1 && defer == pending);
+    if pending {
+        assert(outcome@ == "pending"@ && rows@[0]@ == "IN_PROGRESS"@);
+        assert(result matches Err(e) && e@ == "denied"@);
+    } else {
+        assert(outcome@ == "passed"@ && rows@[0]@ == "SUCCESS"@);
+        assert(result == Ok::<_,String>(None));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn initial_listing_delivers_the_scanned_rows_and_keeps_the_first_error() {
     use std::collections::{BTreeMap,BTreeSet};
     use vstd::std_specs::btree::{btree_map_inv,btree_set_inv};

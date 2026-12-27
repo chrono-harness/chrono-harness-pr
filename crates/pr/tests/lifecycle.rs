@@ -3936,6 +3936,76 @@ mod pr_event {
     }
 
     #[test]
+    fn an_unshared_job_gap_still_binds_the_selected_run_from_the_first_listing() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let (raw, old, green) = same_name_rerun(false);
+        // Run 502 supersedes 500 without supplying its job. Workflow 8 is green.
+        let listing = vec![old, green, run(42, 502)];
+        let mut view = push_run();
+        view["workflowDatabaseId"] = json!(7);
+        view["event"] = json!("pull_request");
+        view["headBranch"] = json!("integration/change");
+        view["headSha"] = json!(HEAD);
+        view["status"] = json!("completed");
+        view["conclusion"] = json!("success");
+        for (attempt, reads, error) in [
+            (None, 2, Some("missing selected Actions workflow")),
+            (
+                Some(2),
+                3,
+                Some("selected Actions workflow or attempt changed"),
+            ),
+            (Some(1), 5, None),
+        ] {
+            let mut rows = listing.clone();
+            if let Some(n) = attempt {
+                let mut selected = run(42, 857);
+                selected["run_attempt"] = json!(n);
+                rows.push(selected);
+            }
+            let host = Host::new(vec![
+                api(raw.clone()),
+                runs(rows),
+                run_view(&view),
+                api(observation(false)),
+                runs(vec![run(42, 500)]),
+            ]);
+            let (exit, result) = host.watch(&args, b"");
+            let calls = host.calls();
+            assert_eq!(calls.len(), reads, "{result}");
+            assert_eq!(result["receipts"].as_array().unwrap().len(), reads);
+            assert!(host.waits().is_empty());
+            if attempt.is_some() {
+                assert_eq!(
+                    calls[2]["args"],
+                    json!([
+                        "run",
+                        "view",
+                        "857",
+                        "--repo",
+                        "example/host",
+                        "--json",
+                        "databaseId,workflowDatabaseId,attempt,url,event,headBranch,headSha,status,conclusion,jobs"
+                    ])
+                );
+                assert_eq!(calls[2]["stdin"], "");
+            }
+            if let Some(reason) = error {
+                assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+                assert_eq!(result["error"], reason);
+                if attempt.is_none() {
+                    assert_eq!(result["checks"], json!([]));
+                } else {
+                    assert_eq!(result["checks"], json!([{"name":NAME,"state":"MISSING"}]));
+                }
+            } else {
+                assert_eq!((exit, result["outcome"].as_str()), (0, Some("passed")));
+                assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+            }
+        }
+    }
+
+    #[test]
     fn required_rerun_errors_stop_before_resolving_the_wake_up_run() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         // Repair one fault at a time. Even the final green row needs no wake-up.
