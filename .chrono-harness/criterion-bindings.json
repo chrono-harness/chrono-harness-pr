@@ -28,7 +28,7 @@
   {"requirement":"pr/interrupted-wait","criterion":"f77e06b2e525609862b813a4b2c40760d94a3666","kind":"source","path":"crates/pr/src/lib.rs","owner":"pr"},
   {"requirement":"pr/interrupted-wait","criterion":"f77e06b2e525609862b813a4b2c40760d94a3666","kind":"source","path":"crates/pr/src/notification.rs","owner":"pr"},
   {"requirement":"pr/interrupted-wait","criterion":"f77e06b2e525609862b813a4b2c40760d94a3666","kind":"test","path":"crates/pr/tests/lifecycle.rs","owner":"pr-tests"},
-  {"requirement":"pr/interrupted-wait","criterion":"f77e06b2e525609862b813a4b2c40760d94a3666","kind":"rule","rule":"action.autonomy","repository":"chrono-harness/chrono-harness-instructions","sha256":"0f2f3d33f95444db3ae1bafcce45a71101f2476dd349f244432fdbc9fe80628f"},
+  {"requirement":"pr/interrupted-wait","criterion":"f77e06b2e525609862b813a4b2c40760d94a3666","kind":"rule","rule":"action.autonomy","repository":"chrono-harness/chrono-harness-instructions","sha256":"6a713926b1d046c1b37cb203cd79123b77ab5ce84fa540f43d67ab45b161ac75"},
 
   {"requirement":"pr/joined-task-result","criterion":"e85804d10239325fce0dd6f28bf2c18d3b50c0f8","kind":"source","path":"crates/pr/src/gh_process.rs","owner":"pr"},
   {"requirement":"pr/joined-task-result","criterion":"e85804d10239325fce0dd6f28bf2c18d3b50c0f8","kind":"source","path":"crates/pr/src/gh_process/group.rs","owner":"pr"},
