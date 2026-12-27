@@ -375,7 +375,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 84498f461115cd16b7a675c29682c8bcd0d0f8f9c60ce6f42e09859d67a6eb56 Project JSON, supply readers and render check rows for open_checks, evaluate_required and report_pin.
+// verus-boundary 242e125715445c9a5bcd5e8685f0921a69b0e73468bbf55a672172daed6dcfbe Bind JSON accessors for project_context, supply readers and render check rows for open_checks, evaluate_required and report_pin.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -509,33 +509,15 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 shared,
                 verified_snapshot::start_contexts(&mut *fetch),
                 |node| {
-                    let suite = &node["checkSuite"];
-                    let run = &suite["workflowRun"];
-                    verified_snapshot::ContextInput {
-                        kind: text_at(node, "/__typename"),
-                        status: verified_snapshot::StatusInput {
-                            commit: text_at(node, "/commit/oid"),
-                            state: text_at(node, "/state"),
-                            context: text_at(node, "/context"),
-                        },
-                        run: verified_snapshot::RunInput {
-                            check: node["databaseId"].as_u64(),
-                            name: text_at(node, "/name"),
-                            status: text_at(node, "/status"),
-                            conclusion: text_at(node, "/conclusion"),
-                            explicit_null: node.get("conclusion").is_some_and(Value::is_null),
-                            commit: text_at(node, "/checkSuite/commit/oid"),
-                            suite: suite["databaseId"].as_u64(),
-                        },
-                        page: member_page(suite),
-                        app: suite["app"]["databaseId"].as_u64(),
-                        legacy: suite.is_null(),
-                        has_run: !run.is_null(),
-                        event: text_at(run, "/event"),
-                        workflow: run["workflow"]["databaseId"].as_u64(),
-                        run_id: run["databaseId"].as_u64(),
-                        attempt: run["runAttempt"].as_u64(),
-                    }
+                    verified_snapshot::project_context(
+                        node,
+                        |value, key| &value[key],
+                        text_at,
+                        |value, key| value[key].as_u64(),
+                        Value::is_null,
+                        |value, key| value.get(key).map(Value::is_null),
+                        member_page,
+                    )
                 },
                 |fetch, suite_id, key, origin, latest| {
                     let loaded = read_pages(latest, |cursor| {

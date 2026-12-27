@@ -4270,6 +4270,107 @@ fn a_read_error_or_changed_total_precedes_bad_nodes_and_page_info(denied:bool) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn projected_actions_use_the_page_origin_and_a_typed_attempt<'a>(
+    node:&'a u64, suite:&'a u64, app:&'a u64, run:&'a u64, flow:&'a u64,
+    app_id:Option<u64>, attempt:Option<u64>, conclusion:Option<bool>,
+)
+    requires *node == 37, *suite == 200, *app == 9, *run == 500, *flow == 7,
+{
+    use policy::{MemberPage, Origin};
+    proof {
+        reveal_strlit("checkSuite"); reveal_strlit("workflow");
+        reveal_strlit("databaseId"); reveal_strlit("runAttempt");
+        reveal_strlit("/event"); reveal_strlit("/status"); reveal_strlit("/commit/oid");
+        reveal_strlit("QUEUED"); reveal_strlit("COMPLETED"); reveal_strlit("MISSING");
+        reveal_strlit("EXPECTED"); reveal_strlit("pull_request");
+    }
+    let child = |v:&'a u64,k:&'static str| -> (r:&'a u64)
+        ensures r == if *v == 37 && k@ == "checkSuite"@ { suite }
+            else if *v == 500 && k@ == "workflow"@ { flow } else { node },
+    {
+        if *v == 37 && policy::same_text(k,"checkSuite") { suite }
+        else if *v == 500 && policy::same_text(k,"workflow") { flow } else { node }
+    };
+    let text = |v:&'a u64,k:&'static str| -> (r:Option<&'a str>)
+        ensures r == if *v == 500 && k@ == "/event"@ { Some("pull_request") }
+            else if *v == 37 && k@ == "/status"@ { Some("QUEUED") }
+            else if *v == 200 && k@ == "/commit/oid"@ { Some("head") } else { None },
+    {
+        if *v == 500 && policy::same_text(k,"/event") { Some("pull_request") }
+        else if *v == 37 && policy::same_text(k,"/status") { Some("QUEUED") }
+        else if *v == 200 && policy::same_text(k,"/commit/oid") { Some("head") } else { None }
+    };
+    let number = |v:&'a u64,k:&'static str| -> (r:Option<u64>)
+        ensures r == if k@ == "databaseId"@ { if *v == 9 { app_id } else { Some(*v) } }
+            else if *v == 500 && k@ == "runAttempt"@ { attempt } else { None },
+    {
+        if policy::same_text(k,"databaseId") { if *v == 9 { app_id } else { Some(*v) } }
+        else if *v == 500 && policy::same_text(k,"runAttempt") { attempt } else { None }
+    };
+    let null = |_:&'a u64| -> (r:bool) ensures !r, { false };
+    let field = |v:&'a u64,k:&'static str| -> (r:Option<bool>)
+        requires *v == 37, k@ == "conclusion"@,
+        ensures r == conclusion, { conclusion };
+    let page = |v:&'a u64| -> (p:MemberPage<'a,u64>)
+        ensures p.origin == (app,run), p.first == v,
+    {
+        MemberPage { key:None, origin:(app,run), first:v, more:None, rows:None,
+            count:None, null_cursor:false }
+    };
+    let row = policy::project_context(node,child,text,number,null,field,page);
+    proof {
+        assert(row.page.first == suite && row.page.origin == (app,run));
+        assert(row.run.check == Some(37u64) && row.run.suite == Some(200u64));
+        assert(row.run.commit == Some("head") && row.run.conclusion.is_none());
+        assert(row.run.state() == if conclusion == Some(true) { Ok::<_,&str>("QUEUED") }
+            else { Err::<&str,_>("pending check has a conclusion") });
+        let source = row.identity();
+        assert(!source.status && source.has_run && source.app == app_id);
+        assert(source.workflow == Some(7u64) && source.run == Some(500u64) && source.attempt == attempt);
+        assert(source.decision(None,true) ==
+            if app_id.is_none() || app_id == Some(0u64) { Err::<Origin,_>("missing required check App") }
+            else if app_id != Some(15368u64) || attempt.is_none() || attempt == Some(0u64) {
+                Err::<Origin,_>("inconsistent Actions identity")
+            } else { Ok::<_,&str>(Origin::PullRequest) });
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn projected_status_uses_the_commit_of_that_node<'a>(node:&'a u64, absent:&'a u64)
+    requires *node == 1, *absent == 0,
+{
+    use policy::{MemberPage, Origin};
+    proof {
+        reveal_strlit("/__typename"); reveal_strlit("/commit/oid");
+        reveal_strlit("/state"); reveal_strlit("/context"); reveal_strlit("SUCCESS");
+    }
+    let child = |_:&'a u64,_:&'static str| -> (r:&'a u64) ensures r == absent, { absent };
+    let text = |v:&'a u64,k:&'static str| -> (r:Option<&'a str>)
+        ensures r == if *v != 1 { None } else if k@ == "/__typename"@ { Some("StatusContext") }
+            else if k@ == "/commit/oid"@ { Some("current") }
+            else if k@ == "/state"@ { Some("SUCCESS") }
+            else if k@ == "/context"@ { Some("gate") } else { None },
+    {
+        if *v != 1 { None } else if policy::same_text(k,"/__typename") { Some("StatusContext") }
+        else if policy::same_text(k,"/commit/oid") { Some("current") }
+        else if policy::same_text(k,"/state") { Some("SUCCESS") }
+        else if policy::same_text(k,"/context") { Some("gate") } else { None }
+    };
+    let number = |_:&'a u64,_:&'static str| -> (r:Option<u64>) ensures r.is_none(), { None };
+    let null = |v:&'a u64| -> (r:bool) ensures r == (*v == 0), { *v == 0 };
+    let page = |v:&'a u64| -> (p:MemberPage<'a,u64>)
+        ensures p.origin == (v,v),
+    {
+        MemberPage { key:None, origin:(v,v), first:v, more:None, rows:None,
+            count:None, null_cursor:false }
+    };
+    let row = policy::project_context(node,child,text,number,null,|_,_| None,page);
+    assert(row.kind == Some("StatusContext") && row.run.commit.is_none());
+    assert(row.status.checked("current") == Ok::<_,&str>(("gate","SUCCESS",false)));
+    assert(row.legacy && !row.has_run && row.identity().decision(None,false) == Ok::<_,&str>(Origin::Commit));
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_status_error_stops_the_page_before_the_next_run(stale:bool) {
     use policy::{AppBindings, ContextInput, ContextState, MemberPage, RunInput, StatusInput};
     let apps = AppBindings::new();
