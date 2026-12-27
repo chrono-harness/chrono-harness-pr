@@ -209,6 +209,123 @@ pub(crate) fn check_source(live: &str, recorded: &str, valid_ref: bool, prior_ma
     }
 }
 
+/// Decide whether to read checks before taking ownership of the parsed snapshot.
+/// The client projects the live and recorded fields from the same PR.
+mod snapshot_input {
+    pub struct SnapshotPlan {
+        pub active: bool,
+        pub protected: bool,
+        pub bind: bool,
+    }
+}
+pub(crate) use self::snapshot_input::SnapshotPlan;
+
+pub(crate) fn snapshot_plan<'a, V: FnOnce(&'a str) -> bool>(
+    state: &str, protected: bool, live: &str, recorded: &str,
+    repo: &str, branch: &'a str, prior: Option<(&str, &str)>, valid: V,
+) -> (out: Result<SnapshotPlan, &'static str>)
+    requires valid.requires((branch,)),
+    ensures ({
+        let active = state@ == "OPEN"@;
+        if !protected {
+            out == Ok(SnapshotPlan { active, protected: false, bind: false })
+        } else {
+            exists|ok:bool| #[trigger] valid.ensures((branch,),ok) &&
+                out == if live@ != recorded@ { Err("recorded PR head does not match live head") }
+                else if !ok { Err("invalid PR head branch") }
+                else if prior matches Some((r,b)) && (r@ != repo@ || b@ != branch@) {
+                    Err("PR head branch mismatch")
+                } else { Ok(SnapshotPlan { active, protected: true, bind: prior.is_none() }) }
+        }
+    }),
+{
+    let active = pull_request_open(state);
+    if !protected {
+        return Ok(SnapshotPlan { active, protected: false, bind: false });
+    }
+    let matched = match prior {
+        Some((r,b)) => Some(matching_head(repo, r, branch, b)),
+        None => None,
+    };
+    let ok = valid(branch);
+    assert(valid.ensures((branch,),ok));
+    match check_source(live, recorded, ok, matched) {
+        Err(reason) => Err(reason),
+        Ok(bind) => Ok(SnapshotPlan { active, protected, bind }),
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn published_snapshot<S,T,R,C,I,B,P>(
+    client:S, parsed:T, number:u64, p:SnapshotPlan, read:R, retire:C, identify:I, bind:B, publish:P,
+    t:T, result:S,
+) -> bool
+    where R: FnOnce(S,T,bool) -> (S,T,Result<(),String>), C: FnOnce(S,u64) -> S,
+        I: FnOnce(S,&T) -> S, B: FnOnce(S,&T) -> S, P: FnOnce(S,&T) -> S,
+{
+    exists|seen:(S,T,Result<(),String>),start:S,recorded:S,ready:S|
+        #[trigger] read.ensures((client,parsed,p.protected),seen)
+        && seen.2.is_ok() && seen.1 == t
+        && #[trigger] identify.ensures((start,&t),recorded)
+        && #[trigger] publish.ensures((ready,&t),result)
+        && (if p.active { start == seen.0 } else { retire.ensures((seen.0,number),start) })
+        && (if p.bind { bind.ensures((recorded,&t),ready) } else { ready == recorded })
+}
+
+/// Keep the state returned by the check reader, including its process receipts.
+/// A verified terminal PR settles custody even on a check error. Only a complete
+/// observation may bind a source and publish check rows.
+pub(crate) fn deliver_snapshot<S,T,R,C,I,B,P>(
+    client: S, parsed: T, number: u64, plan: Result<SnapshotPlan, &'static str>,
+    read: R, retire: C, identify: I, bind: B, publish: P,
+) -> (out: (S, Result<T,String>))
+    where R: FnOnce(S,T,bool) -> (S,T,Result<(),String>), C: FnOnce(S,u64) -> S,
+        I: FnOnce(S,&T) -> S, B: FnOnce(S,&T) -> S, P: FnOnce(S,&T) -> S,
+    requires
+        forall|p:bool| read.requires((client,parsed,p)),
+        forall|s:S| retire.requires((s,number)),
+        forall|s:S,t:&T| identify.requires((s,t)),
+        forall|s:S,t:&T| bind.requires((s,t)),
+        forall|s:S,t:&T| publish.requires((s,t)),
+    ensures match plan {
+        Err(reason) => out.0 == client && (out.1 matches Err(e) && e@ == reason@),
+        Ok(p) => match out.1 {
+            Err(e) => exists|seen:(S,T,Result<(),String>)|
+                #[trigger] read.ensures((client,parsed,p.protected),seen)
+                && seen.2 == Err(e) && if p.active { out.0 == seen.0 } else {
+                    exists|start:S| #[trigger] retire.ensures((seen.0,number),start)
+                        && identify.ensures((start,&seen.1),out.0)
+                },
+            Ok(t) => published_snapshot(client,parsed,number,p,read,retire,identify,bind,publish,t,out.0),
+        },
+    },
+{
+    let p = match plan {
+        Err(reason) => return (client, Err(reason.to_string())),
+        Ok(p) => p,
+    };
+    let seen = read(client, parsed, p.protected);
+    assert(read.ensures((client,parsed,p.protected),seen));
+    let (state, snapshot, checks) = seen;
+    if !record_pr_observation(p.active, checks.is_ok()) {
+        return (state, Err(checks.unwrap_err()));
+    }
+    let start = if p.active { state } else { retire(state, number) };
+    assert(!p.active ==> retire.ensures((seen.0,number),start));
+    let recorded = identify(start, &snapshot);
+    assert(identify.ensures((start,&snapshot),recorded));
+    if let Err(error) = checks {
+        return (recorded, Err(error));
+    }
+    assert(checks.is_ok());
+    let ready = if p.bind { bind(recorded, &snapshot) } else { recorded };
+    assert(p.bind ==> bind.ensures((recorded,&snapshot),ready));
+    let next = publish(ready, &snapshot);
+    assert(publish.ensures((ready,&snapshot),next));
+    assert(published_snapshot(client,parsed,number,p,read,retire,identify,bind,publish,snapshot,next));
+    (next, Ok(snapshot))
+}
+
 /// A continuation must belong to the same PR even outside protected watch.
 /// Return whether the caller also needs to compare live refs and eligibility.
 pub(crate) fn context_page(

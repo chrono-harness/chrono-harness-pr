@@ -883,6 +883,130 @@ fn empty_latest_does_not_allow_invalid_readbacks() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn failed_open_readback_keeps_the_last_published_identity_and_rows() {
+    let mut first = pending();
+    let pr = &mut first["data"]["repository"]["pullRequest"];
+    pr["headRefOid"] = json!(OTHER);
+    pr["baseRefOid"] = json!("dddddddddddddddddddddddddddddddddddddddd");
+    let mut broken = snapshot();
+    let repo = &mut broken["data"]["repository"];
+    let pr = &mut repo["pullRequest"];
+    pr["baseRef"]["target"]["oid"] = json!(OTHER);
+    pr["isDraft"] = json!(true);
+    pr["headRepository"]["nameWithOwner"] = json!("other/fork");
+    repo["object"] = json!({"oid":HEAD});
+
+    let host = Host::for_wait(vec![api(first), api(broken.clone())]);
+    let (exit, r) = host.watch(&WATCH, b"");
+    assert_eq!(exit, 2, "{r}");
+    assert_eq!(r["outcome"], "unknown");
+    assert_eq!(r["error"], "missing check rollup field");
+    assert_eq!(r["observed_head"], HEAD);
+    assert_eq!(r["pr_head_oid"], OTHER);
+    assert_eq!(
+        r["observed_base"],
+        "cccccccccccccccccccccccccccccccccccccccc"
+    );
+    assert_eq!(r["pr_base_oid"], "dddddddddddddddddddddddddddddddddddddddd");
+    assert_eq!(r["draft"], false);
+    assert_eq!(r["head_repository"], "example/host");
+    assert_eq!(
+        r["checks"],
+        json!([{"name":"chrono / collection","state":"IN_PROGRESS"}])
+    );
+    assert_eq!(r["receipts"].as_array().unwrap().len(), 2);
+    assert_eq!(host.calls().len(), 2);
+    assert_eq!(host.waits(), [(1, INTERVAL)]);
+
+    let host = Host::new(vec![api(broken)]);
+    let (exit, r) = host.status();
+    assert_eq!(exit, 2);
+    assert_eq!(r["error"], "missing check rollup field");
+    assert_eq!(r["pr"], 42);
+    assert!(r["observed_head"].is_null() && r["pr_state"].is_null());
+    assert!(r.get("draft").is_none() && r.get("pr_base_oid").is_none());
+    assert_eq!(r["checks"], json!([]));
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn failed_merged_checks_still_retire_the_reminder_and_publish_identity() {
+    let mut merged = snapshot();
+    let repo = &mut merged["data"]["repository"];
+    repo["pullRequest"]["state"] = json!("MERGED");
+    repo["pullRequest"]["mergeCommit"] = json!({"oid":OTHER});
+    repo["object"] = json!({"oid":HEAD});
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([])),
+        json!({"prefix":["pr","create"],"stdout":"https://github.com/example/host/pull/42\n"}),
+        api(snapshot()),
+        api(merged),
+    ]);
+    assert_eq!(host.run(&open_args()).0, 0);
+    let rows = reminders(&host);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["pr"], 42);
+    let (exit, r) = host.status();
+    assert_eq!(exit, 2, "{r}");
+    assert_eq!(r["outcome"], "unknown");
+    assert_eq!(r["error"], "missing check rollup field");
+    assert_eq!(r["pr_state"], "MERGED");
+    assert_eq!(r["observed_head"], HEAD);
+    assert_eq!(r["merge_commit"], OTHER);
+    assert_eq!(r["checks"], json!([]));
+    assert!(reminders(&host).is_empty());
+    assert_eq!(host.calls().len(), 5);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_source_errors_precede_check_pagination_and_keep_the_first_reason() {
+    for (recorded, branch, reason) in [
+        (
+            OTHER,
+            "bad ref",
+            "recorded PR head does not match live head",
+        ),
+        (HEAD, "bad ref", "invalid PR head branch"),
+        (HEAD, "other/topic", "PR head branch mismatch"),
+    ] {
+        let (mut next, last) = context_pages();
+        let pr = &mut next["data"]["repository"]["pullRequest"];
+        pr["headRefOid"] = json!(recorded);
+        pr["headRefName"] = json!(branch);
+        let host = Host::for_wait(vec![
+            branch_protection(&["chrono / collection"]),
+            api(pending()),
+            api(next),
+            api(last),
+        ]);
+        let mut args = WATCH.to_vec();
+        args.push("--protected-receipt");
+        let output = host.wait_output(&args, b"");
+        assert_eq!(output.status.code(), Some(69));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "PR_WATCH_RESULT pr=42 outcome=query-unavailable step=snapshot attempts=1 head_sha={HEAD}\n"
+            )
+        );
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error == format!("watch unavailable: {reason}\n")
+                || error == format!("无法等待检查：{reason}\n"),
+            "{error}"
+        );
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], calls[2]);
+        assert_eq!(host.waits(), [(2, INTERVAL)]);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn protected_watch_rejects_identity_changes_on_snapshot_and_continuation() {
     let name = "chrono / collection";
     let unavailable = (

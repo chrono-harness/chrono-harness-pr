@@ -4715,6 +4715,74 @@ fn command_limits_distinguish_api_watch_and_helper_expiration() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn source_plan_distinguishes_first_binding_and_both_prior_fields() {
+    use policy::{snapshot_plan, SnapshotPlan};
+    proof {
+        reveal_strlit("OPEN"); reveal_strlit("MERGED");
+        reveal_strlit("live"); reveal_strlit("old");
+        reveal_strlit("repo"); reveal_strlit("fork");
+        reveal_strlit("topic"); reveal_strlit("other");
+        assert("OPEN"@ != "MERGED"@ && "live"@ != "old"@);
+        assert("repo"@ != "fork"@ && "topic"@ != "other"@);
+    }
+    let valid = |name:&str| -> (ok:bool) ensures name@ == "topic"@ ==> ok, { true };
+    let invalid = |name:&str| -> (ok:bool) ensures name@ == "topic"@ ==> !ok, { false };
+    let prior = Some(("fork","other"));
+    let plain = snapshot_plan("MERGED",false,"live","old","repo","topic",prior,invalid);
+    assert(plain matches Ok(p) && !p.active && !p.protected && !p.bind);
+    let stale = snapshot_plan("OPEN",true,"live","old","repo","topic",prior,invalid);
+    assert(stale == Err::<SnapshotPlan,&str>("recorded PR head does not match live head"));
+    let bad = snapshot_plan("OPEN",true,"live","live","repo","topic",prior,invalid);
+    assert(bad == Err::<SnapshotPlan,&str>("invalid PR head branch"));
+    let repo = snapshot_plan("OPEN",true,"live","live","repo","topic",Some(("fork","topic")),valid);
+    let name = snapshot_plan("OPEN",true,"live","live","repo","topic",Some(("repo","other")),valid);
+    assert(repo == Err::<SnapshotPlan,&str>("PR head branch mismatch") && name == repo);
+    let first = snapshot_plan("OPEN",true,"live","live","repo","topic",None,valid);
+    let again = snapshot_plan("OPEN",true,"live","live","repo","topic",Some(("repo","topic")),valid);
+    assert(first matches Ok(p) && p.active && p.protected && p.bind);
+    assert(again matches Ok(p) && p.active && p.protected && !p.bind);
+}
+
+#[cfg(verus_keep_ghost)]
+fn snapshot_publication_keeps_the_reader_state_and_checked_value(
+    active:bool, protected:bool, prior:bool, fail:bool,
+) {
+    use policy::{deliver_snapshot, snapshot_plan};
+    proof {
+        reveal_strlit("OPEN"); reveal_strlit("MERGED"); reveal_strlit("old"); reveal_strlit("pin");
+        assert("OPEN"@ != "MERGED"@ && "old"@ != "pin"@);
+    }
+    let state = if active { "OPEN" } else { "MERGED" };
+    let source = if prior { Some(("repo","topic")) } else { None };
+    let valid = |_:&str| -> (ok:bool) ensures ok, { true };
+    let plan = snapshot_plan(state,protected,"pin","pin","repo","topic",source,valid);
+    let read = |s:u8,t:u8,p:bool| -> (r:(u8,u8,Result<(),String>))
+        ensures s == 1 && t == 7 && p == protected ==> r.0 == 2 && r.1 == 9
+            && if fail { r.2 matches Err(e) && e@ == "rollup"@ } else { r.2.is_ok() },
+    {
+        (2,9,if fail { Err("rollup".to_string()) } else { Ok(()) })
+    };
+    let retire = |s:u8,n:u64| -> (r:u8) ensures s == 2 && n == 42 ==> r == 3, { 3 };
+    let identify = |s:u8,t:&u8| -> (r:u8)
+        ensures *t == 9 && s == (if active { 2u8 } else { 3 }) ==> r == 4, { 4 };
+    let bind = |s:u8,t:&u8| -> (r:u8) ensures s == 4 && *t == 9 ==> r == 5, { 5 };
+    let publish = |s:u8,t:&u8| -> (r:u8)
+        ensures *t == 9 && s == (if protected && !prior { 5u8 } else { 4 }) ==> r == 6, { 6 };
+
+    let (s,r) = deliver_snapshot(1u8,7u8,42,plan,read,retire,identify,bind,publish);
+    if fail {
+        assert(r matches Err(e) && e@ == "rollup"@);
+        assert(s == if active { 2u8 } else { 4 });
+    } else {
+        assert(s == 6 && r == Ok::<u8,String>(9));
+    }
+
+    let mismatch = snapshot_plan("OPEN",true,"pin","old","repo","topic",None,valid);
+    let (s,r) = deliver_snapshot(1u8,7u8,42,mismatch,read,retire,identify,bind,publish);
+    assert(s == 1 && (r matches Err(e) && e@ == "recorded PR head does not match live head"@));
+}
+
+#[cfg(verus_keep_ghost)]
 fn receipt_requires_matching_order_and_merges_only_once(open: bool, ready: bool, queued: bool, request: bool) {
     use policy::{WatchInput, WatchFields, WatchVerdict};
     proof {

@@ -1003,7 +1003,7 @@ impl<'a> Client<'a> {
         self.call_bounded(argv, &[], limit)
     }
 
-    // verus-boundary 4febbdb81d46ccaac3bee7789b79895795dafbadfe59f1ded496adff4b558355 Pass the shared byte budget to fetch_page, bind protected sources with check_source and publish according to record_pr_observation.
+    // verus-boundary 95f12bf1fc0a244cfc2048f04443ef3e53572c4b185b8f3330538252905046ce Project GitHub responses, branch validity and JSON fields. Supply the reader, SQLite retirement and writes to snapshot_plan and deliver_snapshot.
     fn snapshot(
         &mut self,
         number: u64,
@@ -1046,71 +1046,76 @@ impl<'a> Client<'a> {
                 vec![("number", number.to_string()), ("head", head.into())],
             ),
         )?;
-        let mut parsed = snapshot::pull_request(&raw, &repo, &base, number)?;
-        let active = verified_snapshot::pull_request_open(&parsed.state);
-        let protected = verified_snapshot::protected_snapshot(
-            args.protected_receipt,
-            args.watch_receipt,
-            args.draft,
-            parsed.draft,
+        let parsed = snapshot::pull_request(&raw, &repo, &base, number)?;
+        let plan = verified_snapshot::snapshot_plan(
+            &parsed.state,
+            verified_snapshot::protected_snapshot(
+                args.protected_receipt,
+                args.watch_receipt,
+                args.draft,
+                parsed.draft,
+            ),
+            &parsed.head,
+            &parsed.pr_head_oid,
+            &parsed.head_repository,
+            &parsed.branch,
+            self.watch_head_branch
+                .as_ref()
+                .map(|(repo, name)| (repo.as_str(), name.as_str())),
+            branch,
         );
-        let bind_source = if protected {
-            let prior = self.watch_head_branch.as_ref().map(|(repository, name)| {
-                verified_snapshot::matching_head(
-                    &parsed.head_repository,
-                    repository,
-                    &parsed.branch,
-                    name,
-                )
-            });
-            verified_snapshot::check_source(
-                &parsed.head,
-                &parsed.pr_head_oid,
-                branch(&parsed.branch),
-                prior,
-            )?
-        } else {
-            false
-        };
-        let checks = snapshot::evaluate_checks(
-            &raw,
-            &mut parsed,
-            head,
-            snapshot::CheckPolicy {
-                required: &required,
-                protected,
-                apps: &apps,
-                args,
+        let (_, result) = verified_snapshot::deliver_snapshot(
+            self,
+            parsed,
+            number,
+            plan,
+            |client, mut parsed, protected| {
+                let checks = snapshot::evaluate_checks(
+                    &raw,
+                    &mut parsed,
+                    head,
+                    snapshot::CheckPolicy {
+                        required: &required,
+                        protected,
+                        apps: &apps,
+                        args,
+                    },
+                    &repo,
+                    &mut |query| fetch(client, query),
+                );
+                (client, parsed, checks)
             },
-            &repo,
-            &mut |query| fetch(self, query),
+            |client, number| {
+                client.update_reminder(number, None);
+                client
+            },
+            |client, parsed| {
+                client.result["pr"] = json!(parsed.number);
+                client.result["url"] = json!(parsed.url);
+                client.result["observed_head"] = json!(parsed.head);
+                client.result["pr_state"] = json!(parsed.state);
+                client.result["head_repository"] = json!(parsed.head_repository);
+                client.result["observed_base"] = json!(parsed.base_oid);
+                client.result["pr_base_oid"] = json!(parsed.pr_base_oid);
+                client.result["pr_head_oid"] = json!(parsed.pr_head_oid);
+                client.result["mergeable"] = json!(parsed.mergeable);
+                client.result["merge_commit"] = json!(parsed.merge_commit);
+                client.result["draft"] = json!(parsed.draft);
+                client.result["checks"] = json!([]);
+                client
+            },
+            |client, parsed| {
+                client.watch_head_branch =
+                    Some((parsed.head_repository.clone(), parsed.branch.clone()));
+                client
+            },
+            |client, parsed| {
+                client.result["checks"] = json!(parsed.checks);
+                client.result["outcome"] = json!(parsed.outcome);
+                client
+            },
         );
-        if record_pr_observation(active, checks.is_ok()) {
-            // A verified terminal PR ends object custody even if this commit's
-            // checks cannot be interpreted. The check result still fails below.
-            if !active {
-                self.update_reminder(number, None);
-            }
-            self.result["pr"] = json!(parsed.number);
-            self.result["url"] = json!(parsed.url);
-            self.result["observed_head"] = json!(parsed.head);
-            self.result["pr_state"] = json!(parsed.state);
-            self.result["head_repository"] = json!(parsed.head_repository);
-            self.result["observed_base"] = json!(parsed.base_oid);
-            self.result["pr_base_oid"] = json!(parsed.pr_base_oid);
-            self.result["pr_head_oid"] = json!(parsed.pr_head_oid);
-            self.result["mergeable"] = json!(parsed.mergeable);
-            self.result["merge_commit"] = json!(parsed.merge_commit);
-            self.result["draft"] = json!(parsed.draft);
-            self.result["checks"] = json!([]);
-        }
-        checks?;
-        if bind_source {
-            self.watch_head_branch = Some((parsed.head_repository.clone(), parsed.branch.clone()));
-        }
-        self.result["checks"] = json!(parsed.checks);
-        self.result["outcome"] = json!(parsed.outcome);
-        Ok(parsed)
+        result
     }
 
     // verus-boundary 4fae70ff1336ca29eefbd8d02e0d62c17f53e8d5f47037a848dad7fa5b7654fd Decode UTF-8 and split the first line for body_start.
