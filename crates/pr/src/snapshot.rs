@@ -1,5 +1,5 @@
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_snapshot::{self, CheckContext, CheckRunState, Events, LatestCheck};
+use crate::verified_snapshot::{self, CheckContext, Events};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -457,7 +457,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cb97afda6fbe662b564ec7fb024b6c6990b977080d3bb27e43d5ba51bfff366e Project GitHub fields and readers into association, continuation, suite registration and required run decisions. Encode rows and diagnostics.
+// verus-boundary 1cb921c28e13ab68276b7cf72e00f4c129585194dcbbbdf48dbb0ac99a248a89 Project GitHub fields and readers into association, continuation, check input validation, suite caching and required run decisions. Encode rows and diagnostics.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -585,61 +585,31 @@ pub(crate) fn evaluate_checks<'a, 'b>(
         let mut origins = BTreeMap::new();
         let mut suite_pages: BTreeMap<u64, (&Value, Vec<Value>)> = BTreeMap::new();
         for node in &nodes {
-            let mut empty_suite = false;
-            let (name, state) = match verified_snapshot::check_context(field(node, "/__typename")?)
-            {
-                CheckContext::Run => {
-                    let id = verified_snapshot::fresh_check(
-                        &suites_by_check,
-                        node["databaseId"].as_u64(),
-                    )?;
-                    let name = field(node, "/name")?;
-                    let status = field(node, "/status")?;
-                    let run_state = match verified_snapshot::check_run_state(
-                        status,
-                        node.get("conclusion").is_some_and(Value::is_null),
-                    ) {
-                        CheckRunState::Completed => {
-                            let conclusion = field(node, "/conclusion")?;
-                            if !verified_snapshot::supported_run_conclusion(conclusion) {
-                                return Err("invalid completed check conclusion".into());
-                            }
-                            conclusion
-                        }
-                        CheckRunState::Pending => status,
-                        CheckRunState::PendingWithConclusion => {
-                            return Err("pending check has a conclusion".into());
-                        }
-                        CheckRunState::Unknown => return Err("unknown check status".into()),
-                    };
-                    if !verified_snapshot::same_text(field(node, "/checkSuite/commit/oid")?, head) {
-                        return Err("check suite commit mismatch".into());
-                    }
-                    let latest = &node["checkSuite"]["checkRuns"];
-                    let suite = &node["checkSuite"];
-                    let suite_id = verified_snapshot::positive_id(suite["databaseId"].as_u64())
-                        .ok_or("invalid check suite ID")?;
-                    let origin = (&suite["app"], &suite["workflowRun"]);
-                    verified_snapshot::register_origin(&mut origins, suite_id, origin, |a, b| {
-                        a == b
-                    })?;
-                    let key = text_at(suite, "/id");
-                    let previous = suites.get(&suite_id);
-                    let page_key = verified_snapshot::suite_page_key(
-                        previous.map(|(node, _)| *node),
-                        key,
-                        latest
-                            .pointer("/pageInfo/hasNextPage")
-                            .and_then(Value::as_bool),
-                        suite_pages
-                            .get(&suite_id)
-                            .map(|(first, _)| *first == latest),
-                    )?;
-                    let rows = if let Some(key) = page_key {
-                        let (_, all) = match suite_pages.entry(suite_id) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                let all = read_pages(latest, |cursor| {
+            let (name, state, empty_suite) =
+                match verified_snapshot::check_context(field(node, "/__typename")?) {
+                    CheckContext::Run => {
+                        let suite = &node["checkSuite"];
+                        let (_, run) = verified_snapshot::evaluate_run(
+                            verified_snapshot::RunInput {
+                                check: node["databaseId"].as_u64(),
+                                name: text_at(node, "/name"),
+                                status: text_at(node, "/status"),
+                                conclusion: text_at(node, "/conclusion"),
+                                explicit_null: node.get("conclusion").is_some_and(Value::is_null),
+                                commit: text_at(node, "/checkSuite/commit/oid"),
+                                suite: suite["databaseId"].as_u64(),
+                            },
+                            member_page(suite),
+                            head,
+                            protected,
+                            state,
+                            &mut suites_by_check,
+                            &mut suites,
+                            &mut origins,
+                            &mut suite_pages,
+                            &mut *fetch,
+                            |fetch, suite_id, key, origin, latest| {
+                                let loaded = read_pages(latest, |cursor| {
                                     let mut reply = verified_snapshot::read_suite(
                                         &target,
                                         suite_id,
@@ -672,65 +642,29 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                                         |a, b| a == b,
                                     )?;
                                     Ok(reply["data"]["node"]["checkRuns"].take())
-                                })?;
-                                entry.insert((latest, all))
-                            }
+                                });
+                                (fetch, loaded)
+                            },
+                            |a, b| a == b,
+                            |row| row["databaseId"].as_u64(),
+                        );
+                        let Some(row) = run? else {
+                            continue;
                         };
-                        all.as_slice()
-                    } else {
-                        complete(latest)?;
-                        let rows = latest["nodes"].as_array().ok_or("invalid latest checks")?;
-                        if !verified_snapshot::single_page_count(
-                            latest.get("totalCount").is_some(),
-                            latest["totalCount"].as_u64(),
-                            rows.len(),
-                        ) {
-                            return Err("incomplete suite check page".into());
+                        row
+                    }
+                    CheckContext::Status => {
+                        if !verified_snapshot::same_text(field(node, "/commit/oid")?, head) {
+                            return Err("status commit mismatch".into());
                         }
-                        rows.as_slice()
-                    };
-                    let mut latest_ids = BTreeSet::new();
-                    for row in rows {
-                        verified_snapshot::add_member(&mut latest_ids, row["databaseId"].as_u64())?;
+                        let state = field(node, "/state")?;
+                        if !verified_snapshot::supported_commit_status(state) {
+                            return Err("unknown commit status".into());
+                        }
+                        (field(node, "/context")?, state, false)
                     }
-                    let latest_ids: Vec<_> = latest_ids.into_iter().collect();
-                    let selection = verified_snapshot::latest_check(
-                        &latest_ids,
-                        id,
-                        protected,
-                        state,
-                        latest["totalCount"].as_u64(),
-                        latest
-                            .pointer("/pageInfo/endCursor")
-                            .is_some_and(Value::is_null),
-                    )?;
-                    verified_snapshot::bind_members(
-                        &mut suites_by_check,
-                        &mut suites,
-                        id,
-                        suite_id,
-                        key,
-                        latest_ids,
-                    )?;
-                    match selection {
-                        LatestCheck::Superseded => continue,
-                        LatestCheck::Unresolved => empty_suite = true,
-                        LatestCheck::Current => {}
-                    }
-                    (name, run_state)
-                }
-                CheckContext::Status => {
-                    if !verified_snapshot::same_text(field(node, "/commit/oid")?, head) {
-                        return Err("status commit mismatch".into());
-                    }
-                    let state = field(node, "/state")?;
-                    if !verified_snapshot::supported_commit_status(state) {
-                        return Err("unknown commit status".into());
-                    }
-                    (field(node, "/context")?, state)
-                }
-                CheckContext::Unknown => return Err("unknown check context type".into()),
-            };
+                    CheckContext::Unknown => return Err("unknown check context type".into()),
+                };
             if !verified_snapshot::nonempty_check_name(name) {
                 return Err("empty or ambiguous check name".into());
             }
@@ -839,15 +773,22 @@ pub(crate) fn evaluate_checks<'a, 'b>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6c64aa4dcbdf818e563f19ca73e94bda72adc64c393f0195687f80cc864d57e4 Read page metadata for complete_check_page.
-fn complete(value: &Value) -> Result<(), String> {
-    let has_next = value
-        .pointer("/pageInfo/hasNextPage")
-        .and_then(Value::as_bool);
-    if !verified_snapshot::complete_check_page(has_next) {
-        return Err("missing or truncated check page; complete facts required".into());
+// verus-boundary 9f2b0a4e2d8c321e8f96b25795be75b85783854ce95239aad1052060a203b3f0 Project the raw suite identity, first page and optional metadata from GraphQL.
+fn member_page(suite: &Value) -> verified_snapshot::MemberPage<'_, Value> {
+    let latest = &suite["checkRuns"];
+    verified_snapshot::MemberPage {
+        key: text_at(suite, "/id"),
+        origin: (&suite["app"], &suite["workflowRun"]),
+        first: latest,
+        more: latest
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool),
+        rows: latest["nodes"].as_array().map(Vec::as_slice),
+        count: latest.get("totalCount").map(Value::as_u64),
+        null_cursor: latest
+            .pointer("/pageInfo/endCursor")
+            .is_some_and(Value::is_null),
     }
-    Ok(())
 }
 
 #[cfg(verus_keep_ghost)]

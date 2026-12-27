@@ -2049,6 +2049,40 @@ fn paginated_required_failure_and_suite_members_are_read_from_the_fixed_commit()
         ]
     );
 
+    // Keep the cursor and opaque suite ID stable while changing the first page.
+    for (field, bad) in [
+        ("/nodes/0/databaseId", json!(101)),
+        ("/totalCount", json!(3)),
+    ] {
+        let mut changed = last.clone();
+        let run = &mut changed.pointer_mut(path).unwrap()["nodes"][0];
+        run["conclusion"] = json!("SUCCESS");
+        *run["checkSuite"]["checkRuns"].pointer_mut(field).unwrap() = bad;
+        for (key, expected) in [
+            (json!("suite-200"), "inconsistent first check suite page"),
+            (json!("suite-201"), "check suite identity mismatch"),
+            (Value::Null, "invalid remote field /id"),
+        ] {
+            let mut next = changed.clone();
+            next.pointer_mut(path).unwrap()["nodes"][0]["checkSuite"]["id"] = key;
+            let host = Host::new(vec![api(first.clone()), api(next), api(suite.clone())]);
+            let (code, result) = host.status();
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{field}"
+            );
+            assert_eq!(result["error"], expected);
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (3, 3)
+            );
+        }
+    }
+
     // A second paged view may reuse the continuation only for the same first page.
     let mut changed = last.clone();
     changed.pointer_mut(path).unwrap()["nodes"][0]["checkSuite"]["checkRuns"]["pageInfo"]["endCursor"] =
@@ -4195,6 +4229,181 @@ fn latest_check_must_belong_to_the_suite_that_lists_it() {
     let (code, result) = Host::new(vec![api(value)]).status();
     assert_eq!(code, 2, "{result}");
     assert_eq!(result["error"], "latest check missing from complete rollup");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn missing_conclusion_stops_before_the_suite_read_but_explicit_null_can_continue() {
+    let path = "/data/repository/object/statusCheckRollup/contexts/nodes/0";
+    let mut pending_page = pending();
+    let check = pending_page.pointer_mut(path).unwrap();
+    check["checkSuite"]["id"] = json!("node-200");
+    check["checkSuite"]["checkRuns"] = json!({
+        "totalCount":2, "pageInfo":{"hasNextPage":true,"endCursor":"s1"},
+        "nodes":[{"databaseId":100}]
+    });
+    for (field, bad, message) in [
+        ("/conclusion", None, "pending check has a conclusion"),
+        ("/status", Some(json!("OTHER")), "unknown check status"),
+        (
+            "/checkSuite/commit/oid",
+            Some(json!(OTHER)),
+            "check suite commit mismatch",
+        ),
+        (
+            "/checkSuite/databaseId",
+            Some(json!(0)),
+            "invalid check suite ID",
+        ),
+    ] {
+        let mut value = pending_page.clone();
+        let row = value.pointer_mut(path).unwrap();
+        if let Some(bad) = bad {
+            *row.pointer_mut(field).unwrap() = bad;
+        } else {
+            row.as_object_mut().unwrap().remove("conclusion");
+        }
+        let host = Host::new(vec![
+            api(value),
+            api(json!({"errors":[{"message":"blocked"}]})),
+        ]);
+        let (code, result) = host.status();
+        assert_eq!(
+            (code, result["outcome"].as_str()),
+            (2, Some("unknown")),
+            "{field} {result}"
+        );
+        assert_eq!(result["error"], message, "{field}");
+        assert_eq!(
+            (
+                host.calls().len(),
+                result["receipts"].as_array().unwrap().len()
+            ),
+            (1, 1)
+        );
+    }
+    let host = Host::new(vec![
+        api(pending_page),
+        api(json!({"errors":[{"message":"blocked"}]})),
+    ]);
+    let (code, result) = host.status();
+    assert_eq!(code, 2);
+    assert_eq!(
+        result["error"],
+        "GitHub returned errors or a different repository"
+    );
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1]["args"].as_array().unwrap().ends_with(&[
+        json!("-f"),
+        json!("suite=node-200"),
+        json!("-f"),
+        json!("cursor=s1")
+    ]));
+    assert_eq!(calls[1]["stdin"], "");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_declared_invalid_total_is_not_an_absent_count() {
+    for count in [
+        None,
+        Some(json!(1)),
+        Some(Value::Null),
+        Some(json!("1")),
+        Some(json!(0)),
+    ] {
+        let mut value = snapshot();
+        let page = &mut value.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["checkRuns"];
+        if let Some(ref n) = count {
+            page["totalCount"] = n.clone();
+        }
+        let host = Host::new(vec![api(value)]);
+        let (code, result) = host.status();
+        if count.is_none() || count == Some(json!(1)) {
+            assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
+        } else {
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{count:?}"
+            );
+            assert_eq!(result["error"], "incomplete suite check page");
+        }
+        assert_eq!(
+            (
+                host.calls().len(),
+                result["receipts"].as_array().unwrap().len()
+            ),
+            (1, 1)
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn latest_member_errors_follow_the_input_order_after_completeness() {
+    for (members, expected) in [
+        (json!([{"databaseId":100},{}]), "invalid latest check ID"),
+        (
+            json!([{"databaseId":100},{"databaseId":100},{}]),
+            "duplicate latest check ID",
+        ),
+        (
+            json!([{"databaseId":100},{},{"databaseId":100}]),
+            "invalid latest check ID",
+        ),
+        (
+            json!([{"databaseId":100},{"databaseId":0}]),
+            "invalid latest check ID",
+        ),
+        (Value::Null, "invalid latest checks"),
+    ] {
+        let mut value = snapshot();
+        let latest = &mut value.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["checkRuns"];
+        latest["nodes"] = members;
+        latest["totalCount"] = json!(99);
+        for (case, reason) in [
+            (
+                "count",
+                if latest["nodes"].is_null() {
+                    "invalid latest checks"
+                } else {
+                    "incomplete suite check page"
+                },
+            ),
+            ("rows", expected),
+            (
+                "info",
+                "missing or truncated check page; complete facts required",
+            ),
+        ] {
+            let mut page = value.clone();
+            let input = &mut page.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["checkRuns"];
+            if case == "rows" {
+                input.as_object_mut().unwrap().remove("totalCount");
+            }
+            if case == "info" {
+                input["pageInfo"]["hasNextPage"] = Value::Null;
+            }
+            let host = Host::new(vec![api(page)]);
+            let (code, result) = host.status();
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{case} {result}"
+            );
+            assert_eq!(result["error"], reason, "{case}");
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (1, 1)
+            );
+        }
+    }
 }
 
 #[test]
