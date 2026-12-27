@@ -2392,6 +2392,71 @@ mod pr_event {
         (raw, current, green)
     }
 
+    #[test]
+    fn required_errors_follow_context_order_and_stop_before_later_jobs() {
+        for (run_first, completed, job_attempt, error, reads) in [
+            (true, true, 1, "Actions suite or attempt mismatch", 2),
+            (false, true, 1, "Actions job attempt mismatch", 3),
+            // Neither an unfinished run nor a missing job ends the scan.
+            (false, false, 1, "Actions suite or attempt mismatch", 2),
+            (false, true, 2, "Actions suite or attempt mismatch", 3),
+        ] {
+            let (mut raw, current, mut other) = same_name_rerun(completed);
+            other["check_suite_id"] = json!(202);
+            if run_first {
+                raw.pointer_mut(CONTEXT_NODES)
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap()
+                    .reverse();
+            }
+            let host = Host::new(vec![
+                api(raw),
+                runs(vec![current, other]),
+                jobs(job_attempt, 101),
+            ]);
+            let (code, result) = host.status();
+            assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], error);
+            assert_eq!(result["checks"], json!([]));
+            let calls = host.calls();
+            assert_eq!(calls.len(), reads);
+            assert_eq!(result["receipts"].as_array().unwrap().len(), reads);
+            if reads == 3 {
+                assert_eq!(
+                    calls[2]["args"],
+                    json!([
+                        "api",
+                        "repos/example/host/actions/runs/500/attempts/2/jobs?per_page=100&page=1"
+                    ])
+                );
+                assert_eq!(calls[2]["stdin"], "");
+                assert_eq!(result["receipts"][2]["exit_code"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_commit_checks_stop_before_a_later_rerun() {
+        let mut raw = required_push_checks(&[
+            (201, NAME, "FAILURE"),
+            (202, NAME, "SUCCESS"),
+            (200, NAME, "SUCCESS"),
+        ]);
+        let last = &mut raw.pointer_mut(CONTEXT_NODES).unwrap()[2]["checkSuite"]["workflowRun"];
+        last["event"] = json!("pull_request");
+        last["runAttempt"] = json!(2);
+        let mut current = run(42, 500);
+        current["run_attempt"] = json!(2);
+        let host = Host::new(vec![api(raw), runs(vec![current]), jobs(1, 102)]);
+        let (code, result) = host.status();
+        assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(result["error"], "empty or ambiguous check name");
+        assert_eq!(result["checks"], json!([]));
+        assert_eq!(host.calls().len(), 2);
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+    }
+
     fn unresolved_name_defers_both_open_paths(completed: bool) {
         let (mut raw, current, green) = same_name_rerun(completed);
         if completed {

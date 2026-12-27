@@ -2354,34 +2354,34 @@ fn only_the_exact_rerun_id_can_contribute_its_fields() {
     use std::collections::BTreeMap;
     let mut cache = BTreeMap::new();
     let key = (500u64, 2u64);
-    let read = |run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
+    let read = |s:(), run:u64, attempt:u64| -> (r: ((), Result<BTreeMap<u64,u64>,String>))
         requires run == 500 && attempt == 2,
-        ensures r matches Ok(jobs) && vstd::std_specs::btree::btree_map_inv(&jobs)
+        ensures r.1 matches Ok(jobs) && vstd::std_specs::btree::btree_map_inv(&jobs)
             && jobs@ == Map::empty().insert(101u64,1u64).insert(99u64,0u64),
         {
             let mut jobs = BTreeMap::new();
             jobs.insert(101u64, 1u64);
             jobs.insert(99u64, 0u64);
-            Ok(jobs)
+            (s, Ok(jobs))
         };
     let identity = |_: &u64| -> (v: (Option<u64>,Option<u64>,bool))
         ensures v == (Some(500u64),Some(2u64),true), { (Some(500),Some(2),true) };
-    let absent = find_attempt_job(&mut cache, key, &Current, false, Some(100), "build", "SUCCESS",
-        read, identity, rerun_fields);
+    let absent = find_attempt_job(&mut cache, key, &Current, false, Some(100), "build", "SUCCESS", (),
+        read, identity, rerun_fields).1;
     assert(absent == Ok::<bool,String>(false));
     assert(cache@.contains_key(key));
     let ghost before = cache@;
     // Only the next attempt may issue another request.
-    let no_read = |_run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
-        requires attempt == 3, { Err("unexpected read".to_string()) };
-    let broken = find_attempt_job(&mut cache, key, &Current, false, Some(99), "build", "SUCCESS",
-        no_read, identity, rerun_fields);
+    let no_read = |s:(), _run:u64, attempt:u64| -> (r: ((), Result<BTreeMap<u64,u64>,String>))
+        requires attempt == 3, { (s, Err("unexpected read".to_string())) };
+    let broken = find_attempt_job(&mut cache, key, &Current, false, Some(99), "build", "SUCCESS", (),
+        no_read, identity, rerun_fields).1;
     assert(broken matches Err(e) && e@ == "invalid remote field /conclusion"@);
-    let found = find_attempt_job(&mut cache, key, &Current, false, Some(101), "build", "SUCCESS",
-        no_read, identity, rerun_fields);
+    let found = find_attempt_job(&mut cache, key, &Current, false, Some(101), "build", "SUCCESS", (),
+        no_read, identity, rerun_fields).1;
     assert(found == Ok::<bool,String>(true));
-    let missing = find_attempt_job(&mut cache, key, &Current, false, None, "build", "SUCCESS",
-        no_read, identity, rerun_fields);
+    let missing = find_attempt_job(&mut cache, key, &Current, false, None, "build", "SUCCESS", (),
+        no_read, identity, rerun_fields).1;
     assert(missing matches Err(e) && e@ == "missing check ID"@);
     assert(cache@ == before);
 }
@@ -2393,17 +2393,17 @@ fn failed_reads_precede_a_missing_check_and_keep_the_original_cache() {
     let mut cache = BTreeMap::new();
     cache.insert((500u64, 1u64), BTreeMap::new());
     let ghost before = cache@;
-    let denied = |run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
+    let denied = |s:(), run:u64, attempt:u64| -> (r: ((), Result<BTreeMap<u64,u64>,String>))
         requires run == 500 && attempt == 2,
-        ensures r matches Err(e) && e@ == "page two denied"@,
-        { Err("page two denied".to_string()) };
+        ensures r.1 matches Err(e) && e@ == "page two denied"@,
+        { (s, Err("page two denied".to_string())) };
     let identity = |_: &u64| -> (v: (Option<u64>,Option<u64>,bool))
         { (None, None, false) };
     let skip = find_attempt_job(&mut cache, (501,2), &Unresolved, false, None,
-        "build", "SUCCESS", denied, identity, rerun_fields);
+        "build", "SUCCESS", (), denied, identity, rerun_fields).1;
     assert(skip == Ok::<bool,String>(false) && cache@ == before);
     let bad = find_attempt_job(&mut cache, (500,2), &Current, false, None,
-        "build", "SUCCESS", denied, identity, rerun_fields);
+        "build", "SUCCESS", (), denied, identity, rerun_fields).1;
     assert(bad matches Err(e) && e@ == "page two denied"@);
     assert(cache@ == before);
 }
@@ -2414,20 +2414,20 @@ fn invalid_last_job_precedes_target_fields_and_is_never_cached() {
     use std::collections::BTreeMap;
     let mut cache = BTreeMap::new();
     let key = (500u64, 2u64);
-    let read = |run:u64, attempt:u64| -> (r: Result<BTreeMap<u64,u64>,String>)
+    let read = |s:(), run:u64, attempt:u64| -> (r: ((), Result<BTreeMap<u64,u64>,String>))
         requires run == 500 && attempt == 2,
-        ensures r matches Ok(jobs) && vstd::std_specs::btree::btree_map_inv(&jobs)
+        ensures r.1 matches Ok(jobs) && vstd::std_specs::btree::btree_map_inv(&jobs)
             && jobs@ == Map::empty().insert(100u64,2u64).insert(101u64,1u64),
         {
             let mut jobs = BTreeMap::new();
             jobs.insert(100u64, attempt);
             jobs.insert(101u64, 1u64);
-            Ok(jobs)
+            (s, Ok(jobs))
         };
     let identity = |a: &u64| -> (r: (Option<u64>,Option<u64>,bool))
         ensures r == (Some(500u64),Some(*a),true), { (Some(500),Some(*a),true) };
-    let out = find_attempt_job(&mut cache, key, &Current, false, Some(100), "build", "SUCCESS",
-        read, identity, rerun_fields);
+    let out = find_attempt_job(&mut cache, key, &Current, false, Some(100), "build", "SUCCESS", (),
+        read, identity, rerun_fields).1;
     proof {
         if cache@.contains_key(key) {
             let jobs = cache@[key];
@@ -2444,6 +2444,109 @@ fn invalid_last_job_precedes_target_fields_and_is_never_cached() {
     }
     assert(out matches Err(e) && e@ == "Actions job attempt mismatch"@);
     assert(cache@.is_empty());
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_missing_job_is_tracked_without_registering_its_source() {
+    use policy::{deliver_row, record_action, start_actions, start_delivery, Origin, RequiredRow};
+    use std::collections::BTreeMap;
+    let (mut events, mut seen) = start_actions();
+    let ids = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((200u64,2u64)),
+        { Ok((200,2)) };
+    let number = || -> (r: Result<u64,&'static str>) ensures r == Ok(17u64), { Ok(17) };
+    let added = record_action(&mut events, &mut seen, 500, 7, true, Ok("passed"), number, ids);
+    assert(added.is_ok());
+    let read = |s:u8, run:u64, attempt:u64| -> (r: (u8, Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == if s == 0 && run == 500 && attempt == 2 { 1u8 } else { 2u8 },
+            r.1 matches Ok(jobs) && vstd::std_specs::btree::btree_map_inv(&jobs) && jobs@.is_empty(),
+        { (if s == 0 && run == 500 && attempt == 2 { 1 } else { 2 }, Ok(BTreeMap::new())) };
+    let identity = |_:&u64| -> (r: (Option<u64>,Option<u64>,bool)) { (None,None,false) };
+    let row = RequiredRow { slot:3, name:"build", state:"SUCCESS", empty:false,
+        origin:Origin::PullRequest, run:Some(500), workflow:Some(7), suite:Some(200),
+        attempt:Some(2), check:Some(100) };
+    let (d, skip) = deliver_row(&events, &row, start_delivery(0u8), read, identity, rerun_fields);
+    assert(skip.is_ok() && d.source == 1 && d.cache@.contains_key((500u64,2u64)));
+    assert(d.jobs@.contains_key((3usize,7u64)) && !d.jobs@[(3usize,7u64)]);
+    assert(d.checks.unresolved@.contains(3usize));
+    assert(d.first@.is_empty() && d.seen@.is_empty() && d.checks.observed@.is_empty());
+
+    // A different, current first attempt for the same name is recorded,
+    // without forgetting the first workflow's gap.
+    let first = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((201u64,1u64)),
+        { Ok((201,1)) };
+    let other = record_action(&mut events, &mut seen, 501, 8, true, Ok("passed"), number, first);
+    assert(other.is_ok());
+    let green = RequiredRow { slot:3, name:"build", state:"SUCCESS", empty:false,
+        origin:Origin::PullRequest, run:Some(501), workflow:Some(8), suite:Some(201),
+        attempt:Some(1), check:Some(101) };
+    let (d, kept) = deliver_row(&events, &green, d, read, identity, rerun_fields);
+    assert(kept.is_ok() && d.source == 1 && d.jobs@[(3usize,8u64)]);
+    assert(d.checks.unresolved@.contains(3usize) && d.checks.observed@[3usize]@ == "SUCCESS"@);
+    assert(d.first@[3usize] == Some(8u64) && d.seen@.contains((3usize,201u64)));
+
+    let commit = RequiredRow { slot:4, name:"lint", state:"FAILURE", empty:false,
+        origin:Origin::Commit, run:None, workflow:Some(9), suite:Some(202),
+        attempt:None, check:Some(102) };
+    let (next, ok) = deliver_row(&events, &commit, d, read, identity, rerun_fields);
+    assert(ok.is_ok() && next.source == 1 && next.checks.unresolved@.contains(3usize));
+    assert(next.checks.observed@[4usize]@ == "FAILURE"@ && next.first@[4usize] == Some(9u64));
+    assert(next.seen@.contains((4usize,202u64)) && !next.seen@.contains((3usize,200u64)));
+    let (_, rejected) = deliver_row(&events, &commit, next, read, identity, rerun_fields);
+    assert(rejected matches Err(e) && e@ == "empty or ambiguous check name"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn foreign_run_skips_then_the_job_error_precedes_a_missing_run() {
+    use policy::{Delivery, Origin, RequiredRow, record_action, start_actions, start_delivery};
+    use std::collections::BTreeMap;
+    let (mut events, mut seen) = start_actions();
+    let ids = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((200u64,2u64)),
+        { Ok((200,2)) };
+    let a = || -> (r: Result<u64,&'static str>) ensures r == Ok(17u64), { Ok(17) };
+    let b = || -> (r: Result<u64,&'static str>) ensures r == Ok(18u64), { Ok(18) };
+    let one = record_action(&mut events, &mut seen, 500, 7, false, Ok("passed"), a, ids);
+    let other = || -> (r: Result<(u64,u64),&'static str>) ensures r == Ok((201u64,2u64)),
+        { Ok((201,2)) };
+    let two = record_action(&mut events, &mut seen, 501, 7, true, Ok("passed"), b, other);
+    assert(one.is_ok() && two.is_ok());
+    let read = |s:u8, run:u64, attempt:u64| -> (r: (u8, Result<BTreeMap<u64,u64>,String>))
+        ensures r.1 matches Err(e) && e@ == if s == 0 && run == 501 && attempt == 2 {
+            "denied"@
+        } else { "unexpected read"@ },
+        {
+            let error = if s == 0 && run == 501 && attempt == 2 { "denied" } else { "unexpected read" };
+            (1, Err(error.to_string()))
+        };
+    let identity = |_:&u64| -> (r: (Option<u64>,Option<u64>,bool)) { (None,None,false) };
+    let mut rows = Vec::new();
+    rows.push(RequiredRow { slot:0, name:"build", state:"SUCCESS", empty:false,
+        origin:Origin::PullRequest, run:Some(500), workflow:Some(7), suite:Some(200),
+        attempt:Some(2), check:Some(100) });
+    rows.push(RequiredRow { slot:1, name:"test", state:"SUCCESS", empty:false,
+        origin:Origin::PullRequest, run:Some(501), workflow:Some(7), suite:Some(201),
+        attempt:Some(2), check:Some(101) });
+    rows.push(RequiredRow { slot:2, name:"lint", state:"SUCCESS", empty:false,
+        origin:Origin::PullRequest, run:Some(502), workflow:Some(7), suite:Some(202),
+        attempt:Some(2), check:Some(102) });
+    let start = start_delivery(0u8);
+    let out = policy::deliver_required(&events, rows.as_slice(), start, read, identity, rerun_fields);
+    proof {
+        let (states, last) = choose|states:Seq<Delivery<u8,u64>>,last:Delivery<u8,u64>|
+            #[trigger] policy::required_scan(&events, rows@, start, read, identity, rerun_fields,
+                states, last, out);
+        assert(states.len() > 1);
+        assert(policy::required_step(&events, &rows@[0], &states[0], &states[1],
+            read, identity, rerun_fields, Ok(())));
+        assert(states[1].source == 0 && states[1].jobs@.is_empty() && states[1].cache@.is_empty());
+        assert(states[1].checks.observed@.is_empty());
+        if states.len() > 2 {
+            assert(policy::required_step(&events, &rows@[1], &states[1], &states[2],
+                read, identity, rerun_fields, Ok(())));
+            assert(false);
+        }
+        assert(states.len() == 2);
+    }
+    assert(out matches Err(e) && e@ == "denied"@);
 }
 
 #[cfg(verus_keep_ghost)]

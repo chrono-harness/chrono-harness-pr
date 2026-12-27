@@ -457,7 +457,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 25af039f26403eb3cd99b40873fb4a04af374be4b76d2c876b639bf764008e54 Project GitHub fields and paged reads for required_run and find_attempt_job, pass selected rows to record_required and encode required_rollup rows.
+// verus-boundary d8b4f5191651c0b1732d57f6d801e5345e4cfa936705d8874921737e2bb42fbd Project selected GitHub fields, paged reads and job fields into deliver_required and encode required_rollup rows.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -741,7 +741,18 @@ pub(crate) fn evaluate_checks(
                     workflows.insert(workflow.ok_or("missing Actions workflow")?);
                 }
             }
-            selected.push((slot, name, state, node, empty_suite, workflow, origin));
+            selected.push(verified_snapshot::RequiredRow {
+                slot,
+                name,
+                state,
+                empty: empty_suite,
+                origin,
+                workflow,
+                suite: suite["databaseId"].as_u64(),
+                run: run["databaseId"].as_u64(),
+                attempt: run["runAttempt"].as_u64(),
+                check: node["databaseId"].as_u64(),
+            });
         }
     }
     for (&suite, (_, ids)) in &suites {
@@ -768,72 +779,31 @@ pub(crate) fn evaluate_checks(
         events = action_events(pr, result, repo, shared, &workflows, &rows)?;
         listing = Some(rows);
     }
-    let mut attempts = BTreeMap::new();
-    let (mut checks, mut first_workflow, mut seen_suites) = verified_snapshot::start_required();
-    let mut target_jobs = BTreeMap::new();
-    for (slot, name, state, node, empty, workflow, origin) in selected {
-        let suite = &node["checkSuite"];
-        if let verified_snapshot::Origin::PullRequest = origin {
-            let run = &suite["workflowRun"];
-            let id = run["databaseId"].as_u64().ok_or("invalid Actions run")?;
-            let Some((selection, workflow, attempt)) = verified_snapshot::required_run(
-                &events,
-                id,
-                workflow,
-                suite["databaseId"].as_u64(),
-                run["runAttempt"].as_u64(),
-            )?
-            else {
-                continue;
-            };
-            let found = verified_snapshot::find_attempt_job(
-                &mut attempts,
-                (id, attempt),
-                &selection,
-                empty,
-                node["databaseId"].as_u64(),
-                name,
-                state,
-                |run, attempt| action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch),
-                |job| {
-                    (
-                        job["run_id"].as_u64(),
-                        job["run_attempt"].as_u64(),
-                        job["head_sha"] == head,
-                    )
-                },
-                |job| {
-                    (
-                        job["name"].as_str(),
-                        job["status"].as_str(),
-                        job["conclusion"].as_str(),
-                    )
-                },
-            )?;
-            if !verified_snapshot::track_job(
-                &mut target_jobs,
-                &mut checks.unresolved,
-                (slot, workflow),
-                selection,
-                empty,
-                attempt,
-                found,
-            ) {
-                continue;
-            }
-        }
-        verified_snapshot::record_required(
-            &mut checks,
-            &mut first_workflow,
-            &mut seen_suites,
-            slot,
-            state,
-            workflow,
-            suite["databaseId"].as_u64(),
-            empty,
-        )?;
-    }
-    verified_snapshot::missing_workflows(&target_jobs, &mut checks.unresolved);
+    let delivered = verified_snapshot::deliver_required(
+        &events,
+        &selected,
+        verified_snapshot::start_delivery(&mut *fetch),
+        |fetch, run, attempt| {
+            let page = action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch);
+            (fetch, page)
+        },
+        |job| {
+            (
+                job["run_id"].as_u64(),
+                job["run_attempt"].as_u64(),
+                job["head_sha"] == head,
+            )
+        },
+        |job| {
+            (
+                job["name"].as_str(),
+                job["status"].as_str(),
+                job["conclusion"].as_str(),
+            )
+        },
+    )?;
+    let mut checks = delivered.checks;
+    verified_snapshot::missing_workflows(&delivered.jobs, &mut checks.unresolved);
     let (empty_latest, outcome) = verified_snapshot::required_rollup(
         required,
         &checks,
