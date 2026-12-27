@@ -451,6 +451,102 @@ pub(crate) fn continuation_nodes(count: usize) -> (valid: bool)
     count != 0
 }
 
+/// Both the borrowed suite view and the owned connection decode these fields.
+/// A malformed total is present, while an unreadable flag never means false.
+#[verifier::prophetic]
+pub open spec fn page_metadata<'a,T:'a,P,U,B>(
+    page:&'a T, field:P, number:U, flag:B, count:Option<Option<u64>>, more:Option<bool>,
+) -> bool
+    where P:Fn(&'a T,&'static str) -> Option<&'a T>,
+          U:FnOnce(&'a T) -> Option<u64>, B:FnOnce(&'a T) -> Option<bool>,
+{
+    &&& exists|v:Option<&'a T>| #[trigger] field.ensures((page,"/totalCount"),v) &&
+        match v {
+            None => count.is_none(),
+            Some(raw) => count.is_some() && number.ensures((raw,),count.unwrap()),
+        }
+    &&& exists|v:Option<&'a T>| #[trigger] field.ensures((page,"/pageInfo/hasNextPage"),v) &&
+        match v {
+            None => more.is_none(),
+            Some(raw) => flag.ensures((raw,),more),
+        }
+}
+
+fn read_page_metadata<'a,T:'a,P,U,B>(
+    page:&'a T, field:P, number:U, flag:B,
+) -> (out:(Option<Option<u64>>,Option<bool>))
+    where P:Fn(&'a T,&'static str) -> Option<&'a T>,
+          U:FnOnce(&'a T) -> Option<u64>, B:FnOnce(&'a T) -> Option<bool>,
+    requires
+        field.requires((page,"/totalCount")), field.requires((page,"/pageInfo/hasNextPage")),
+        forall|v:&'a T| number.requires((v,)), forall|v:&'a T| flag.requires((v,)),
+    ensures page_metadata(page,field,number,flag,out.0,out.1),
+{
+    let total = field(page,"/totalCount");
+    let count = match total { None => None, Some(raw) => Some(number(raw)) };
+    let next = field(page,"/pageInfo/hasNextPage");
+    let more = match next { None => None, Some(raw) => flag(raw) };
+    (count,more)
+}
+
+/// Retain the exact suite and first page used by the cache and continuation
+/// reader. An empty latest set needs a present, explicitly null cursor.
+pub(crate) fn project_members<'a,T:'a,C,F,R,P,U,B,N>(
+    suite:&'a T, child:C, text:F, rows:R, field:P, number:U, flag:B, null:N,
+) -> (out:MemberPage<'a,T>)
+    where C:Fn(&'a T,&'static str) -> &'a T,
+          F:FnOnce(&'a T,&'static str) -> Option<&'a str>,
+          R:FnOnce(&'a T,&'static str) -> Option<&'a [T]>,
+          P:Fn(&'a T,&'static str) -> Option<&'a T> + Copy,
+          U:FnOnce(&'a T) -> Option<u64>, B:FnOnce(&'a T) -> Option<bool>, N:FnOnce(&'a T) -> bool,
+    requires
+        child.requires((suite,"app")), child.requires((suite,"workflowRun")),
+        child.requires((suite,"checkRuns")), text.requires((suite,"/id")),
+        forall|v:&'a T| rows.requires((v,"nodes")),
+        forall|v:&'a T,k:&'static str| field.requires((v,k)),
+        forall|v:&'a T| number.requires((v,)), forall|v:&'a T| flag.requires((v,)),
+        forall|v:&'a T| null.requires((v,)),
+    ensures
+        text.ensures((suite,"/id"),out.key),
+        child.ensures((suite,"app"),out.origin.0),
+        child.ensures((suite,"workflowRun"),out.origin.1),
+        child.ensures((suite,"checkRuns"),out.first),
+        rows.ensures((out.first,"nodes"),out.rows),
+        page_metadata(out.first,field,number,flag,out.count,out.more),
+        exists|v:Option<&'a T>| #[trigger] field.ensures((out.first,"/pageInfo/endCursor"),v) &&
+            match v { None => !out.null_cursor, Some(raw) => null.ensures((raw,),out.null_cursor) },
+{
+    let first = child(suite,"checkRuns");
+    let (count,more) = read_page_metadata(first,field,number,flag);
+    let cursor = field(first,"/pageInfo/endCursor");
+    let null_cursor = match cursor { None => false, Some(raw) => null(raw) };
+    MemberPage {
+        key:text(suite,"/id"), origin:(child(suite,"app"),child(suite,"workflowRun")),
+        first, more, rows:rows(first,"nodes"), count, null_cursor,
+    }
+}
+
+/// Read both initial and continuation pages from the same connection object.
+pub(crate) fn project_check_page<'a,T:'a,R,P,U,B,F>(
+    page:&'a T, nodes:R, field:P, number:U, flag:B, cursor:F,
+) -> (out:CheckPage<T>)
+    where R:FnOnce(&'a T,&'static str) -> Option<Vec<T>>,
+          P:Fn(&'a T,&'static str) -> Option<&'a T>,
+          U:FnOnce(&'a T) -> Option<u64>, B:FnOnce(&'a T) -> Option<bool>,
+          F:FnOnce(&'a T,&'static str) -> Option<String>,
+    requires
+        nodes.requires((page,"nodes")), cursor.requires((page,"/pageInfo/endCursor")),
+        field.requires((page,"/totalCount")), field.requires((page,"/pageInfo/hasNextPage")),
+        forall|v:&'a T| number.requires((v,)), forall|v:&'a T| flag.requires((v,)),
+    ensures
+        nodes.ensures((page,"nodes"),out.nodes),
+        page_metadata(page,field,number,flag,out.count,out.more),
+        cursor.ensures((page,"/pageInfo/endCursor"),out.cursor),
+{
+    let (count,more) = read_page_metadata(page,field,number,flag);
+    CheckPage { nodes:nodes(page,"nodes"), count, more, cursor:cursor(page,"/pageInfo/endCursor") }
+}
+
 impl<T> CheckPage<T> {
     pub open spec fn opening(&self) -> Result<Option<u64>,&'static str> {
         if self.nodes.is_none() { Err("invalid check page nodes") }

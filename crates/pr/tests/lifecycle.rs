@@ -2091,6 +2091,109 @@ fn absent_malformed_and_null_rollups_have_distinct_results() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn check_page_metadata(command: &str) {
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    let check = |first: Value, tail: Option<Value>, expected: Option<&str>| {
+        let mut steps = if command == "pr-open" {
+            vec![resolve(), list(json!([{"number":42}]))]
+        } else {
+            Vec::new()
+        };
+        let start = steps.len();
+        steps.push(api(first));
+        if let Some(last) = tail {
+            steps.push(api(last));
+        }
+        let count = steps.len();
+        let host = Host::new(steps);
+        let (exit, result) = match command {
+            "pr-open" => host.run(&open_args()),
+            "pr-watch" => host.watch(&WATCH, b""),
+            _ => host.status(),
+        };
+        if let Some(reason) = expected {
+            assert_eq!(
+                (exit, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{result}"
+            );
+            assert_eq!(result["error"], reason, "{result}");
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            let outcome = if command == "pr-open" {
+                "existing"
+            } else {
+                "passed"
+            };
+            assert_eq!(
+                (exit, result["outcome"].as_str()),
+                (0, Some(outcome)),
+                "{result}"
+            );
+            assert_eq!(result["checks"][0]["state"], "SUCCESS");
+        }
+        let calls = host.calls();
+        assert_eq!(calls.len(), count, "{result}");
+        assert_eq!(result["receipts"].as_array().unwrap().len(), count);
+        assert!(calls.iter().all(|call| call["stdin"] == ""));
+        if count > start + 1 {
+            assert!(calls[start + 1]["args"].as_array().unwrap().ends_with(&[
+                json!("-f"),
+                json!(format!("head={HEAD}")),
+                json!("-f"),
+                json!("cursor=c1")
+            ]));
+        }
+        if command == "pr-watch" {
+            assert!(host.waits().is_empty());
+        }
+    };
+
+    // A string spelling false cannot make a page complete. Rows win
+    // on the outer connection, but the suite needs a valid flag first.
+    let incomplete = "missing or truncated check page; complete facts required";
+    let missing = "missing check page information";
+    for (key, flag_error, both_error) in [
+        (
+            "/data/repository/object/statusCheckRollup/contexts/nodes/0/checkSuite/checkRuns",
+            incomplete,
+            incomplete,
+        ),
+        (path, missing, "invalid check page nodes"),
+    ] {
+        let mut raw = snapshot();
+        raw.pointer_mut(key).unwrap()["pageInfo"]["hasNextPage"] = json!("false");
+        check(raw.clone(), None, Some(flag_error));
+        raw.pointer_mut(key).unwrap()["nodes"] = Value::Null;
+        check(raw, None, Some(both_error));
+    }
+    let (first, mut last) = context_pages();
+    check(first.clone(), Some(last.clone()), None);
+    last.pointer_mut(path).unwrap()["pageInfo"]["hasNextPage"] = json!("false");
+    check(first.clone(), Some(last.clone()), Some(missing));
+    last.pointer_mut(path).unwrap()["totalCount"] = json!(2.0);
+    check(first, Some(last), Some("check page count changed"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn status_rejects_text_page_flags() {
+    check_page_metadata("pr-status");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn watch_rejects_text_page_flags_without_waiting() {
+    check_page_metadata("pr-watch");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn open_rejects_text_page_flags_on_reuse() {
+    check_page_metadata("pr-open");
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn a_single_check_page_validates_present_counts_after_nodes_and_page_info() {

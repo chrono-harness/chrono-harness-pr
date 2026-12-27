@@ -4270,6 +4270,99 @@ fn a_read_error_or_changed_total_precedes_bad_nodes_and_page_info(denied:bool) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn member_projection_binds_the_first_page_and_explicit_cursor<'a>(
+    suite:&'a u64, page:&'a u64, app:&'a u64, run:&'a u64, members:&'a [u64],
+    total:Option<&'a u64>, more:Option<&'a u64>, cursor:Option<&'a u64>,
+) {
+    proof {
+        reveal_strlit("checkRuns"); reveal_strlit("app"); reveal_strlit("workflowRun");
+        reveal_strlit("/totalCount"); reveal_strlit("/pageInfo/hasNextPage");
+        reveal_strlit("/pageInfo/endCursor");
+    }
+    let child = |v:&'a u64,k:&'static str| -> (r:&'a u64)
+        requires v == suite, k@ == "app"@ || k@ == "workflowRun"@ || k@ == "checkRuns"@,
+        ensures r == if k@ == "app"@ { app } else if k@ == "workflowRun"@ { run } else { page },
+    {
+        if policy::same_text(k,"app") { app }
+        else if policy::same_text(k,"workflowRun") { run } else { page }
+    };
+    let key = |v:&'a u64,k:&'static str| -> (r:Option<&'a str>)
+        requires v == suite, k@ == "/id"@,
+        ensures r == Some("suite-key"), { Some("suite-key") };
+    let rows = |v:&'a u64,k:&'static str| -> (r:Option<&'a [u64]>)
+        requires k@ == "nodes"@,
+        ensures r == if v == page { Some(members) } else { None },
+        { if *v == *page { Some(members) } else { None } };
+    let field = |v:&'a u64,k:&'static str| -> (r:Option<&'a u64>)
+        ensures r == if v != page { None } else if k@ == "/totalCount"@ { total }
+            else if k@ == "/pageInfo/hasNextPage"@ { more }
+            else if k@ == "/pageInfo/endCursor"@ { cursor } else { None },
+    {
+        if *v != *page { None } else if policy::same_text(k,"/totalCount") { total }
+        else if policy::same_text(k,"/pageInfo/hasNextPage") { more }
+        else if policy::same_text(k,"/pageInfo/endCursor") { cursor } else { None }
+    };
+    let number = |v:&'a u64| -> (r:Option<u64>)
+        ensures r == if *v == 99 { None } else { Some(*v) },
+        { if *v == 99 { None } else { Some(*v) } };
+    let flag = |v:&'a u64| -> (r:Option<bool>)
+        ensures r == if *v > 1 { None } else { Some(*v == 1) },
+        { if *v > 1 { None } else { Some(*v == 1) } };
+    let null = |v:&'a u64| -> (r:bool) ensures r == (*v == 0), { *v == 0 };
+    let p = policy::project_members(suite,child,key,rows,field,number,flag,null);
+    proof {
+        assert(p.origin == (app,run) && p.first == page && p.rows == Some(members));
+        assert(p.key == Some("suite-key"));
+        assert(p.count == match total { None => None, Some(v) => Some(if *v == 99 { None } else { Some(*v) }) });
+        assert(p.more == match more { Some(v) if *v <= 1 => Some(*v == 1), _ => None });
+        assert(p.null_cursor == (cursor matches Some(v) && *v == 0));
+        if members.len() == 0 && p.more == Some(false) && p.total() == Some(0u64) {
+            assert(policy::latest_result(Seq::empty(),1,true,"OPEN",p.total(),p.null_cursor) ==
+                if cursor matches Some(v) && *v == 0 { Ok::<_,&str>(policy::LatestCheck::Unresolved) }
+                else { Err::<policy::LatestCheck,_>("incomplete empty latest check page") });
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn connection_projection_keeps_type_errors_on_the_correct_page<'a>(
+    page:&'a u64, number:&'a u64, flag:&'a u64, valid_count:bool, valid_flag:bool,
+) {
+    proof {
+        reveal_strlit("/totalCount"); reveal_strlit("/pageInfo/hasNextPage");
+    }
+    let nodes = |v:&'a u64,k:&'static str| -> (r:Option<Vec<u64>>)
+        requires v == page, k@ == "nodes"@,
+        ensures r.is_some() && r.unwrap()@ == seq![37u64],
+        { let mut values = Vec::new(); values.push(37); Some(values) };
+    let field = |v:&'a u64,k:&'static str| -> (r:Option<&'a u64>)
+        requires v == page, k@ == "/totalCount"@ || k@ == "/pageInfo/hasNextPage"@,
+        ensures r == if k@ == "/totalCount"@ { Some(number) } else { Some(flag) },
+        { if policy::same_text(k,"/totalCount") { Some(number) } else { Some(flag) } };
+    let count = |v:&'a u64| -> (r:Option<u64>)
+        ensures r == if valid_count && v == number { Some(1u64) } else { None },
+        { if valid_count && *v == *number { Some(1) } else { None } };
+    let more = |v:&'a u64| -> (r:Option<bool>)
+        ensures r == if valid_flag && v == flag { Some(false) } else { None },
+        { if valid_flag && *v == *flag { Some(false) } else { None } };
+    let cursor = |v:&'a u64,k:&'static str| -> (r:Option<String>)
+        requires v == page, k@ == "/pageInfo/endCursor"@,
+        ensures r.is_some() && r.unwrap()@ == "c1"@, { Some("c1".to_string()) };
+    let p = policy::project_check_page(page,nodes,field,count,more,cursor);
+    proof {
+        assert(p.cursor.is_some() && p.cursor.unwrap()@ == "c1"@);
+        assert(p.opening() == if !valid_flag { Err::<Option<u64>,_>("missing check page information") }
+            else if !valid_count { Err::<Option<u64>,_>("incomplete check page") }
+            else { Ok::<_,&str>(None) });
+        if !valid_count {
+            assert(p.continuation(1) == Err::<Vec<u64>,_>("check page count changed"));
+        } else {
+            assert(p.continuation(1) matches Ok(rows) && rows@ == seq![37u64]);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn projected_actions_use_the_page_origin_and_a_typed_attempt<'a>(
     node:&'a u64, suite:&'a u64, app:&'a u64, run:&'a u64, flow:&'a u64,
     app_id:Option<u64>, attempt:Option<u64>, conclusion:Option<bool>,
