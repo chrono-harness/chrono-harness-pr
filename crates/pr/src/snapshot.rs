@@ -73,18 +73,20 @@ pub(crate) enum Query {
 
 /// Concatenate a GitHub connection only after all pages agree on its size.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2d7498f7454307e6c1453821e8eda4e398f20e57b0ceff617498d9a51620e7f1 Project JSON and forward each requested cursor to the existing GraphQL reader.
+// verus-boundary 91cb7aad59300ffd112b93a543a8eefa8d09ed0bbae9318cda74b89d53b54326 Bind JSON field readers and owned rows to project_check_page and forward each requested cursor.
 fn read_pages(
     first: &Value,
     mut next: impl FnMut(&str) -> Result<Value, String>,
 ) -> Result<Vec<Value>, String> {
-    let project = |page: &Value| verified_snapshot::CheckPage {
-        nodes: page["nodes"].as_array().cloned(),
-        count: page.get("totalCount").map(Value::as_u64),
-        more: page
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool),
-        cursor: text_at(page, "/pageInfo/endCursor").map(str::to_owned),
+    let project = |page: &Value| {
+        verified_snapshot::project_check_page(
+            page,
+            |v, k| v[k].as_array().cloned(),
+            Value::pointer,
+            Value::as_u64,
+            Value::as_bool,
+            |v, k| text_at(v, k).map(str::to_owned),
+        )
     };
     let (_, result) = verified_snapshot::check_pages(project(first), &mut next, |next, key| {
         let page = next(key).map(|raw| project(&raw));
@@ -615,22 +617,18 @@ pub(crate) fn evaluate_checks<'a, 'b>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9f2b0a4e2d8c321e8f96b25795be75b85783854ce95239aad1052060a203b3f0 Project the raw suite identity, first page and optional metadata from GraphQL.
+// verus-boundary 26d576d7b2e9686a14b9d9ee4bdf41a04d5fa3ffbe9f61003418bf0283fdb642 Bind suite, typed JSON fields and borrowed member rows to project_members.
 fn member_page(suite: &Value) -> verified_snapshot::MemberPage<'_, Value> {
-    let latest = &suite["checkRuns"];
-    verified_snapshot::MemberPage {
-        key: text_at(suite, "/id"),
-        origin: (&suite["app"], &suite["workflowRun"]),
-        first: latest,
-        more: latest
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool),
-        rows: latest["nodes"].as_array().map(Vec::as_slice),
-        count: latest.get("totalCount").map(Value::as_u64),
-        null_cursor: latest
-            .pointer("/pageInfo/endCursor")
-            .is_some_and(Value::is_null),
-    }
+    verified_snapshot::project_members(
+        suite,
+        |v, k| &v[k],
+        text_at,
+        |v, k| v[k].as_array().map(Vec::as_slice),
+        Value::pointer,
+        Value::as_u64,
+        Value::as_bool,
+        Value::is_null,
+    )
 }
 
 #[cfg(verus_keep_ghost)]
