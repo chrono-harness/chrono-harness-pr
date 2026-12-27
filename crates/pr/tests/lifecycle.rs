@@ -1709,6 +1709,234 @@ fn context_pages() -> (Value, Value) {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn a_single_check_page_validates_present_counts_after_nodes_and_page_info() {
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    for count in [Value::Null, json!("1"), json!(2), json!(1)] {
+        let mut value = snapshot();
+        value.pointer_mut(path).unwrap()["totalCount"] = count.clone();
+        let host = Host::new(vec![api(value)]);
+        let (code, result) = host.status();
+        if count == 1 {
+            assert_eq!((code, result["outcome"].as_str()), (0, Some("passed")));
+        } else {
+            assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], "incomplete check page");
+            assert_eq!(result["checks"], json!([]));
+        }
+        assert_eq!(
+            (
+                host.calls().len(),
+                result["receipts"].as_array().unwrap().len()
+            ),
+            (1, 1)
+        );
+    }
+    for (nodes, reason) in [
+        (Value::Null, "invalid check page nodes"),
+        (json!([]), "missing check page information"),
+    ] {
+        let mut value = snapshot();
+        *value.pointer_mut(path).unwrap() = json!({"nodes":nodes,"totalCount":false});
+        let host = Host::new(vec![api(value)]);
+        let (code, result) = host.status();
+        assert_eq!((code, result["error"].as_str()), (2, Some(reason)));
+        assert_eq!(host.calls().len(), 1);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_nonadjacent_cursor_repeat_stops_before_another_read() {
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    let (mut first, mut last) = context_pages();
+    for page in [&mut first, &mut last] {
+        page.pointer_mut(path).unwrap()["totalCount"] = json!(4);
+    }
+    let page = |cursor: &str| {
+        let mut value = last.clone();
+        value.pointer_mut(path).unwrap()["pageInfo"] =
+            json!({"hasNextPage":true,"endCursor":cursor});
+        api(value)
+    };
+    for (key, reason) in [
+        ("c1", Some("check page cursor did not advance")),
+        ("", Some("check page cursor did not advance")),
+        ("C1", None),
+    ] {
+        let host = Host::new(vec![
+            api(first.clone()),
+            page("游标"),
+            page(key),
+            api(last.clone()),
+        ]);
+        let (code, result) = host.status();
+        let calls = host.calls();
+        if let Some(reason) = reason {
+            assert_eq!(
+                (code, result["outcome"].as_str(), calls.len()),
+                (2, Some("unknown"), 3)
+            );
+            assert_eq!(result["error"], reason);
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            assert_eq!(
+                (code, result["outcome"].as_str(), calls.len()),
+                (0, Some("passed"), 4)
+            );
+        }
+        assert_eq!(result["receipts"].as_array().unwrap().len(), calls.len());
+        for (call, cursor) in calls[1..].iter().zip(["c1", "游标", "C1"]) {
+            assert!(
+                call["args"]
+                    .as_array()
+                    .unwrap()
+                    .ends_with(&[json!("-f"), json!(format!("cursor={cursor}"))])
+            );
+            assert_eq!(call["stdin"], "");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_short_tail_or_invalid_continuation_cannot_deliver_a_green_prefix() {
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    let (mut first, mut last) = context_pages();
+    first.pointer_mut(path).unwrap()["totalCount"] = json!(3);
+    last.pointer_mut(path).unwrap()["totalCount"] = json!(3);
+    let valid = last.pointer(path).unwrap()["nodes"].clone();
+    for (count, nodes, more, reason) in [
+        (
+            3,
+            valid.clone(),
+            json!(false),
+            "incomplete check connection",
+        ),
+        (
+            3,
+            json!([valid[0], valid[0], valid[0]]),
+            json!(false),
+            "incomplete check connection",
+        ),
+        (
+            3,
+            json!([valid[0], valid[0]]),
+            json!(true),
+            "inconsistent check page count",
+        ),
+        (2, Value::Null, Value::Null, "check page count changed"),
+        (3, Value::Null, Value::Null, "invalid check page nodes"),
+        (3, json!([]), Value::Null, "empty check continuation"),
+        (
+            3,
+            valid.clone(),
+            Value::Null,
+            "missing check page information",
+        ),
+    ] {
+        let mut broken = last.clone();
+        *broken.pointer_mut(path).unwrap() =
+            json!({"totalCount":count,"nodes":nodes,"pageInfo":{"hasNextPage":more}});
+        let host = Host::new(vec![api(first.clone()), api(broken)]);
+        let (code, result) = host.status();
+        assert_eq!(
+            (code, result["outcome"].as_str()),
+            (2, Some("unknown")),
+            "{result}"
+        );
+        assert_eq!(result["error"], reason);
+        assert_eq!(result["checks"], json!([]));
+        assert_eq!(
+            (
+                host.calls().len(),
+                result["receipts"].as_array().unwrap().len()
+            ),
+            (2, 2)
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn three_context_and_suite_pages_deliver_the_last_required_failure() {
+    let path = "/data/repository/object/statusCheckRollup/contexts";
+    let context = |index: u64| {
+        let mut value = snapshot();
+        let connection = value.pointer_mut(path).unwrap();
+        connection["totalCount"] = json!(3);
+        connection["pageInfo"] = json!({"hasNextPage":index<2,"endCursor":format!("c{}",index+1)});
+        let row = &mut connection["nodes"][0];
+        row["databaseId"] = json!(100 + index);
+        if index < 2 {
+            row["name"] = json!(format!("optional-{index}"));
+        } else {
+            row["conclusion"] = json!("FAILURE");
+        }
+        row["checkSuite"]["id"] = json!("suite-200");
+        row["checkSuite"]["checkRuns"] = json!({"totalCount":3,"nodes":[{"databaseId":100}],
+            "pageInfo":{"hasNextPage":true,"endCursor":"s1"}});
+        api(value)
+    };
+    let suite = |index: u64| {
+        json!({"data":{"repository":{"nameWithOwner":"example/host"},
+        "node":{"id":"suite-200","databaseId":200,"app":{"databaseId":123},"workflowRun":null,
+            "commit":{"oid":HEAD,"repository":{"nameWithOwner":"example/host"}},
+            "checkRuns":{"totalCount":3,"pageInfo":{"hasNextPage":index<2,"endCursor":format!("s{}",index+1)},
+                "nodes":[{"databaseId":100+index}]}}}})
+    };
+    for broken in [false, true] {
+        let mut tail = suite(2);
+        if broken {
+            let page = &mut tail["data"]["node"]["checkRuns"];
+            page["totalCount"] = json!(4);
+            page["nodes"] = Value::Null;
+        }
+        let host = Host::new(vec![
+            context(0),
+            context(1),
+            context(2),
+            api(suite(1)),
+            api(tail),
+        ]);
+        let (code, result) = host.status();
+        if broken {
+            assert_eq!(
+                (code, result["error"].as_str()),
+                (2, Some("check page count changed"))
+            );
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            assert_eq!(code, 1, "{result}");
+            assert_eq!(
+                result["checks"],
+                json!([{"name":"chrono / collection","state":"FAILURE"}])
+            );
+        }
+        let calls = host.calls();
+        assert_eq!(
+            (calls.len(), result["receipts"].as_array().unwrap().len()),
+            (5, 5)
+        );
+        for (call, cursor) in calls[1..].iter().zip(["c1", "c2", "s1", "s2"]) {
+            let args = call["args"].as_array().unwrap();
+            let key = if cursor.starts_with('c') {
+                format!("head={HEAD}")
+            } else {
+                "suite=suite-200".to_string()
+            };
+            assert!(args.ends_with(&[
+                json!("-f"),
+                json!(key),
+                json!("-f"),
+                json!(format!("cursor={cursor}"))
+            ]));
+            assert_eq!(call["stdin"], "");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn both_associations_must_identify_one_pr_before_trusting_a_push() {
     let raw = required_push_checks(&[(200, "chrono / collection", "SUCCESS")]);
     let host = Host::new(vec![api(raw.clone())]);

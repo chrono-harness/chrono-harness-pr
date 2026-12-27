@@ -3542,6 +3542,121 @@ fn an_unmatched_name_needs_an_empty_suite_and_a_valid_source_to_hold() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn single_check_pages_reject_bad_counts_and_keep_the_first_error() {
+    use policy::{CheckPage,check_pages};
+    let read = |_:u8,_:&String| -> (r:(u8,Result<CheckPage<u8>,String>))
+        ensures r.0 == 99, { (99,Err("unexpected read".to_string())) };
+    let missing = CheckPage { nodes:None, count:Some(None), more:None, cursor:None };
+    let (s,err) = check_pages(missing,7u8,read);
+    assert(s == 7 && (err matches Err(e) && e@ == "invalid check page nodes"@));
+    let flag = CheckPage { nodes:Some(Vec::new()), count:Some(None), more:None, cursor:None };
+    let (s,err) = check_pages(flag,7u8,read);
+    assert(s == 7 && (err matches Err(e) && e@ == "missing check page information"@));
+    let bad = CheckPage { nodes:Some(Vec::new()), count:Some(None), more:Some(false), cursor:None };
+    let (s,err) = check_pages(bad,7u8,read);
+    assert(s == 7 && (err matches Err(e) && e@ == "incomplete check page"@));
+    let mut rows = Vec::new();
+    rows.push(8u8); rows.push(3u8);
+    let page = CheckPage { nodes:Some(rows), count:None, more:Some(false), cursor:Some("unused".to_string()) };
+    let (s,out) = check_pages(page,7u8,read);
+    assert(s == 7 && (out matches Ok(r) && r@ == seq![8u8,3u8]));
+}
+
+#[cfg(verus_keep_ghost)]
+fn ordered_check_rows_survive_three_pages_or_stop_at_the_short_tail(short:bool) {
+    use policy::{CheckPage,check_pages};
+    proof { reveal_strlit("a"); reveal_strlit("b"); }
+    let read = |s:u8,k:&String| -> (r:(u8,Result<CheckPage<u8>,String>))
+        ensures
+            r.0 == if s == 1 && k@ == "a"@ { 2u8 } else if s == 2 && k@ == "b"@ { 3 } else { 99 },
+            r.1 matches Ok(p) && p.nodes.is_some()
+                && p.nodes.unwrap()@ == (if s == 1 { seq![4u8,2u8] } else { seq![1u8] })
+                && p.more == Some(s == 1) && p.count == Some(Some(if short { 5u64 } else { 4u64 }))
+                && p.cursor.is_some() && p.cursor.unwrap()@ == "b"@,
+        {
+            let next = if s == 1 && k.as_str() == "a" { 2 } else if s == 2 && k.as_str() == "b" { 3 } else { 99 };
+            let mut nodes = Vec::new();
+            if s == 1 { nodes.push(4); nodes.push(2); } else { nodes.push(1); }
+            assert(nodes@ =~= (if s == 1 { seq![4u8,2u8] } else { seq![1u8] }));
+            (next,Ok(CheckPage { nodes:Some(nodes), more:Some(s == 1), cursor:Some("b".to_string()),
+                count:Some(Some(if short { 5 } else { 4 })) }))
+        };
+    let mut nodes = Vec::new();
+    nodes.push(7u8);
+    let page = CheckPage { nodes:Some(nodes), count:Some(Some(if short { 5 } else { 4 })),
+        more:Some(true), cursor:Some("a".to_string()) };
+    let (s,out) = check_pages(page,1u8,read);
+    proof {
+        reveal_with_fuel(policy::remaining_pages,4);
+        assert(s == 3);
+        if short {
+            assert(out matches Err(e) && e@ == "incomplete check connection"@);
+        } else {
+            assert(out matches Ok(r) && r@ == seq![7u8,4u8,2u8,1u8]);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_nonadjacent_cursor_repeat_stops_before_another_read() {
+    use policy::{CheckPage,check_pages};
+    proof { reveal_strlit("a"); reveal_strlit("b"); }
+    let read = |s:u8,k:&String| -> (r:(u8,Result<CheckPage<u8>,String>))
+        ensures
+            r.0 == if s == 1 && k@ == "a"@ { 2u8 } else if s == 2 && k@ == "b"@ { 3 } else { 99 },
+            r.1 matches Ok(p) && p.nodes.is_some() && p.nodes.unwrap()@ == seq![3u8]
+                && p.more == Some(true) && p.count == Some(Some(4u64))
+                && p.cursor.is_some() && p.cursor.unwrap()@ == (if s == 1 { "b"@ } else { "a"@ }),
+        {
+            let next = if s == 1 && k.as_str() == "a" { 2 } else if s == 2 && k.as_str() == "b" { 3 } else { 99 };
+            let mut nodes = Vec::new();
+            nodes.push(3);
+            let tail = if s == 1 { "b" } else { "a" };
+            (next,Ok(CheckPage { nodes:Some(nodes), more:Some(true), cursor:Some(tail.to_string()),
+                count:Some(Some(4)) }))
+        };
+    let mut rows = Vec::new();
+    rows.push(2u8);
+    let page = CheckPage { nodes:Some(rows), count:Some(Some(4)),
+        more:Some(true), cursor:Some("a".to_string()) };
+    let (s,out) = check_pages(page,1u8,read);
+    proof {
+        reveal_with_fuel(policy::remaining_pages,4);
+        assert(s == 3 && (out matches Err(e) && e@ == "check page cursor did not advance"@));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_read_error_or_changed_total_precedes_bad_nodes_and_page_info(denied:bool) {
+    use policy::{CheckPage,check_pages};
+    proof { reveal_strlit("c"); }
+    let read = |s:u8,k:&String| -> (r:(u8,Result<CheckPage<u8>,String>))
+        ensures
+            r.0 == if s == 4 && k@ == "c"@ { 5u8 } else { 99 },
+            if denied { r.1 matches Err(e) && e@ == "denied"@ }
+            else { r.1 matches Ok(p) && p.count == Some(Some(9u64)) && p.nodes.is_none() && p.more.is_none() },
+        {
+            let next = if s == 4 && k.as_str() == "c" { 5 } else { 99 };
+            if denied { (next,Err("denied".to_string())) }
+            else { (next,Ok(CheckPage { nodes:None, count:Some(Some(9)), more:None, cursor:None })) }
+        };
+    let mut rows = Vec::new();
+    rows.push(2u8);
+    let page = CheckPage { nodes:Some(rows), count:Some(Some(2)),
+        more:Some(true), cursor:Some("c".to_string()) };
+    let (s,out) = check_pages(page,4u8,read);
+    proof {
+        reveal_with_fuel(policy::remaining_pages,2);
+        assert(s == 5);
+        if denied {
+            assert(out matches Err(e) && e@ == "denied"@);
+        } else {
+            assert(out matches Err(e) && e@ == "check page count changed"@);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_status_error_stops_the_page_before_the_next_run(stale:bool) {
     use policy::{AppBindings, ContextInput, ContextState, MemberPage, RunInput, StatusInput};
     let apps = AppBindings::new();
