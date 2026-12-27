@@ -2092,6 +2092,153 @@ fn absent_malformed_and_null_rollups_have_distinct_results() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn suite_continuation(command: &str) {
+    let mut first = snapshot();
+    let rows = first
+        .pointer_mut(CONTEXT_NODES)
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    let suite = &mut rows[0]["checkSuite"];
+    suite["id"] = json!("suite-200");
+    suite["checkRuns"] = json!({"totalCount":2,"nodes":[{"databaseId":100}],
+        "pageInfo":{"hasNextPage":true,"endCursor":"s1"}});
+    let mut other = rows[0].clone();
+    other["databaseId"] = json!(101);
+    other["name"] = json!("optional");
+    rows.push(other);
+    let tail = json!({"data":{"repository":{"nameWithOwner":"example/host"},
+        "node":{"id":"suite-200","databaseId":200,"app":{"databaseId":123},"workflowRun":null,
+            "commit":{"oid":HEAD,"repository":{"nameWithOwner":"example/host"}},
+            "checkRuns":{"totalCount":2,"pageInfo":{"hasNextPage":false},"nodes":[{"databaseId":101}]}}}});
+    let check = |page: Value, reason: Option<&str>| {
+        let mut steps = if command == "pr-open" {
+            vec![resolve(), list(json!([{"number":42}]))]
+        } else {
+            Vec::new()
+        };
+        steps.extend([api(first.clone()), api(page)]);
+        let count = steps.len();
+        let host = Host::new(steps);
+        let (exit, result) = match command {
+            "pr-open" => host.run(&open_args()),
+            "pr-watch" => host.watch(&WATCH, b""),
+            _ => host.status(),
+        };
+        if let Some(reason) = reason {
+            assert_eq!(
+                (exit, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{result}"
+            );
+            assert_eq!(result["error"], reason, "{result}");
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            let outcome = if command == "pr-open" {
+                "existing"
+            } else {
+                "passed"
+            };
+            assert_eq!(
+                (exit, result["outcome"].as_str()),
+                (0, Some(outcome)),
+                "{result}"
+            );
+            assert_eq!(
+                result["checks"],
+                json!([{"name":"chrono / collection","state":"SUCCESS"}])
+            );
+        }
+        let calls = host.calls();
+        assert_eq!(
+            (calls.len(), result["receipts"].as_array().unwrap().len()),
+            (count, count)
+        );
+        assert!(calls.iter().all(|call| call["stdin"] == ""));
+        assert!(calls[count - 1]["args"].as_array().unwrap().ends_with(&[
+            json!("-f"),
+            json!("suite=suite-200"),
+            json!("-f"),
+            json!("cursor=s1")
+        ]));
+        if command == "pr-watch" {
+            assert!(host.waits().is_empty());
+        }
+    };
+
+    // A matching outer repository cannot authenticate the commit of the node.
+    let mismatch = "check suite continuation identity mismatch";
+    let mut wrong = tail.clone();
+    wrong["data"]["node"]["commit"]["repository"]["nameWithOwner"] = json!("other/host");
+    check(wrong, Some(mismatch));
+    let mut typed = tail.clone();
+    typed["data"]["node"]["databaseId"] = json!("200");
+    check(typed, Some(mismatch));
+
+    // Only the validated node can supply members, even with a plausible sibling.
+    let mut sibling = tail.clone();
+    sibling["data"]["checkRuns"] = tail["data"]["node"]["checkRuns"].clone();
+    sibling["data"]["node"]["checkRuns"]["nodes"][0]["databaseId"] = json!(999);
+    check(
+        sibling.clone(),
+        Some("latest check missing from complete rollup"),
+    );
+    sibling["data"]["checkRuns"]["nodes"] = Value::Null;
+    sibling["data"]["node"]["checkRuns"] = tail["data"]["node"]["checkRuns"].clone();
+    check(sibling, None);
+
+    // Preserve the first error when later fields are also invalid.
+    if command == "pr-status" {
+        let mut broken = tail;
+        for (pointer, value, reason) in [
+            ("/checkRuns", Value::Null, "check page count changed"),
+            (
+                "/commit/repository/nameWithOwner",
+                json!(1),
+                "invalid remote field /commit/repository/nameWithOwner",
+            ),
+            ("/commit/oid", json!(OTHER), mismatch),
+            (
+                "/commit/oid",
+                Value::Null,
+                "invalid remote field /commit/oid",
+            ),
+            ("/id", json!("other-suite"), mismatch),
+            ("/id", Value::Null, "invalid remote field /id"),
+            (
+                "/workflowRun",
+                json!({"event":"push"}),
+                "check suite origin changed",
+            ),
+        ] {
+            *broken["data"]["node"].pointer_mut(pointer).unwrap() = value;
+            check(broken.clone(), Some(reason));
+        }
+        broken["data"]["node"]["workflowRun"] = Value::Null;
+        broken["data"]["node"]["app"]["databaseId"] = json!("123");
+        check(broken, Some("check suite origin changed"));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn status_binds_suite_continuations_and_first_error() {
+    suite_continuation("pr-status");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn watch_binds_suite_continuations_before_waiting() {
+    suite_continuation("pr-watch");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn open_binds_suite_continuations_on_reuse() {
+    suite_continuation("pr-open");
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn check_page_metadata(command: &str) {
     let path = "/data/repository/object/statusCheckRollup/contexts";
     let check = |first: Value, tail: Option<Value>, expected: Option<&str>| {

@@ -3620,6 +3620,47 @@ fn a_context_read_keeps_the_response_and_stops_at_the_first_error() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn the_suite_commit_owns_the_repository_and_all_fields_share_one_node<'a>(
+    key:Option<&'a str>, id:Option<u64>, oid:Option<&'a str>, repo:Option<&'a str>,
+) {
+    proof {
+        reveal_strlit("data"); reveal_strlit("node"); reveal_strlit("app");
+        reveal_strlit("workflowRun"); reveal_strlit("databaseId");
+        reveal_strlit("/id"); reveal_strlit("/commit/oid"); reveal_strlit("/commit/repository/nameWithOwner");
+    }
+    // Distinguish envelope, data, node, App, run and numeric leaf. Any
+    // other lookup reaches a decoy, including the envelope repository.
+    let child = |v:&'a u64,k:&'static str| -> (r:&'a u64)
+        ensures *r == if *v == 1 && k@ == "data"@ { 2u64 }
+            else if *v == 2 && k@ == "node"@ { 3 }
+            else if *v == 3 && k@ == "app"@ { 4 }
+            else if *v == 3 && k@ == "workflowRun"@ { 5 }
+            else if *v == 3 && k@ == "databaseId"@ { 6 } else { 0 },
+    {
+        if *v == 1 && policy::same_text(k,"data") { &2u64 }
+        else if *v == 2 && policy::same_text(k,"node") { &3u64 }
+        else if *v == 3 && policy::same_text(k,"app") { &4u64 }
+        else if *v == 3 && policy::same_text(k,"workflowRun") { &5u64 }
+        else if *v == 3 && policy::same_text(k,"databaseId") { &6u64 } else { &0u64 }
+    };
+    let text = |v:&'a u64,k:&'static str| -> (r:Option<&'a str>)
+        ensures r == if *v != 3 { Some("outer") } else if k@ == "/id"@ { key }
+            else if k@ == "/commit/oid"@ { oid } else if k@ == "/commit/repository/nameWithOwner"@ { repo } else { None },
+    {
+        if *v != 3 { Some("outer") } else if policy::same_text(k,"/id") { key }
+        else if policy::same_text(k,"/commit/oid") { oid }
+        else if policy::same_text(k,"/commit/repository/nameWithOwner") { repo } else { None }
+    };
+    let number = |v:&'a u64| -> (r:Option<u64>)
+        ensures r == if *v == 6 { id } else { None },
+        { if *v == 6 { id } else { None } };
+    let page = policy::project_suite(&1u64,child,text,number);
+    assert(*page.app == 4 && *page.run == 5);
+    assert(page.node == key && page.id == id);
+    assert(page.commit == oid && page.repo == repo);
+}
+
+#[cfg(verus_keep_ghost)]
 fn suite_projection(row:&u64) -> (p:policy::SuitePage<'_,u64>)
     ensures *p.app == *row, *p.run == 23, p.node == (if *row == 8 { None } else { Some("node") }),
         p.id == Some(200u64), p.commit == Some("live"), p.repo == Some("a/r"),
@@ -3635,15 +3676,29 @@ fn a_suite_checks_both_sources_before_the_node_and_returns_the_same_page() {
     let read = |k:&str,c:&str| -> (r:Result<u64,String>)
         requires k@ == "node"@, c@ == "c1"@,
         ensures r == Ok(7u64), { Ok(7) };
-    let ok = policy::read_suite(&t,200,"node","c1",(&7,&23),read,suite_projection,equal);
+    let same = |row:u64,data:&'static str,node:&'static str,checks:&'static str| -> (r:u64)
+        requires row == 7, data@ == "data"@, node@ == "node"@, checks@ == "checkRuns"@,
+        ensures r == row, { row };
+    let ok = policy::read_suite(&t,200,"node","c1",(&7,&23),read,suite_projection,equal,same);
     assert(ok == Ok(7u64));
-    let run = policy::read_suite(&t,200,"node","c1",(&7,&24),read,suite_projection,equal);
+    let run = policy::read_suite(&t,200,"node","c1",(&7,&24),read,suite_projection,equal,same);
     assert(run matches Err(e) && e@ == "check suite origin changed"@);
     let changed = |_:&str,_:&str| -> (r:Result<u64,String>) ensures r == Ok(8u64), { Ok(8) };
-    let app = policy::read_suite(&t,200,"node","c1",(&7,&23),changed,suite_projection,equal);
+    let app = policy::read_suite(&t,200,"node","c1",(&7,&23),changed,suite_projection,equal,same);
     assert(app matches Err(e) && e@ == "check suite origin changed"@);
-    let node = policy::read_suite(&t,200,"node","c1",(&8,&23),changed,suite_projection,equal);
+    let node = policy::read_suite(&t,200,"node","c1",(&8,&23),changed,suite_projection,equal,same);
     assert(node matches Err(e) && e@ == "invalid remote field /id"@);
+    // The member result differs from the raw reply. A rejected identity
+    // cannot call this extractor, whose precondition excludes that reply.
+    let take = |row:u64,data:&'static str,node:&'static str,checks:&'static str| -> (r:u64)
+        requires row == 7, data@ == "data"@, node@ == "node"@, checks@ == "checkRuns"@,
+        ensures r == 101, { 101 };
+    let members = policy::read_suite(&t,200,"node","c1",(&7,&23),read,suite_projection,equal,take);
+    assert(members == Ok(101u64));
+    let denied = |_:&str,_:&str| -> (r:Result<u64,String>) ensures r matches Err(e) && e@ == "denied"@,
+        { Err("denied".to_string()) };
+    let failed = policy::read_suite(&t,200,"node","c1",(&7,&23),denied,suite_projection,equal,take);
+    assert(failed matches Err(e) && e@ == "denied"@);
 }
 
 #[cfg(verus_keep_ghost)]

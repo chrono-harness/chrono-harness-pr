@@ -4050,6 +4050,33 @@ pub(crate) fn read_context<T,L,P,F,E>(
     }
 }
 
+/// The repository in the GraphQL envelope says nothing about the commit of
+/// the returned node. Bind every identity field to that one node.
+pub(crate) fn project_suite<'a,T:'a,C,F,U>(
+    reply:&'a T, child:C, text:F, number:U,
+) -> (out:SuitePage<'a,T>)
+    where C:Fn(&'a T,&'static str) -> &'a T,
+        F:Fn(&'a T,&'static str) -> Option<&'a str>, U:FnOnce(&'a T) -> Option<u64>,
+    requires forall|v:&'a T,k:&'static str| child.requires((v,k)),
+        forall|v:&'a T,k:&'static str| text.requires((v,k)),
+        forall|v:&'a T| number.requires((v,)),
+    ensures exists|data:&'a T,page:&'a T,id:&'a T|
+        #[trigger] child.ensures((reply,"data"),data) && #[trigger] child.ensures((data,"node"),page)
+        && child.ensures((page,"app"),out.app) && child.ensures((page,"workflowRun"),out.run)
+        && text.ensures((page,"/id"),out.node)
+        && #[trigger] child.ensures((page,"databaseId"),id) && number.ensures((id,),out.id)
+        && text.ensures((page,"/commit/oid"),out.commit)
+        && text.ensures((page,"/commit/repository/nameWithOwner"),out.repo),
+{
+    let data = child(reply,"data");
+    let page = child(data,"node");
+    SuitePage {
+        app:child(page,"app"), run:child(page,"workflowRun"),
+        node:text(page,"/id"), id:number(child(page,"databaseId")),
+        commit:text(page,"/commit/oid"), repo:text(page,"/commit/repository/nameWithOwner"),
+    }
+}
+
 impl<'a,T> SuitePage<'a,T> {
     pub open spec fn decision(&self, origin: (&T,&T), key: &str, suite: u64, t: &Target) -> Result<(),&'static str> {
         let mismatch = "check suite continuation identity mismatch";
@@ -4064,20 +4091,24 @@ impl<'a,T> SuitePage<'a,T> {
     }
 }
 
-pub(crate) fn read_suite<T,L,P,F>(
-    t: &Target, suite: u64, key: &str, cursor: &str, origin: (&T,&T), read: L, project: P, equal: F,
+/// Consume checkRuns only from the reply whose origin and identity passed.
+pub(crate) fn read_suite<T,L,P,F,A>(
+    t: &Target, suite: u64, key: &str, cursor: &str, origin: (&T,&T), read: L, project: P, equal: F, take: A,
 ) -> (out: Result<T,String>)
     where L: FnOnce(&str,&str) -> Result<T,String>, P: FnOnce(&T) -> SuitePage<'_,T>, F: Fn(&T,&T) -> bool,
+        A: FnOnce(T,&'static str,&'static str,&'static str) -> T,
     requires read.requires((key,cursor)), forall|r:&T| project.requires((r,)),
         forall|a:&T,b:&T| equal.requires((a,b)),
         forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+        forall|row:T,p:SuitePage<T>| #[trigger] project.ensures((&row,),p)
+            && p.decision(origin,key,suite,t).is_ok() ==> take.requires((row,"data","node","checkRuns")),
     ensures exists|reply:Result<T,String>| #[trigger] read.ensures((key,cursor),reply)
         && match reply {
             Err(e) => out == Err(e),
             Ok(row) => exists|p:SuitePage<T>| #[trigger] project.ensures((&row,),p)
                 && match p.decision(origin,key,suite,t) {
                     Err(reason) => out matches Err(e) && e@ == reason@,
-                    Ok(()) => out == Ok(row),
+                    Ok(()) => out matches Ok(page) && take.ensures((row,"data","node","checkRuns"),page),
                 },
         },
 {
@@ -4090,7 +4121,7 @@ pub(crate) fn read_suite<T,L,P,F>(
     let node = match p.node { Some(node) => node, None => return Err("invalid remote field /id".to_string()) };
     match suite_page(node,key,p.id,suite,p.commit,t.head,p.repo,t.repo) {
         Err(reason) => Err(reason.to_string()),
-        Ok(()) => Ok(row),
+        Ok(()) => Ok(take(row,"data","node","checkRuns")),
     }
 }
 
