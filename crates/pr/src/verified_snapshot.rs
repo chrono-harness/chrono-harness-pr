@@ -3437,6 +3437,91 @@ pub(crate) fn shared_head(target: &Target, source: &str, branch: Association, co
     !branch.unique(target, false) || !commit.unique(target, !same_text(source, target.repo))
 }
 
+impl<'a,T> RollupInput<'a,T> {
+    pub open spec fn stop(&self) -> Option<&'static str> {
+        if self.observed@ != self.head@ { Some("stale") }
+        else if self.state@ == "CLOSED"@ { Some("closed") }
+        else if self.state@ == "OPEN"@ && self.mergeable@ == "CONFLICTING"@ && !self.allow_conflict {
+            Some("conflict")
+        } else { None }
+    }
+
+    fn early_outcome(&self) -> (out:Option<&'static str>)
+        ensures out == self.stop(),
+    {
+        if observed_head_is_stale(self.observed,self.head) { return Some("stale"); }
+        if pull_request_closed(self.state) { return Some("closed"); }
+        if open_conflict(self.state,self.mergeable,self.allow_conflict) { return Some("conflict"); }
+        None
+    }
+
+    pub open spec fn connection(&self) -> Result<(Target<'a>,Option<&'a T>),&'static str> {
+        if self.commit.is_none() { Err("invalid remote field /oid") }
+        else if self.commit.unwrap()@ != self.head@ { Err("check commit does not match expected head") }
+        else if self.rollup.is_none() { Err("missing check rollup field") }
+        else if self.base.is_none() { Err("invalid remote field /baseRefName") }
+        else {
+            let (empty,contexts) = self.rollup.unwrap();
+            Ok((Target { number:self.number, repo:self.repo, head:self.head, base:self.base.unwrap(),
+                recorded:self.recorded, protected:self.protected, auto:self.auto },
+                if empty { None } else { Some(contexts) }))
+        }
+    }
+
+    fn checked_connection(&self) -> (out:Result<(Target<'a>,Option<&'a T>),&'static str>)
+        ensures out == self.connection(),
+    {
+        let commit = match self.commit { Some(v) => v, None => return Err("invalid remote field /oid") };
+        if !same_text(commit,self.head) { return Err("check commit does not match expected head"); }
+        let (empty,contexts) = match self.rollup { Some(v) => v, None => return Err("missing check rollup field") };
+        let base = match self.base { Some(v) => v, None => return Err("invalid remote field /baseRefName") };
+        let target = Target {
+            number:self.number, repo:self.repo, head:self.head, base,
+            recorded:self.recorded, protected:self.protected, auto:self.auto,
+        };
+        Ok((target,if empty { None } else { Some(contexts) }))
+    }
+}
+
+/// Stop before the reader on a terminal outcome or an invalid header.
+/// Only a present, non-null rollup needs a read. Keep its target with the rows.
+pub(crate) fn open_checks<'a,T,S,L>(
+    input: RollupInput<'a,T>, outcome: &mut &'static str, source:S, read:L,
+) -> (out:(S,Result<Option<(Target<'a>,Vec<T>)>,String>))
+    where L:FnOnce(S,&Target<'a>,&'a T) -> (S,Result<Vec<T>,String>),
+    requires forall|t:&Target<'a>,p:&'a T| read.requires((source,t,p)),
+    ensures match input.stop() {
+        Some(label) => *final(outcome) == label && out.0 == source && out.1 == Ok(None),
+        None => *final(outcome) == *old(outcome) && match input.connection() {
+            Err(reason) => out.0 == source && (out.1 matches Err(e) && e@ == reason@),
+            Ok((target,None)) => out.0 == source && (out.1 matches Ok(Some((t,rows))) && t == target && rows@.len() == 0),
+            Ok((target,Some(page))) => match out.1 {
+                Err(e) => read.ensures((source,&target,page),(out.0,Err(e))),
+                Ok(Some((t,rows))) => t == target && read.ensures((source,&target,page),(out.0,Ok(rows))),
+                Ok(None) => false,
+            },
+        },
+    },
+{
+    if let Some(label) = input.early_outcome() {
+        *outcome = label;
+        return (source,Ok(None));
+    }
+    let (target,page) = match input.checked_connection() {
+        Err(reason) => return (source,Err(reason.to_string())),
+        Ok(pair) => pair,
+    };
+    let page = match page {
+        None => return (source,Ok(Some((target,Vec::new())))),
+        Some(page) => page,
+    };
+    let (next,reply) = read(source,&target,page);
+    match reply {
+        Err(e) => (next,Err(e)),
+        Ok(rows) => (next,Ok(Some((target,rows)))),
+    }
+}
+
 impl<'a,T> ContextPage<'a,T> {
     pub open spec fn decision(&self, first: &PageIdentity<T>, t: &Target) -> Result<bool,&'static str> {
         let mismatch = "check continuation identity mismatch";
@@ -5767,6 +5852,24 @@ pub struct RequiredRow<'a> {
     pub check: Option<u64>,
 }
 
+/// The first snapshot supplies both the live and recorded heads. A missing
+/// rollup is a protocol error, while a present null supplies no check rows.
+pub struct RollupInput<'a,T> {
+    pub observed: &'a str,
+    pub state: &'a str,
+    pub mergeable: &'a str,
+    pub allow_conflict: bool,
+    pub commit: Option<&'a str>,
+    pub rollup: Option<(bool,&'a T)>,
+    pub base: Option<&'a str>,
+    pub number: u64,
+    pub repo: &'a str,
+    pub head: &'a str,
+    pub recorded: &'a str,
+    pub protected: bool,
+    pub auto: bool,
+}
+
 pub struct Target<'a> {
     pub number: u64,
     pub repo: &'a str,
@@ -5917,7 +6020,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, CheckPage, StatusInput, ContextInput, ContextState, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, RollupInput, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, CheckPage, StatusInput, ContextInput, ContextState, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {

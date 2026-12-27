@@ -419,7 +419,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 83d0a5da3c56635f5b65e36bdefa6bb5b94a4c77a84295807d382dba3e29dcf1 Project GitHub fields and readers into association, continuation, ordered context and required run decisions. Encode rows and diagnostics.
+// verus-boundary 33655c0d3be6d989389fd2cf5882444e562841a4f6cf8a799e21795ffbb61fae Project snapshot fields, page readers and required jobs into verified decisions. Encode rows and diagnostics.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -435,43 +435,87 @@ pub(crate) fn evaluate_checks<'a, 'b>(
         args,
     } = policy;
     let legacy_receipt = args.legacy_receipt;
-    let observed = result.head.as_str();
     let state = result.state.as_str();
-    if verified_snapshot::observed_head_is_stale(observed, head) {
-        result.outcome = "stale";
-        return Ok(());
-    }
-    if verified_snapshot::pull_request_closed(state) {
-        result.outcome = "closed";
-        return Ok(());
-    }
-    if verified_snapshot::open_conflict(state, &result.mergeable, args.allow_conflict) {
-        result.outcome = "conflict";
-        return Ok(());
-    }
     let commit = &value["data"]["repository"]["object"];
-    if !verified_snapshot::same_text(field(commit, "/oid")?, head) {
-        return Err("check commit does not match expected head".into());
-    }
-    let rollup = commit
-        .get("statusCheckRollup")
-        .ok_or("missing check rollup field")?;
     let pr = &value["data"]["repository"]["pullRequest"];
-    let base = field(pr, "/baseRefName")?;
-    let target = verified_snapshot::Target {
-        number: result.number,
-        repo,
-        head,
-        base,
-        recorded: &result.pr_head_oid,
-        protected,
-        auto: args.auto_merge,
-    };
     let first = verified_snapshot::PageIdentity {
         created: &pr["createdAt"],
         merge: &pr["potentialMergeCommit"],
         branch_prs: &pr["headRef"]["associatedPullRequests"],
         commit_prs: &commit["associatedPullRequests"],
+    };
+    let (fetch, opened) = verified_snapshot::open_checks(
+        verified_snapshot::RollupInput {
+            observed: &result.head,
+            state,
+            mergeable: &result.mergeable,
+            allow_conflict: args.allow_conflict,
+            commit: text_at(commit, "/oid"),
+            rollup: commit
+                .get("statusCheckRollup")
+                .map(|r| (r.is_null(), &r["contexts"])),
+            base: text_at(pr, "/baseRefName"),
+            number: result.number,
+            repo,
+            head,
+            recorded: &result.pr_head_oid,
+            protected,
+            auto: args.auto_merge,
+        },
+        &mut result.outcome,
+        fetch,
+        |fetch, target, contexts| {
+            let loaded = read_pages(contexts, |cursor| {
+                let mut raw = verified_snapshot::read_context(
+                    target,
+                    &first,
+                    cursor,
+                    |number, head, cursor| {
+                        fetch(Query::Graphql(
+                            QUERY,
+                            vec![
+                                ("number", number.to_string()),
+                                ("head", head.into()),
+                                ("cursor", cursor.into()),
+                            ],
+                        ))
+                    },
+                    |raw| {
+                        let pr = &raw["data"]["repository"]["pullRequest"];
+                        verified_snapshot::ContextPage {
+                            identity: verified_snapshot::PageIdentity {
+                                created: &pr["createdAt"],
+                                merge: &pr["potentialMergeCommit"],
+                                branch_prs: &pr["headRef"]["associatedPullRequests"],
+                                commit_prs: &raw["data"]["repository"]["object"]["associatedPullRequests"],
+                            },
+                            commit: text_at(raw, "/data/repository/object/oid"),
+                            recorded: text_at(pr, "/headRefOid"),
+                            number: pr["number"].as_u64(),
+                            base: text_at(pr, "/baseRefName"),
+                        }
+                    },
+                    |a, b| a == b,
+                    |raw, t| {
+                        let page = pull_request(raw, t.repo, t.base, t.number)?;
+                        Ok(verified_snapshot::Eligibility {
+                            state: page.state == result.state,
+                            head: page.head == t.head,
+                            branch: page.branch == result.branch,
+                            repo: page.head_repository == result.head_repository,
+                            draft: page.draft == result.draft,
+                            mergeable: page.mergeable == result.mergeable,
+                            queue: page.auto_merge_enabled == result.auto_merge_enabled,
+                        })
+                    },
+                )?;
+                Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
+            });
+            (fetch, loaded)
+        },
+    );
+    let Some((target, nodes)) = opened? else {
+        return Ok(());
     };
     let association = |connection: &'b Value| {
         let row = &connection["nodes"][0];
@@ -491,57 +535,6 @@ pub(crate) fn evaluate_checks<'a, 'b>(
         association(first.branch_prs),
         association(first.commit_prs),
     );
-    let nodes = if rollup.is_null() {
-        Vec::new()
-    } else {
-        let contexts = &rollup["contexts"];
-        read_pages(contexts, |cursor| {
-            let mut raw = verified_snapshot::read_context(
-                &target,
-                &first,
-                cursor,
-                |number, head, cursor| {
-                    fetch(Query::Graphql(
-                        QUERY,
-                        vec![
-                            ("number", number.to_string()),
-                            ("head", head.into()),
-                            ("cursor", cursor.into()),
-                        ],
-                    ))
-                },
-                |raw| {
-                    let pr = &raw["data"]["repository"]["pullRequest"];
-                    verified_snapshot::ContextPage {
-                        identity: verified_snapshot::PageIdentity {
-                            created: &pr["createdAt"],
-                            merge: &pr["potentialMergeCommit"],
-                            branch_prs: &pr["headRef"]["associatedPullRequests"],
-                            commit_prs: &raw["data"]["repository"]["object"]["associatedPullRequests"],
-                        },
-                        commit: text_at(raw, "/data/repository/object/oid"),
-                        recorded: text_at(pr, "/headRefOid"),
-                        number: pr["number"].as_u64(),
-                        base: text_at(pr, "/baseRefName"),
-                    }
-                },
-                |a, b| a == b,
-                |raw, t| {
-                    let page = pull_request(raw, t.repo, t.base, t.number)?;
-                    Ok(verified_snapshot::Eligibility {
-                        state: page.state == result.state,
-                        head: page.head == t.head,
-                        branch: page.branch == result.branch,
-                        repo: page.head_repository == result.head_repository,
-                        draft: page.draft == result.draft,
-                        mergeable: page.mergeable == result.mergeable,
-                        queue: page.auto_merge_enabled == result.auto_merge_enabled,
-                    })
-                },
-            )?;
-            Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
-        })?
-    };
     let verified_snapshot::ContextState {
         source,
         suites,
@@ -551,8 +544,8 @@ pub(crate) fn evaluate_checks<'a, 'b>(
         ..
     } = verified_snapshot::collect_contexts(
         &nodes,
-        head,
-        protected,
+        target.head,
+        target.protected,
         state,
         required,
         apps,
