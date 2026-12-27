@@ -457,14 +457,14 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f9559e38cbe1b7f88e2a1ac067d5b3164331fe1a8f6b9014c067180863d583de Project GitHub fields and readers into deliver_required, finish_required and resolve_pin. Encode check rows and unknown conclusions.
-pub(crate) fn evaluate_checks(
+// verus-boundary e5c580e211ada132c15bcb5c489cdd5d80f575b999e6ce56056b164d64640068 Project GitHub fields and readers into initial_runs, deliver_required, finish_required and resolve_pin. Encode check rows and unknown conclusions.
+pub(crate) fn evaluate_checks<'a>(
     value: &Value,
     result: &mut Snapshot,
     head: &str,
     policy: CheckPolicy<'_>,
     repo: &str,
-    fetch: &mut impl FnMut(Query) -> Result<Value, String>,
+    fetch: &'a mut impl FnMut(Query) -> Result<Value, String>,
 ) -> Result<(), String> {
     let CheckPolicy {
         required,
@@ -755,34 +755,30 @@ pub(crate) fn evaluate_checks(
             });
         }
     }
-    for (&suite, (_, ids)) in &suites {
-        let observed_suites: Vec<_> = ids
-            .iter()
-            .map(|id| suites_by_check.get(id).copied())
-            .collect();
-        if !verified_snapshot::latest_members_belong(suite, &observed_suites) {
-            return Err("latest check missing from complete rollup".into());
-        }
-    }
-    let mut listing = None;
-    let mut events = Events::default();
-    let read_runs = |fetch: &mut _| {
-        if result.pr_head_oid != result.head
-            || (shared && !text_at(pr, "/potentialMergeCommit/oid").is_some_and(sha))
-        {
-            return Err("missing current merge revision".to_owned());
-        }
-        action_rows("workflow_runs", Query::Runs, fetch)
+    let revision = verified_snapshot::RunRevision {
+        pr_head: &result.pr_head_oid,
+        live: &result.head,
+        shared,
+        merge: text_at(pr, "/potentialMergeCommit/oid"),
     };
-    if !workflows.is_empty() {
-        let rows = read_runs(fetch)?;
-        events = action_events(pr, result, repo, shared, &workflows, &rows)?;
-        listing = Some(rows);
-    }
+    let read = |fetch: &'a mut _| {
+        let rows = action_rows("workflow_runs", Query::Runs, fetch);
+        (fetch, rows)
+    };
+    let (source, initial) = verified_snapshot::initial_runs(
+        &suites,
+        &suites_by_check,
+        &workflows,
+        &revision,
+        &mut *fetch,
+        read,
+        |keys, rows| action_events(pr, result, repo, shared, keys, rows),
+    );
+    let (events, listing) = initial?;
     let delivered = verified_snapshot::deliver_required(
         &events,
         &selected,
-        verified_snapshot::start_delivery(&mut *fetch),
+        verified_snapshot::start_delivery(source),
         |fetch, run, attempt| {
             let page = action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch);
             (fetch, page)
@@ -825,11 +821,9 @@ pub(crate) fn evaluate_checks(
         selection,
         result.run_pin,
         || args.run_id(),
+        &revision,
         delivered.source,
-        |fetch| {
-            let rows = read_runs(fetch);
-            (fetch, rows)
-        },
+        read,
         |row| row["workflow_id"].as_u64(),
         |workflows, rows| action_events(pr, result, repo, shared, workflows, rows),
     );

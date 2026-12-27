@@ -2796,6 +2796,137 @@ mod pr_event {
     }
 
     #[test]
+    fn a_later_optional_suite_cannot_borrow_or_lose_a_member() {
+        for (last, revision, expected) in [
+            (
+                Some(100),
+                MERGE,
+                "latest check missing from complete rollup",
+            ),
+            (
+                Some(102),
+                MERGE,
+                "latest check missing from complete rollup",
+            ),
+            (
+                Some(102),
+                "bad",
+                "latest check missing from complete rollup",
+            ),
+            (None, "bad", "missing current merge revision"),
+            (None, MERGE, ""),
+        ] {
+            let mut raw = observation(true);
+            raw["data"]["repository"]["pullRequest"]["potentialMergeCommit"]["oid"] =
+                json!(revision);
+            let nodes = raw
+                .pointer_mut(CONTEXT_NODES)
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            let mut other = nodes[0].clone();
+            other["databaseId"] = json!(101);
+            other["name"] = json!("other");
+            let suite = &mut other["checkSuite"];
+            suite["databaseId"] = json!(201);
+            suite["workflowRun"]["databaseId"] = json!(501);
+            suite["checkRuns"]["nodes"] = json!([{"databaseId":101}]);
+            if let Some(id) = last {
+                suite["checkRuns"]["nodes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"databaseId":id}));
+            }
+            nodes.push(other);
+            let host = Host::new(vec![api(raw), runs(vec![run(42, 500)])]);
+            let (exit, result) = host.status();
+            if expected.is_empty() {
+                assert_eq!((exit, host.calls().len()), (0, 2));
+                assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+            } else {
+                assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+                assert_eq!(result["error"], expected);
+                assert_eq!(
+                    (
+                        host.calls().len(),
+                        result["receipts"].as_array().unwrap().len()
+                    ),
+                    (1, 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn initial_and_delayed_listings_reject_stale_revisions_before_reading() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        for delayed in [true, false] {
+            for (head, merge) in [
+                (HEAD, Value::Null),
+                (HEAD, json!("bad")),
+                (OTHER, json!(MERGE)),
+            ] {
+                let mut raw = observation(true);
+                let repo = &mut raw["data"]["repository"];
+                if delayed {
+                    repo["object"]["statusCheckRollup"] = Value::Null;
+                }
+                repo["pullRequest"]["headRefOid"] = json!(head);
+                repo["pullRequest"]["potentialMergeCommit"]["oid"] = merge;
+                let host = Host::new(vec![api(raw), runs(vec![json!({"id":0})])]);
+                let (exit, result) = host.watch(&args, b"");
+                assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+                assert_eq!(
+                    result["error"], "missing current merge revision",
+                    "{delayed}/{head}"
+                );
+                assert_eq!(
+                    (
+                        host.calls().len(),
+                        result["receipts"].as_array().unwrap().len()
+                    ),
+                    (1, 1)
+                );
+                assert!(host.waits().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn revision_guard_is_lazy_and_a_valid_revision_preserves_the_listing_error() {
+        let mut raw = observation(true);
+        raw["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+        let mut unused = raw.clone();
+        unused["data"]["repository"]["pullRequest"]["potentialMergeCommit"] = Value::Null;
+        let host = Host::new(vec![api(unused)]);
+        let (exit, result) = host.status();
+        assert_eq!((exit, result["outcome"].as_str()), (3, Some("pending")));
+        assert_eq!(result["checks"], json!([{"name":NAME,"state":"MISSING"}]));
+        assert_eq!(
+            (
+                host.calls().len(),
+                result["receipts"].as_array().unwrap().len()
+            ),
+            (1, 1)
+        );
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        for value in [observation(true), raw] {
+            let host = Host::new(vec![api(value), runs(vec![json!({"id":0})])]);
+            let (exit, result) = host.watch(&args, b"");
+            assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], "invalid Actions ID");
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (2, 2)
+            );
+            assert!(host.waits().is_empty());
+        }
+    }
+
+    #[test]
     fn shared_pending_without_a_listing_looks_up_the_exact_run_before_scanning() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         let mut raw = observation(true);
