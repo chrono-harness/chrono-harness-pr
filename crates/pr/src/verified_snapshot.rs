@@ -4062,16 +4062,20 @@ pub(crate) fn required_run(events: &Events, id: u64, workflow: Option<u64>,
     }
 }
 
+pub open spec fn pin_result(events: &Events, id: u64) -> Result<(u64,u64), &'static str> {
+    if !events.runs@.contains_key(id) { Err("missing selected Actions run") }
+    else {
+        let e = events.runs@[id];
+        if e.target && events.latest@.contains_key(e.workflow)
+            && events.latest@[e.workflow] == e.sequence { Ok((e.workflow, e.attempt)) }
+        else { Err("selected Actions run does not belong to the current PR") }
+    }
+}
+
 /// Pin the exact attempt, even when the selected run is still pending.
 pub(crate) fn selected_run_pin(events: &Events, id: u64) -> (out: Result<(u64, u64), &'static str>)
     requires events.valid(),
-    ensures out == if !events.runs@.contains_key(id) { Err("missing selected Actions run") }
-        else {
-            let e = events.runs@[id];
-            if e.target && events.latest@.contains_key(e.workflow)
-                && events.latest@[e.workflow] == e.sequence { Ok((e.workflow, e.attempt)) }
-            else { Err("selected Actions run does not belong to the current PR") }
-        },
+    ensures out == pin_result(events, id),
 {
     let (event, last) = match indexed_run(events, id) {
         None => return Err("missing selected Actions run"),
@@ -4484,6 +4488,12 @@ pub struct RequiredRow<'a> {
     pub check: Option<u64>,
 }
 
+pub struct Selection<R> {
+    pub select: bool,
+    pub events: Events,
+    pub listing: Option<BTreeMap<u64,R>>,
+}
+
 pub struct Delivery<'a, S, R> {
     pub source: S,
     pub cache: super::AttemptCache<R>,
@@ -4493,7 +4503,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {
@@ -4946,6 +4956,231 @@ pub(crate) fn required_rollup<'a, R, F: Fn(&String, &'a str) -> R>(
     let folded = fold_required_checks(&states);
     let outcome = snapshot_mergeability(state, mergeable, folded);
     (any_empty, Ok(snapshot_outcome_label(outcome)))
+}
+
+/// Queue deferral considers every indexed run, including runs from
+/// other workflows that did not supply a required check.
+fn has_foreign(events: &Events) -> (found: bool)
+    requires events.valid(),
+    ensures found == exists|id:u64| events.runs@.contains_key(id) && !events.runs@[id].target,
+{
+    let mut iter = events.runs.iter();
+    loop
+        invariant
+            forall|id:u64| events.runs@.contains_key(id) && !events.runs@[id].target ==>
+                iter.remaining().contains((&id, &events.runs@[id])),
+            forall|i:int| 0 <= i < iter.remaining().len() ==> {
+                let row = #[trigger] iter.remaining()[i];
+                events.runs@.contains_key(*row.0) && events.runs@[*row.0] == *row.1
+            },
+        decreases iter.remaining().len(),
+    {
+        let ghost rows = iter.remaining();
+        match iter.next() {
+            None => { assert(iter.remaining().len() == 0); return false; },
+            Some((_id, event)) => if !event.target {
+                assert(events.runs@.contains_key(*_id) && !events.runs@[*_id].target);
+                return true;
+            },
+        }
+        proof {
+            assert forall|id:u64| #[trigger] events.runs@.contains_key(id) && !events.runs@[id].target
+                implies iter.remaining().contains((&id, &events.runs@[id])) by {
+                let item = (&id, &events.runs@[id]);
+                let i = rows.index_of(item);
+                assert(0 < i && iter.remaining()[i-1] == item);
+            }
+        }
+    }
+}
+
+/// Finish the required report before consulting the optional wake-up run.
+/// Keep its index and listing together across the snapshot borrow boundary.
+pub(crate) fn finish_required<'a, R, T, F: Fn(&String, &'a str) -> T>(
+    names: &[String], jobs: &BTreeMap<(usize,u64),bool>, checks: &mut RequiredChecks<'a>,
+    legacy: bool, state: &str, mergeable: &str, rows: &mut Vec<T>, project: F,
+    empty: &mut bool, outcome: &mut &'static str, defer: &mut bool,
+    shared: bool, requested: bool, events: Events, listing: Option<BTreeMap<u64,R>>,
+) -> (out: Result<Selection<R>, &'a str>)
+    requires old(checks).valid(), btree_map_inv(jobs), events.valid(),
+        forall|name: &String, raw: &'a str| project.requires((name, raw)),
+    ensures
+        final(checks).valid(), final(checks).observed == old(checks).observed,
+        final(checks).empty == old(checks).empty,
+        forall|i:usize| #[trigger] final(checks).unresolved@.contains(i) ==
+            (old(checks).unresolved@.contains(i)
+                || exists|w:u64| jobs@.contains_key((i,w)) && !jobs@[(i,w)]),
+        *final(empty) == !old(checks).empty@.is_empty(),
+        ordered_rows(names@, final(checks), legacy, old(rows)@, final(rows)@, project),
+        match out {
+            Err(raw) => {
+                let i = final(rows)@.len() - old(rows)@.len();
+                &&& i < names.len() && raw == final(checks).raw(i as usize, legacy)
+                &&& check_class_spec(raw@) == CheckClass::Unknown
+                &&& *final(outcome) == *old(outcome) && *final(defer) == *old(defer)
+            },
+            Ok(s) => {
+                let pending = (*final(outcome))@ == "pending"@;
+                let foreign = exists|id:u64| events.runs@.contains_key(id) && !events.runs@[id].target;
+                &&& final(rows)@.len() == old(rows)@.len() + names.len()
+                &&& (*final(outcome))@ == final(checks).verdict(names@.len(), legacy, state@, mergeable@)
+                &&& *final(defer) == (pending &&
+                    (shared || foreign || !final(checks).unresolved@.is_empty()))
+                &&& s.select == (pending && requested && (shared || listing.is_some()))
+                &&& s.events == events && s.listing == listing
+            },
+        },
+{
+    missing_workflows(jobs, &mut checks.unresolved);
+    let (any_empty, report) = required_rollup(names, checks, legacy, state, mergeable, rows, project);
+    *empty = any_empty;
+    *outcome = match report { Err(raw) => return Err(raw), Ok(label) => label };
+    let (hold, select) = pending_actions(*outcome, shared, has_foreign(&events),
+        !checks.unresolved.is_empty(), listing.is_some(), requested);
+    *defer = hold;
+    Ok(Selection { select, events, listing })
+}
+
+type Pin = Option<(u64,u64)>;
+type PinResult = Result<Pin, String>;
+
+pub open spec fn pinned(events: &Events, id: u64, result: PinResult) -> bool {
+    match pin_result(events, id) {
+        Ok(pair) => result == Ok::<Pin,String>(Some(pair)),
+        Err(reason) => result matches Err(e) && e@ == reason@,
+    }
+}
+
+/// Look up the selected ID before examining the other rows. In particular
+/// a present zero goes through the normal workflow scan, not the missing-field path.
+#[verifier::prophetic]
+pub open spec fn pin_from_rows<R, W, A>(
+    rows: &BTreeMap<u64,R>, id: u64, workflow: W, scan: A, result: PinResult,
+) -> bool
+    where W: FnOnce(&R) -> Option<u64>,
+          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+{
+    if !rows@.contains_key(id) {
+        result matches Err(e) && e@ == "missing selected Actions workflow"@
+    } else { exists|w:Option<u64>| #[trigger] workflow.ensures((&rows@[id],),w) && match w {
+        None => result matches Err(e) && e@ == "missing selected Actions workflow"@,
+        Some(key) => exists|keys:BTreeSet<u64>, index:Result<Events,String>|
+            btree_set_inv(&keys) && keys@ == Set::<u64>::empty().insert(key)
+            && #[trigger] scan.ensures((&keys,rows),index)
+            && match index {
+                Err(e) => result == Err::<Pin,String>(e),
+                Ok(events) => pinned(&events, id, result),
+            },
+    }}
+}
+
+fn checked_pin(events: &Events, id: u64) -> (result: PinResult)
+    requires events.valid(),
+    ensures pinned(events, id, result),
+{
+    match selected_run_pin(events, id) {
+        Ok(pair) => Ok(Some(pair)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn listed_pin<R, W, A>(rows: &BTreeMap<u64,R>, id: u64, workflow: W, scan: A)
+    -> (result: PinResult)
+    where W: FnOnce(&R) -> Option<u64>,
+          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+    requires btree_map_inv(rows), forall|row:&R| workflow.requires((row,)),
+        forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>|
+            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((keys,data)),
+        forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>, events:Events|
+            scan.ensures((keys,data),Ok(events)) ==> events.valid(),
+    ensures pin_from_rows(rows, id, workflow, scan, result),
+{
+    let w = match rows.get(&id) { Some(row) => workflow(row), None => None };
+    assert(rows@.contains_key(id) ==> workflow.ensures((&rows@[id],),w));
+    let key = match w {
+        None => return Err("missing selected Actions workflow".to_string()),
+        Some(key) => key,
+    };
+    let mut keys = BTreeSet::new();
+    keys.insert(key);
+    let index = scan(&keys, rows);
+    let result = match index {
+        Err(e) => Err(e),
+        Ok(events) => checked_pin(&events, id),
+    };
+    assert(scan.ensures((&keys, rows),index));
+    assert(keys@ == Set::<u64>::empty().insert(key));
+    result
+}
+
+#[verifier::prophetic]
+pub open spec fn pin_lookup<R,S,L,W,A>(
+    s: &Selection<R>, id: u64, source: S, read: L, workflow: W, scan: A, out: (S, PinResult),
+) -> bool
+    where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+          W: FnOnce(&R) -> Option<u64>,
+          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+{
+    if s.events.runs@.contains_key(id) {
+        out.0 == source && pinned(&s.events, id, out.1)
+    } else { match s.listing {
+        Some(rows) => out.0 == source && pin_from_rows(&rows, id, workflow, scan, out.1),
+        None => exists|page: Result<BTreeMap<u64,R>,String>|
+            #[trigger] read.ensures((source,),(out.0,page)) && match page {
+                Err(e) => out.1 == Err::<Pin,String>(e),
+                Ok(rows) => pin_from_rows(&rows, id, workflow, scan, out.1),
+            },
+    }}
+}
+
+/// A hit is authoritative even when it rejects a foreign or stale run.
+/// Consume the reader only on a double miss. No selection preserves the pin.
+pub(crate) fn resolve_pin<R,S,I,L,W,A>(
+    s: Selection<R>, prior: Pin, get_id: I, source: S, read: L, workflow: W, scan: A,
+) -> (out: (S, PinResult))
+    where I: FnOnce() -> Result<u64,String>,
+          L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+          W: FnOnce(&R) -> Option<u64>,
+          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+    requires s.events.valid(), s.listing matches Some(m) ==> btree_map_inv(&m),
+        s.select ==> get_id.requires(()),
+        forall|id:u64| s.select && s.listing.is_none() && get_id.ensures((),Ok(id))
+            && !s.events.runs@.contains_key(id) ==> read.requires((source,)),
+        forall|next:S, m:BTreeMap<u64,R>| read.ensures((source,),(next,Ok(m))) ==> btree_map_inv(&m),
+        forall|row:&R| workflow.requires((row,)),
+        forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>|
+            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((keys,data)),
+        forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>, events:Events|
+            scan.ensures((keys,data),Ok(events)) ==> events.valid(),
+    ensures if !s.select { out == (source, Ok::<Pin,String>(prior)) }
+        else { exists|request:Result<u64,String>| #[trigger] get_id.ensures((),request)
+            && match request {
+                Err(e) => out == (source, Err::<Pin,String>(e)),
+                Ok(id) => pin_lookup(&s, id, source, read, workflow, scan, out),
+            }
+        },
+{
+    if !s.select { return (source, Ok(prior)); }
+    let id = match get_id() {
+        Err(e) => return (source, Err(e)),
+        Ok(id) => id,
+    };
+    if s.events.runs.contains_key(&id) {
+        return (source, checked_pin(&s.events, id));
+    }
+    let (next, rows) = match s.listing {
+        Some(rows) => (source, rows),
+        None => match read(source) {
+            (next, Err(e)) => return (next, Err(e)),
+            (next, Ok(rows)) => (next, rows),
+        },
+    };
+    assert(get_id.ensures((), Ok(id)));
+    assert(s.listing.is_none() ==> read.ensures((source,),(next,Ok(rows))));
+    let result = listed_pin(&rows, id, workflow, scan);
+    assert(pin_from_rows(&rows, id, workflow, scan, result));
+    assert(pin_lookup(&s, id, source, read, workflow, scan, (next, result)));
+    (next, result)
 }
 
 pub fn wait_for_pr(outcome: &str) -> (wait: bool)

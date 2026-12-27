@@ -3303,6 +3303,124 @@ fn an_empty_suite_records_only_a_gap_and_a_status_has_no_workflow() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn missing_workflow_precedes_rollup_and_holds_an_unshared_snapshot() {
+    use std::collections::BTreeMap;
+    let mut names = Vec::new();
+    names.push("audit".to_string());
+    let mut jobs = BTreeMap::new();
+    jobs.insert((0usize,7u64), true);
+    jobs.insert((0usize,8u64), false);
+    let (mut checks, _, _) = policy::start_required();
+    checks.observed.insert(0, "SUCCESS");
+    let (events, _) = policy::start_actions();
+    let mut rows = Vec::new();
+    let mut empty = true;
+    let mut outcome = "passed";
+    let mut hold = false;
+    let decision = policy::finish_required(&names, &jobs, &mut checks, false, "OPEN", "MERGEABLE",
+        &mut rows, |_:&String, raw:&str| -> (s:String) ensures s@ == raw@ { raw.to_string() },
+        &mut empty, &mut outcome, &mut hold, false, true, events, None::<BTreeMap<u64,u64>>);
+    assert(jobs@.contains_key((0usize,8u64)) && !jobs@[(0usize,8u64)]);
+    assert(exists|w:u64| jobs@.contains_key((0usize,w)) && !jobs@[(0usize,w)]);
+    assert(checks.unresolved@.contains(0usize));
+    assert(checks.raw(0, false)@ == "MISSING"@);
+    assert(checks.class(0, false) == policy::CheckClass::Pending);
+    assert(exists|j:int| 0 <= j < 1 && #[trigger] checks.class(j as usize, false) == policy::CheckClass::Pending) by {
+        let j:int = 0;
+        assert(checks.class(j as usize, false) == policy::CheckClass::Pending);
+    }
+    assert(checks.has(1, false, policy::CheckClass::Pending));
+    assert(!empty && hold && outcome@ == "pending"@);
+    assert(rows@.len() == 1 && rows@[0]@ == "MISSING"@);
+    assert(decision matches Ok(s) && !s.select && s.listing.is_none());
+}
+
+#[cfg(verus_keep_ghost)]
+fn first_unknown_keeps_the_old_outcome_and_deferral() {
+    use std::collections::BTreeMap;
+    let mut names = Vec::new();
+    names.push("first".to_string());
+    names.push("second".to_string());
+    let (mut checks, _, _) = policy::start_required();
+    checks.observed.insert(0, "BAD");
+    checks.observed.insert(1, "LATER");
+    let (events, _) = policy::start_actions();
+    let mut rows = Vec::new();
+    let mut empty = true;
+    let mut outcome = "initial";
+    let mut hold = true;
+    let decision = policy::finish_required(&names, &BTreeMap::new(), &mut checks, false,
+        "OPEN", "MERGEABLE", &mut rows,
+        |_:&String, raw:&str| -> (s:String) ensures s@ == raw@ { raw.to_string() },
+        &mut empty, &mut outcome, &mut hold, true, true, events, None::<BTreeMap<u64,u64>>);
+    assert(checks.raw(0, false)@ == "BAD"@);
+    assert(policy::check_class_spec("BAD"@) == policy::CheckClass::Unknown);
+    proof {
+        if rows@.len() > 0 { assert(rows@[0]@ == "BAD"@); assert(false); }
+    }
+    assert(rows@.len() == 0);
+    assert(decision matches Err(e) && e@ == "BAD"@);
+    assert(!empty && outcome@ == "initial"@ && hold);
+}
+
+#[cfg(verus_keep_ghost)]
+fn selecting_an_indexed_foreign_run_cannot_fall_back_to_a_second_listing() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let (mut events, mut seen) = policy::start_actions();
+    let number = || -> (n:Result<u64,&'static str>) ensures n == Ok(53u64), { Ok(53) };
+    let ids = || -> (r:Result<(u64,u64),&'static str>) ensures r == Ok((557u64,2u64)),
+        { Ok((557,2)) };
+    let inserted = policy::record_action(&mut events, &mut seen, 857, 8, false, Ok("passed"), number, ids);
+    assert(inserted.is_ok());
+    let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
+    let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == 1, r.1.is_err(), { (1, Err("late read".to_string())) };
+    let scan = |_:&BTreeSet<u64>, _:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        ensures r.is_err(), { Err("late scan".to_string()) };
+    let selection = policy::Selection { select:true, events, listing:None };
+    let (reads, result) = policy::resolve_pin(selection, None, choose, 0u8, read, |w:&u64| Some(*w), scan);
+    assert(reads == 0);
+    assert(result matches Err(e) && e@ == "selected Actions run does not belong to the current PR"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn absent_and_zero_workflows_fail_at_different_stages() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
+    let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == 1, r.1 matches Err(e) && e@ == "read"@, { (1, Err("read".to_string())) };
+    let workflow = |w:&u64| -> (r:Option<u64>) ensures r == Some(*w), { Some(*w) };
+    let scan = |keys:&BTreeSet<u64>, rows:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        requires vstd::std_specs::btree::btree_set_inv(keys), vstd::std_specs::btree::btree_map_inv(rows),
+        ensures r matches Err(e) && e@ == (if keys@.len() == 1 && keys@.contains(0u64)
+            && rows@.contains_key(500u64) && rows@[500u64] == 7 { "zero"@ } else { "wrong scan"@ }),
+    {
+        if keys.len() == 1 && keys.contains(&0) && rows.get(&500) == Some(&7) {
+            Err("zero".to_string())
+        } else {
+            Err("wrong scan".to_string())
+        }
+    };
+    let (events, _) = policy::start_actions();
+    let choice = policy::Selection { select:true, events, listing:None };
+    let (reads, failed) = policy::resolve_pin(choice, None, choose, 0u8, read, workflow, scan);
+    assert(reads == 1 && (failed matches Err(e) && e@ == "read"@));
+    let (events, _) = policy::start_actions();
+    let mut rows = BTreeMap::new();
+    rows.insert(500,7);
+    let missing = policy::Selection { select:true, events, listing:Some(rows) };
+    let (reads, absent) = policy::resolve_pin(missing, None, choose, 0u8, read, workflow, scan);
+    assert(reads == 0 && (absent matches Err(e) && e@ == "missing selected Actions workflow"@));
+    let (events, _) = policy::start_actions();
+    let mut rows = BTreeMap::new();
+    rows.insert(500,7);
+    rows.insert(857,0);
+    let zero = policy::Selection { select:true, events, listing:Some(rows) };
+    let (reads, present) = policy::resolve_pin(zero, None, choose, 0u8, read, workflow, scan);
+    assert(reads == 0 && (present matches Err(e) && e@ == "zero"@));
+}
+
+#[cfg(verus_keep_ghost)]
 fn required_rows_preserve_order_and_failure_after_a_gap() {
     use policy::{RequiredChecks, required_rollup};
     let mut names = Vec::new();

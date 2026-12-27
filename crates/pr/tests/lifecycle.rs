@@ -2796,6 +2796,44 @@ mod pr_event {
     }
 
     #[test]
+    fn shared_pending_without_a_listing_looks_up_the_exact_run_before_scanning() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let mut raw = observation(true);
+        raw["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+        let mut earlier = run(42, 500);
+        earlier["status"] = json!("invalid");
+        for (selected, expected) in [
+            (
+                json!({"id":858,"workflow_id":7}),
+                "missing selected Actions workflow",
+            ),
+            (json!({"id":857}), "missing selected Actions workflow"),
+            (json!({"id":857,"workflow_id":0}), "invalid Actions run ID"),
+            (
+                json!({"id":857,"workflow_id":7}),
+                "unknown or inconsistent workflow status",
+            ),
+        ] {
+            let host = Host::new(vec![
+                api(raw.clone()),
+                runs(vec![selected, earlier.clone()]),
+            ]);
+            let (exit, result) = host.watch(&args, b"");
+            assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["error"], expected);
+            let calls = host.calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[1]["args"][1],
+                format!(
+                    "repos/example/host/actions/runs?head_sha={HEAD}&event=pull_request&per_page=100&page=1"
+                )
+            );
+            assert!(host.waits().is_empty());
+        }
+    }
+
+    #[test]
     fn terminal_required_result_ignores_unrelated_selected_workflow() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         for (conclusion, exit) in [("SUCCESS", 0), ("FAILURE", 1), ("CANCELLED", 1)] {
@@ -2848,7 +2886,20 @@ mod pr_event {
         extra["workflow_id"] = json!(8);
         extra["run_number"] = json!(53);
         extra["run_attempt"] = json!(2);
-        for (workflow, attempt) in [(8, 1), (7, 2), (8, 2)] {
+        for (listed, workflow, attempt) in [
+            (true, 8, 1),
+            (true, 7, 2),
+            (true, 8, 2),
+            (false, 8, 1),
+            (false, 8, 2),
+        ] {
+            let mut raw = observation(true);
+            let other = if listed {
+                run(43, 500)
+            } else {
+                raw["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+                json!({"id":500,"workflow_id":7})
+            };
             let mut view = push_run();
             view["workflowDatabaseId"] = json!(workflow);
             view["event"] = json!("pull_request");
@@ -2858,8 +2909,8 @@ mod pr_event {
             view["conclusion"] = json!("success");
             view["attempt"] = json!(attempt);
             let host = Host::new(vec![
-                api(observation(true)),
-                runs(vec![extra.clone(), run(43, 500)]),
+                api(raw),
+                runs(vec![extra.clone(), other]),
                 run_view(&view),
                 api(observation(true)),
                 runs(vec![run(42, 500)]),
