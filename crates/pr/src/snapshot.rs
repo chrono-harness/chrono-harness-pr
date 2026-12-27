@@ -226,52 +226,23 @@ pub(crate) fn pull_request(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a314b36dfa6397eefe6a0c19297431679728f4be05f55f7ec3bbd7e116a4f0e8 Decode a single JSON workflow path, ref syntax and SHA for the ordered reference scan.
+// verus-boundary 58bc6e20764c525b34a6917e748c7e51278ea375e3280e9b11a5af914328d267 Bind JSON text, Rust path splits, repository and branch checks, and UTF-8 suffix slices to decode_workflow.
 fn workflow_reference(item: &Value) -> Result<verified_snapshot::WorkflowRef<'_>, String> {
-    use verified_snapshot::WorkflowRef;
-    let invalid = "invalid Actions workflow reference";
-    let oid = field(item, "/sha")?;
-    let (owner_repo, workflow) = field(item, "/path")?
-        .split_once("/.github/workflows/")
-        .ok_or(invalid)?;
-    let (file, version) = workflow.split_once('@').ok_or(invalid)?;
-    if !crate::valid_repository(owner_repo)
-        || file.contains('/')
-        || !(file.ends_with(".yml") || file.ends_with(".yaml"))
-    {
-        return Err(invalid.into());
-    }
-    let raw = item
-        .get("ref")
-        .map(|value| value.as_str().ok_or(invalid))
-        .transpose()?;
-    let Some(reference) = raw.and_then(|s| s.strip_prefix("refs/pull/")) else {
-        let named = raw
-            .map(|s| {
-                s.strip_prefix("refs/tags/")
-                    .or_else(|| s.strip_prefix("refs/heads/"))
-                    .filter(|name| crate::branch(name))
-                    .map(|name| (s, name))
-                    .ok_or(invalid)
+    verified_snapshot::decode_workflow(
+        |key| item.get(key).map(Value::as_str),
+        |path, directory, separator| {
+            let (owner, workflow) = path.split_once(directory)?;
+            let (file, version) = workflow.split_once(separator)?;
+            Some(verified_snapshot::WorkflowPath {
+                owner,
+                file,
+                version,
+                valid_owner: crate::valid_repository(owner),
             })
-            .transpose()?;
-        return Ok(WorkflowRef::Dependency {
-            oid,
-            version,
-            named,
-        });
-    };
-    let number = reference
-        .strip_suffix("/merge")
-        .and_then(|s| verified_snapshot::parse_pr_number(s.as_bytes(), 0))
-        .ok_or("invalid Actions merge reference")?;
-    Ok(WorkflowRef::Merge {
-        number,
-        oid,
-        owner: owner_repo,
-        version,
-        canonical: reference == format!("{number}/merge"),
-    })
+        },
+        |raw, start| raw.get(start..).map(|name| (name, crate::branch(name))),
+    )
+    .map_err(String::from)
 }
 
 #[cfg(not(verus_keep_ghost))]
