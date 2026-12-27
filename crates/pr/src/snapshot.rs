@@ -1,5 +1,5 @@
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_snapshot::{self, Events};
+use crate::verified_snapshot::{self, Events, RunSource};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -293,19 +293,8 @@ fn action_rows(
     )
 }
 
-/// The Actions readers only borrow identity fields. They cannot change the
-/// selected run while the rollup is being evaluated.
 #[cfg(not(verus_keep_ghost))]
-struct RunSource<'a> {
-    number: u64,
-    head: &'a str,
-    branch: &'a str,
-    head_repository: &'a str,
-    merged: bool,
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 17714952909d5cc9318c6e9210aefbbb927431102d2dcd538dc64cc2be989a28 Supply the reference list, merge revision and lazy association and time projections to resolve_run_target.
+// verus-boundary afaa599244a6fedb8067dec82055220a7f2d0e7fee547fc6b616d8f99a053717 Project GitHub JSON for run_head_matches, read_run_source and resolve_run_target. Supply the first link, count, explicit null and lazy time fields to source_fallback.
 fn run_target(
     pr: &Value,
     origin: &RunSource<'_>,
@@ -313,10 +302,19 @@ fn run_target(
     shared: bool,
     run: &Value,
 ) -> Result<bool, String> {
-    let repo_head = run["repository"]["full_name"] == repo && run["head_sha"] == origin.head;
-    let source = field(run, "/head_repository/full_name")? == origin.head_repository
-        && field(run, "/head_branch")? == origin.branch;
-    let event = field(run, "/event")?;
+    let repo_head = verified_snapshot::run_head_matches(
+        text_at(run, "/repository/full_name"),
+        repo,
+        origin.head,
+        || text_at(run, "/head_sha"),
+    );
+    let (source, event) = verified_snapshot::read_run_source(
+        text_at(run, "/head_repository/full_name"),
+        origin.head_repository,
+        origin.branch,
+        || text_at(run, "/head_branch"),
+        || text_at(run, "/event"),
+    )?;
     verified_snapshot::resolve_run_target(
         run["referenced_workflows"].as_array().map(Vec::as_slice),
         workflow_reference,
@@ -327,43 +325,30 @@ fn run_target(
         source,
         event,
         || {
-            let links = run["pull_requests"]
-                .as_array()
-                .ok_or("missing Actions associations")?;
-            let first = links.first().unwrap_or(&Value::Null);
-            let link = verified_snapshot::source_link(
-                links.len(),
+            let links = run["pull_requests"].as_array().map(|rows| {
+                let first = rows.first().unwrap_or(&Value::Null);
                 (
-                    first["number"].as_u64(),
-                    first["head"]["ref"].as_str(),
-                    first["head"]["sha"].as_str(),
-                    first["base"]["ref"].as_str(),
-                ),
-                (
-                    origin.number,
-                    origin.branch,
-                    origin.head,
-                    field(pr, "/baseRefName")?,
-                ),
-            );
-            let unique = verified_snapshot::source_association(
+                    rows.len(),
+                    (
+                        first["number"].as_u64(),
+                        first["head"]["ref"].as_str(),
+                        first["head"]["sha"].as_str(),
+                        first["base"]["ref"].as_str(),
+                    ),
+                )
+            });
+            Ok(verified_snapshot::source_fallback(
+                origin,
+                repo,
                 shared,
-                link,
-                origin.head_repository != repo,
-                origin.merged,
                 pr.get("potentialMergeCommit").is_some_and(Value::is_null),
-            );
-            let opened = field(pr, "/createdAt")?;
-            let created = field(run, "/created_at")?;
-            let utc = |time: &str| {
-                time.len() == 20 && crate::offline_contract::timestamp_shape(time.as_bytes())
-            };
-            Ok(verified_snapshot::source_event(
                 repo_head,
-                event == "pull_request",
                 source,
-                unique,
-                utc(opened) && utc(created) && created >= opened,
+                event,
+                links,
+                || text_at(pr, "/baseRefName"),
+                || text_at(pr, "/createdAt"),
+                || text_at(run, "/created_at"),
             )?)
         },
     )

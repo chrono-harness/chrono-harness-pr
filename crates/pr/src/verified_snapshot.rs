@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[cfg(not(verus_keep_ghost))]
+use crate::offline_contract;
+#[cfg(verus_keep_ghost)]
+use client::offline_contract;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -5328,10 +5332,177 @@ pub(crate) fn resolve_run_target<'a,'p,T:'a,R,M,F>(
     }
 }
 
+/// Missing repository or head means a mismatch. Neither is a field error.
+pub(crate) fn run_head_matches<'a,H:FnOnce()->Option<&'a str>>(
+    repository:Option<&str>, repo:&str, head:&str, read_head:H,
+) -> (ok:bool)
+    requires (repository matches Some(r) && r@ == repo@) ==> read_head.requires(()),
+    ensures if repository matches Some(r) && r@ == repo@ {
+        exists|sha:Option<&'a str>| #[trigger] read_head.ensures((),sha)
+            && ok == (sha.is_some() && sha.unwrap()@ == head@)
+    } else { !ok },
+{
+    let Some(actual) = repository else { return false; };
+    if actual != repo { return false; }
+    let observed = read_head();
+    assert(read_head.ensures((),observed));
+    match observed { Some(sha) => sha == head, None => false }
+}
+
+#[verifier::prophetic]
+pub open spec fn run_event<'a,E:FnOnce()->Option<&'a str>>(
+    read:E, source:bool, out:Result<(bool,&'a str),&'static str>,
+) -> bool {
+    exists|event:Option<&'a str>| #[trigger] read.ensures((),event) &&
+        out == match event {
+            None => Err("invalid remote field /event"),
+            Some(name) => Ok((source,name)),
+        }
+}
+
+/// Only the matching repository needs a branch. Both paths still require the event.
+pub(crate) fn read_run_source<'a,B,E>(
+    repository:Option<&str>, expected:&str, branch:&str, read_branch:B, read_event:E,
+) -> (out:Result<(bool,&'a str),&'static str>)
+    where B:FnOnce()->Option<&'a str>, E:FnOnce()->Option<&'a str>,
+    requires
+        (repository matches Some(r) && r@ == expected@) ==> read_branch.requires(()),
+        (repository matches Some(r) && (r@ != expected@ ||
+            exists|b:&'a str| #[trigger] read_branch.ensures((),Some(b)))) ==> read_event.requires(()),
+    ensures match repository {
+        None => out == Err::<(bool,&str),&str>("invalid remote field /head_repository/full_name"),
+        Some(repo) => if repo@ != expected@ { run_event(read_event,false,out) }
+            else { exists|b:Option<&'a str>| #[trigger] read_branch.ensures((),b) && match b {
+                None => out == Err::<(bool,&str),&str>("invalid remote field /head_branch"),
+                Some(name) => run_event(read_event,name@ == branch@,out),
+            }},
+    },
+{
+    let Some(repo) = repository else { return Err("invalid remote field /head_repository/full_name"); };
+    let source = if repo == expected {
+        let b = read_branch();
+        assert(read_branch.ensures((),b));
+        let Some(name) = b else { return Err("invalid remote field /head_branch"); };
+        name == branch
+    } else { false };
+    let event = read_event();
+    assert(read_event.ensures((),event));
+    match event {
+        Some(name) => Ok((source,name)),
+        None => Err("invalid remote field /event"),
+    }
+}
+
+pub open spec fn action_second(t: Seq<u8>) -> bool {
+    t.len() == 20 && forall|i:int| 0 <= i < 20 ==> offline_contract::timestamp_byte(i,20,#[trigger] t[i])
+}
+
+/// Compare the first differing byte of two whole UTC seconds. Equality is admitted.
+pub open spec fn not_before(opened: Seq<u8>, created: Seq<u8>) -> bool {
+    action_second(opened) && action_second(created) &&
+        forall|i:int| 0 <= i < 20 && (forall|j:int| 0 <= j < i ==> opened[j] == created[j])
+            ==> opened[i] <= created[i]
+}
+
+pub(crate) fn since_open(opened:&[u8], created:&[u8]) -> (ok:bool)
+    ensures ok == not_before(opened@,created@),
+{
+    if opened.len() != 20 || !offline_contract::timestamp_shape(opened)
+        || created.len() != 20 || !offline_contract::timestamp_shape(created) { return false; }
+    let mut i = 0;
+    while i < 20
+        invariant i <= 20, action_second(opened@), action_second(created@),
+            forall|j:int| 0 <= j < i ==> opened@[j] == created@[j],
+        decreases 20 - i,
+    {
+        if opened[i] != created[i] {
+            if opened[i] > created[i] {
+                assert(not_before(opened@,created@) ==> opened@[i as int] <= created@[i as int]);
+                return false;
+            }
+            assert forall|k:int| 0 <= k < 20 && (forall|j:int| 0 <= j < k ==> opened@[j] == created@[j])
+                implies opened@[k] <= created@[k] by {
+                if k > i { assert(opened@[i as int] == created@[i as int]); }
+            }
+            return true;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) type RunLink<'a> = (Option<u64>, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+/// The Actions readers borrow the identity of the PR currently being evaluated.
+pub(crate) struct RunSource<'a> {
+    pub number: u64,
+    pub head: &'a str,
+    pub branch: &'a str,
+    pub head_repository: &'a str,
+    pub merged: bool,
+}
+
+/// Only called when the complete reference list yielded no local merge evidence.
+/// A missing field precedes any verdict, even for a foreign or ambiguous run.
+pub(crate) fn source_fallback<'a,B,O,C>(
+    origin:&RunSource, repo:&str, shared:bool, no_merge:bool,
+    repo_head:bool, source:bool, event:&str, links:Option<(usize,RunLink)>,
+    read_base:B, read_opened:O, read_created:C,
+) -> (out:Result<bool,&'static str>)
+    where B:FnOnce()->Option<&'a str>, O:FnOnce()->Option<&'a str>, C:FnOnce()->Option<&'a str>,
+    requires
+        links.is_some() ==> read_base.requires(()),
+        links.is_some() && (exists|b:&'a str| #[trigger] read_base.ensures((),Some(b)))
+            ==> read_opened.requires(()),
+        links.is_some() && (exists|b:&'a str| #[trigger] read_base.ensures((),Some(b)))
+            && (exists|t:&'a str| #[trigger] read_opened.ensures((),Some(t)))
+            ==> read_created.requires(()),
+    ensures match links {
+        None => out == Err::<bool,&str>("missing Actions associations"),
+        Some((n,row)) => exists|b:Option<&'a str>| #[trigger] read_base.ensures((),b) && match b {
+            None => out == Err::<bool,&str>("invalid remote field /baseRefName"),
+            Some(base) => exists|o:Option<&'a str>| #[trigger] read_opened.ensures((),o) && match o {
+                None => out == Err::<bool,&str>("invalid remote field /createdAt"),
+                Some(opened) => exists|c:Option<&'a str>| #[trigger] read_created.ensures((),c) && match c {
+                    None => out == Err::<bool,&str>("invalid remote field /created_at"),
+                    Some(created) => out == if !repo_head || event@ != "pull_request"@ {
+                        Err("Actions run identity mismatch")
+                    } else if !source { Ok(false) }
+                    else if !shared && (if n == 0 {
+                        origin.head_repository@ != repo@ || (origin.merged && no_merge)
+                    } else {
+                        n == 1 && row.0 == Some(origin.number)
+                            && row.1.is_some() && row.1.unwrap()@ == origin.branch@
+                            && row.2.is_some() && row.2.unwrap()@ == origin.head@
+                            && row.3.is_some() && row.3.unwrap()@ == base@
+                    })
+                        && not_before(opened.spec_bytes(),created.spec_bytes()) { Ok(true) }
+                    else { Err("missing Actions merge evidence") },
+                },
+            },
+        },
+    },
+{
+    let Some((count,row)) = links else { return Err("missing Actions associations"); };
+    let b = read_base();
+    assert(read_base.ensures((),b));
+    let Some(base) = b else { return Err("invalid remote field /baseRefName"); };
+    let link = source_link(count,row,(origin.number,origin.branch,origin.head,base));
+    let unique = source_association(shared,link,origin.head_repository != repo,origin.merged,no_merge);
+    let o = read_opened();
+    assert(read_opened.ensures((),o));
+    let Some(opened) = o else { return Err("invalid remote field /createdAt"); };
+    let c = read_created();
+    assert(read_created.ensures((),c));
+    let Some(created) = c else { return Err("invalid remote field /created_at"); };
+    source_event(repo_head,event == "pull_request",source,unique,
+        since_open(opened.as_bytes(),created.as_bytes()))
+}
+
 /// No links permits a fork or merged-PR fallback. A malformed or ambiguous
 /// link must not be treated as absent.
 pub(crate) fn source_link(count: usize,
-    first: (Option<u64>, Option<&str>, Option<&str>, Option<&str>),
+    first: RunLink,
     expected: (u64, &str, &str, &str),
 ) -> (link: Option<bool>)
     ensures link == if count == 0 { None } else { Some(count == 1
