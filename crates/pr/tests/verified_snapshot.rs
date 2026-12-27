@@ -3304,6 +3304,180 @@ fn source_filtering_precedes_validation_and_only_pr_events_request_a_listing() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn bad_headers_stop_before_reading_and_a_failed_read_binds_nothing() {
+    use std::collections::BTreeMap;
+    use policy::{MemberPage,RunInput,evaluate_run};
+    let mut owners = BTreeMap::new();
+    let mut suites = BTreeMap::new();
+    let mut origins = BTreeMap::new();
+    let mut cache = BTreeMap::new();
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let id = |v:&u64| -> (r:Option<u64>) ensures r == Some(*v), { Some(*v) };
+    let read = |s:u8,n:u64,k:&str,origin:(&u64,&u64),first:&u64| -> (r:(u8,Result<Vec<u64>,String>))
+        requires s == 5, n == 200, k@ == "suite"@, *origin.0 == 9, *origin.1 == 11, *first == 21,
+        ensures r.0 == 6, r.1 matches Err(e) && e@ == "denied"@,
+        { (6,Err("denied".to_string())) };
+    let run = RunInput { check:Some(37), name:Some("gate"), status:Some("QUEUED"), conclusion:None,
+        explicit_null:false, commit:Some("stale"), suite:Some(200) };
+    let page = MemberPage { key:Some("suite"), origin:(&9u64,&11u64), first:&21u64, more:Some(true),
+        rows:None, count:Some(Some(2)), null_cursor:false };
+    let bad = MemberPage { key:Some("suite"), origin:(&9u64,&11u64), first:&21u64, more:Some(true),
+        rows:None, count:Some(Some(2)), null_cursor:false };
+    let (s,early) = evaluate_run(run,bad,"head",true,"OPEN",&mut owners,&mut suites,&mut origins,
+        &mut cache,5u8,read,equal,id);
+    assert(s == 5 && (early matches Err(e) && e@ == "pending check has a conclusion"@));
+    assert(origins@.is_empty() && cache@.is_empty());
+    let run = RunInput { check:Some(37), name:Some("gate"), status:Some("QUEUED"), conclusion:None,
+        explicit_null:true, commit:Some("head"), suite:Some(200) };
+    let (s,result) = evaluate_run(run,page,"head",true,"OPEN",&mut owners,&mut suites,&mut origins,
+        &mut cache,5u8,read,equal,id);
+    assert(s == 6 && (result matches Err(e) && e@ == "denied"@));
+    assert(owners@.is_empty() && suites@.is_empty() && cache@.is_empty());
+    assert(*origins@[200u64].1 == 11);
+}
+
+#[cfg(verus_keep_ghost)]
+fn cached_rows_decide_the_result_but_a_changed_first_page_stops_reuse() {
+    use std::collections::BTreeMap;
+    use policy::{MemberPage,RunInput,evaluate_run};
+    let mut owners = BTreeMap::new();
+    let mut suites = BTreeMap::new();
+    let mut origins = BTreeMap::new();
+    let mut cache = BTreeMap::new();
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let id = |v:&u64| -> (r:Option<u64>) ensures r == Some(*v), { Some(*v) };
+    let read = |_:u8,_:u64,_:&str,_:(&u64,&u64),_:&u64| -> (r:(u8,Result<Vec<u64>,String>))
+        ensures r.0 == 99, { (99,Err("unexpected read".to_string())) };
+    let mut rows = Vec::new();
+    rows.push(37u64);
+    cache.insert(200u64,(&21u64,rows));
+    let page = MemberPage { key:Some("suite"), origin:(&9u64,&11u64), first:&21u64, more:Some(true),
+        rows:None, count:Some(Some(1)), null_cursor:false };
+    let run = RunInput { check:Some(37), name:Some("gate"), status:Some("COMPLETED"), conclusion:Some("SUCCESS"),
+        explicit_null:false, commit:Some("head"), suite:Some(200) };
+    proof {
+        reveal_with_fuel(policy::member_scan, 3);
+        let rows = cache@[200u64].1@;
+        assert(rows[0] == 37);
+        assert forall|r:Result<Vec<u64>,String>| #[trigger] policy::members_from(rows,id,r) implies
+            r matches Ok(ids) && ids@ == seq![37u64] by {
+            match r {
+                Err(e) => {
+                    let reason = choose|reason:&'static str|
+                        #[trigger] policy::member_scan(rows,id,Set::empty(),Err(reason)) && e@ == reason@;
+                    assert(false);
+                },
+                Ok(ids) => {
+                    assert(ids@.to_set() == Set::<u64>::empty().insert(37u64));
+                    assert(ids@.to_set().contains(ids@[0]));
+                    assert(ids@ =~= seq![37u64]);
+                },
+            }
+        }
+    }
+    let (s,current) = evaluate_run(run,page,"head",true,"OPEN",&mut owners,&mut suites,&mut origins,
+        &mut cache,5u8,read,equal,id);
+    assert(s == 5);
+    assert(current == Ok(Some(("gate","SUCCESS",false))));
+    assert(owners@[37u64] == 200 && suites@[200u64].1@ == seq![37u64]);
+    let stale = MemberPage { key:Some("suite"), origin:(&9u64,&11u64), first:&22u64, more:Some(true),
+        rows:None, count:Some(Some(1)), null_cursor:false };
+    let next = RunInput { check:Some(38), name:Some("other"), status:Some("QUEUED"), conclusion:None,
+        explicit_null:true, commit:Some("head"), suite:Some(200) };
+    let (s,changed) = evaluate_run(next,stale,"head",true,"OPEN",&mut owners,&mut suites,&mut origins,
+        &mut cache,s,read,equal,id);
+    assert(s == 5 && !owners@.contains_key(38u64));
+    assert(changed matches Err(e) && e@ == "inconsistent first check suite page"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_malformed_total_precedes_row_errors_and_a_duplicate_precedes_a_bad_tail() {
+    use std::collections::BTreeMap;
+    use policy::{MemberPage,RunInput,evaluate_run};
+    let mut owners = BTreeMap::new();
+    let mut suites = BTreeMap::new();
+    let mut origins = BTreeMap::new();
+    let mut cache = BTreeMap::new();
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let id = |v:&u64| -> (r:Option<u64>) ensures r == Some(*v), { Some(*v) };
+    let read = |_:u8,_:u64,_:&str,_:(&u64,&u64),_:&u64| -> (r:(u8,Result<Vec<u64>,String>))
+        ensures r.0 == 99, { (99,Err("unexpected read".to_string())) };
+    let rows = [37u64,37u64,0u64];
+    let page = MemberPage { key:None, origin:(&9u64,&11u64), first:&21u64, more:Some(false),
+        rows:Some(&rows), count:Some(None), null_cursor:true };
+    let run = RunInput { check:Some(37), name:Some("gate"), status:Some("COMPLETED"), conclusion:Some("SUCCESS"),
+        explicit_null:false, commit:Some("head"), suite:Some(200) };
+    let (s,count) = evaluate_run(run,page,"head",true,"OPEN",&mut owners,&mut suites,&mut origins,
+        &mut cache,5u8,read,equal,id);
+    assert(s == 5 && (count matches Err(e) && e@ == "incomplete suite check page"@));
+    let next = MemberPage { key:None, origin:(&9u64,&11u64), first:&21u64, more:Some(false),
+        rows:Some(&rows), count:None, null_cursor:true };
+    let run = RunInput { check:Some(37), name:Some("gate"), status:Some("COMPLETED"), conclusion:Some("SUCCESS"),
+        explicit_null:false, commit:Some("head"), suite:Some(200) };
+    proof { reveal_with_fuel(policy::member_scan, 3); }
+    let (s,duplicate) = evaluate_run(run,next,"head",true,"OPEN",&mut owners,&mut suites,&mut origins,
+        &mut cache,s,read,equal,id);
+    assert(s == 5 && (duplicate matches Err(e) && e@ == "duplicate latest check ID"@));
+    assert(suites@.is_empty() && owners@.is_empty() && cache@.is_empty());
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_superseded_check_still_binds_its_suite_and_the_sorted_members_from_the_reader() {
+    use std::collections::BTreeMap;
+    use policy::{MemberPage,RunInput,evaluate_run};
+    let mut owners = BTreeMap::new();
+    let mut suites = BTreeMap::new();
+    let mut origins = BTreeMap::new();
+    let mut cache = BTreeMap::new();
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let id = |v:&u64| -> (r:Option<u64>) ensures r == Some(*v), { Some(*v) };
+    let read = |s:u8,n:u64,k:&str,origin:(&u64,&u64),first:&u64| -> (r:(u8,Result<Vec<u64>,String>))
+        requires s == 5, n == 200, k@ == "suite"@, *origin.0 == 9, *origin.1 == 11, *first == 21,
+        ensures r.0 == 6, r.1 matches Ok(rows) && rows@ == seq![39u64,38u64],
+        {
+            let mut rows = Vec::new();
+            rows.push(39u64);
+            rows.push(38u64);
+            assert(rows@ =~= seq![39u64,38u64]);
+            (6,Ok(rows))
+        };
+    let run = RunInput { check:Some(37), name:Some("gate"), status:Some("COMPLETED"), conclusion:Some("FAILURE"),
+        explicit_null:false, commit:Some("head"), suite:Some(200) };
+    let page = MemberPage { key:Some("suite"), origin:(&9u64,&11u64), first:&21u64, more:Some(true),
+        rows:None, count:Some(Some(2)), null_cursor:false };
+    proof {
+        reveal_with_fuel(policy::member_scan, 4);
+        let rows = seq![39u64,38u64];
+        assert forall|r:Result<Vec<u64>,String>| #[trigger] policy::members_from(rows,id,r) implies
+            r matches Ok(ids) && ids@ == seq![38u64,39u64] by {
+            match r {
+                Err(e) => {
+                    let reason = choose|reason:&'static str|
+                        #[trigger] policy::member_scan(rows,id,Set::empty(),Err(reason)) && e@ == reason@;
+                    assert(false);
+                },
+                Ok(ids) => {
+                    assert(ids@.to_set() == Set::<u64>::empty().insert(39u64).insert(38u64));
+                    assert(ids@.to_set().contains(ids@[0]) && ids@.to_set().contains(ids@[1]));
+                    assert(vstd::std_specs::btree::increasing_seq(ids@));
+                    use vstd::std_specs::cmp::OrdSpec;
+                    vstd::std_specs::btree::axiom_increasing_seq_meaning(ids@);
+                    assert(ids@.len() == 2);
+                    assert(<u64 as OrdSpec>::cmp_spec(&ids@[0],&ids@[1]) is Less);
+                    assert(ids@[0] < ids@[1]);
+                    assert(ids@ =~= seq![38u64,39u64]);
+                },
+            }
+        }
+    }
+    let (s,older) = evaluate_run(run,page,"head",true,"OPEN",&mut owners,&mut suites,&mut origins,
+        &mut cache,5u8,read,equal,id);
+    assert(s == 6 && older == Ok(None));
+    assert(*cache@[200u64].0 == 21 && cache@[200u64].1@ == seq![39u64,38u64]);
+    assert(owners@[37u64] == 200 && suites@[200u64].1@ == seq![38u64,39u64]);
+}
+
+#[cfg(verus_keep_ghost)]
 fn suite_identity_survives_changes_in_pagination() {
     proof { reveal_strlit("A"); reveal_strlit("B"); }
     let first = policy::suite_page_key(None, Some("A"), Some(true), None);

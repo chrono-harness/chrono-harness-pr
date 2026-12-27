@@ -238,14 +238,10 @@ pub(crate) fn context_page(
     }
 }
 
-/// Compare opaque node IDs within this snapshot, including a complete view
-/// of a previously paged suite. Some(None) is a prior view without an ID.
-/// Only two paged views must also agree on the first page before cache reuse.
-pub(crate) fn suite_page_key<'a>(
-    previous: Option<Option<&str>>, observed: Option<&'a str>,
-    more: Option<bool>, cached_first_matches: Option<bool>,
-) -> (result: Result<Option<&'a str>, &'static str>)
-    ensures result == if more == Some(true) && observed.is_none() {
+pub open spec fn page_key_result<'a>(
+    previous: Option<Option<&str>>, observed: Option<&'a str>, more: Option<bool>, cached_first_matches: Option<bool>,
+) -> Result<Option<&'a str>, &'static str> {
+    if more == Some(true) && observed.is_none() {
         Err("invalid remote field /id")
     } else if previous.is_some() && (previous.unwrap().is_some() != observed.is_some()
         || (observed.is_some() && previous.unwrap().is_some()
@@ -257,7 +253,17 @@ pub(crate) fn suite_page_key<'a>(
         Err("inconsistent first check suite page")
     } else {
         Ok(observed)
-    },
+    }
+}
+
+/// Compare opaque node IDs within this snapshot, including a complete view
+/// of a previously paged suite. Some(None) is a prior view without an ID.
+/// Only two paged views must also agree on the first page before cache reuse.
+pub(crate) fn suite_page_key<'a>(
+    previous: Option<Option<&str>>, observed: Option<&'a str>,
+    more: Option<bool>, cached_first_matches: Option<bool>,
+) -> (result: Result<Option<&'a str>, &'static str>)
+    ensures result == page_key_result(previous,observed,more,cached_first_matches),
 {
     let paged = more == Some(true);
     if paged && observed.is_none() { return Err("invalid remote field /id"); }
@@ -2986,18 +2992,24 @@ pub fn contains_check_id(ids: &[u64], id: u64) -> (present: bool)
     false
 }
 
+pub open spec fn latest_result(
+    ids: Seq<u64>, id: u64, protected: bool, state: &str, total: Option<u64>, null_cursor: bool,
+) -> Result<LatestCheck, &'static str> {
+    if ids.len() > 0 {
+        if exists|i: int| 0 <= i < ids.len() && (#[trigger] ids[i]) == id {
+            Ok(LatestCheck::Current)
+        } else { Ok(LatestCheck::Superseded) }
+    } else if !protected || state@ != "OPEN"@ { Err("empty latest check set") }
+    else if total != Some(0u64) || !null_cursor { Err("incomplete empty latest check page") }
+    else { Ok(LatestCheck::Unresolved) }
+}
+
 /// Called after page completeness and ID validation. Only a protected open PR
 /// can wait for a fully described empty suite.
 pub(crate) fn latest_check(
     ids: &[u64], id: u64, protected: bool, state: &str, total: Option<u64>, null_cursor: bool,
 ) -> (result: Result<LatestCheck, &'static str>)
-    ensures result == if ids@.len() > 0 {
-        if exists|i: int| 0 <= i < ids@.len() && (#[trigger] ids@[i]) == id {
-            Ok(LatestCheck::Current)
-        } else { Ok(LatestCheck::Superseded) }
-    } else if !protected || state@ != "OPEN"@ { Err("empty latest check set") }
-    else if total != Some(0u64) || !null_cursor { Err("incomplete empty latest check page") }
-    else { Ok(LatestCheck::Unresolved) },
+    ensures result == latest_result(ids@,id,protected,state,total,null_cursor),
 {
     if nonempty_latest_ids(ids) {
         if contains_check_id(ids, id) { Ok(LatestCheck::Current) }
@@ -3411,6 +3423,436 @@ pub(crate) fn bind_members<'a>(
         None => { suites.insert(suite,(key,ids)); },
     }
     Ok(())
+}
+
+impl<'a> RunInput<'a> {
+    pub open spec fn state(&self) -> Result<&'a str,&'static str> {
+        if self.status.is_none() { Err("invalid remote field /status") }
+        else if self.status.unwrap()@ == "COMPLETED"@ && self.conclusion.is_none() { Err("invalid remote field /conclusion") }
+        else if self.status.unwrap()@ == "COMPLETED"@ {
+            let c = self.conclusion.unwrap();
+            if check_class_spec(c@) == CheckClass::Passed
+                || (check_class_spec(c@) == CheckClass::Failed && c@ != "ERROR"@) { Ok(c) }
+            else { Err("invalid completed check conclusion") }
+        } else if check_class_spec(self.status.unwrap()@) == CheckClass::Pending
+            && self.status.unwrap()@ != "MISSING"@ && self.status.unwrap()@ != "EXPECTED"@ {
+            if self.explicit_null { Ok(self.status.unwrap()) } else { Err("pending check has a conclusion") }
+        } else { Err("unknown check status") }
+    }
+
+    pub open spec fn header(&self, owners: Map<u64,u64>, head: &str)
+        -> Result<(u64,&'a str,&'a str,u64),&'static str>
+    {
+        if positive(self.check).is_none() { Err("invalid check ID") }
+        else if owners.contains_key(self.check.unwrap()) { Err("duplicate check ID") }
+        else if self.name.is_none() { Err("invalid remote field /name") }
+        else if self.state().is_err() { Err(self.state().unwrap_err()) }
+        else if self.commit.is_none() { Err("invalid remote field /checkSuite/commit/oid") }
+        else if self.commit.unwrap()@ != head@ { Err("check suite commit mismatch") }
+        else if positive(self.suite).is_none() { Err("invalid check suite ID") }
+        else { Ok((self.check.unwrap(),self.name.unwrap(),self.state().unwrap(),self.suite.unwrap())) }
+    }
+
+    fn run_state(&self) -> (out: Result<&'a str,&'static str>)
+        ensures out == self.state(),
+    {
+        let status = match self.status {
+            Some(s) => s,
+            None => return Err("invalid remote field /status"),
+        };
+        match check_run_state(status, self.explicit_null) {
+            CheckRunState::Completed => {
+                let c = match self.conclusion {
+                    Some(c) => c,
+                    None => return Err("invalid remote field /conclusion"),
+                };
+                if !supported_run_conclusion(c) { return Err("invalid completed check conclusion"); }
+                Ok(c)
+            },
+            CheckRunState::Pending => Ok(status),
+            CheckRunState::PendingWithConclusion => Err("pending check has a conclusion"),
+            CheckRunState::Unknown => Err("unknown check status"),
+        }
+    }
+
+    fn validate(&self, owners: &BTreeMap<u64,u64>, head: &str)
+        -> (out: Result<(u64,&'a str,&'a str,u64),&'static str>)
+        requires btree_map_inv(owners),
+        ensures out == self.header(owners@,head),
+    {
+        let id = match fresh_check(owners,self.check) { Ok(n) => n, Err(e) => return Err(e) };
+        let name = match self.name { Some(n) => n, None => return Err("invalid remote field /name") };
+        let state = match self.run_state() { Ok(s) => s, Err(e) => return Err(e) };
+        let commit = match self.commit {
+            Some(c) => c,
+            None => return Err("invalid remote field /checkSuite/commit/oid"),
+        };
+        if !same_text(commit,head) { return Err("check suite commit mismatch"); }
+        let suite = match positive_id(self.suite) { Some(s) => s, None => return Err("invalid check suite ID") };
+        Ok((id,name,state,suite))
+    }
+}
+
+/// The first invalid or repeated ID ends the scan, even for optional suites.
+#[verifier::prophetic]
+pub open spec fn member_scan<T,I: Fn(&T) -> Option<u64>>(
+    rows: Seq<T>, id: I, seen: Set<u64>, out: Result<Set<u64>,&'static str>,
+) -> bool
+    decreases rows.len(),
+{
+    if rows.len() == 0 { out == Ok::<_,&'static str>(seen) }
+    else {
+        exists|raw:Option<u64>| #[trigger] id.ensures((&rows[0],),raw) &&
+            match raw {
+                Some(n) if n > 0 => if seen.contains(n) { out == Err::<Set<u64>,_>("duplicate latest check ID") }
+                    else { member_scan(rows.skip(1),id,seen.insert(n),out) },
+                _ => out == Err::<Set<u64>,_>("invalid latest check ID"),
+            }
+    }
+}
+
+fn member_ids<T,I: Fn(&T) -> Option<u64>>(rows: &[T], id: I)
+    -> (out: Result<BTreeSet<u64>,&'static str>)
+    requires forall|row:&T| id.requires((row,)),
+    ensures member_scan(rows@,id,Set::empty(),match out { Ok(m) => Ok(m@), Err(e) => Err(e) }),
+        out matches Ok(m) ==> btree_set_inv(&m) && m@.len() == rows.len(),
+{
+    let mut ids = BTreeSet::new();
+    let mut i = 0usize;
+    assert(rows@.skip(0) =~= rows@);
+    while i < rows.len()
+        invariant
+            btree_set_inv(&ids), ids@.len() == i, i <= rows.len(),
+            forall|row:&T| id.requires((row,)),
+            forall|end:Result<Set<u64>,&'static str>|
+                #[trigger] member_scan(rows@.skip(i as int),id,ids@,end)
+                    ==> member_scan(rows@,id,Set::empty(),end),
+        decreases rows.len() - i,
+    {
+        let ghost rest = rows@.skip(i as int);
+        let ghost before = ids@;
+        let raw = id(&rows[i]);
+        assert(rest[0] == rows@[i as int]);
+        assert(id.ensures((&rest[0],),raw));
+        if let Err(e) = add_member(&mut ids,raw) {
+            assert(member_scan(rest,id,before,Err(e)));
+            return Err(e);
+        }
+        i += 1;
+        assert(rest.skip(1) =~= rows@.skip(i as int));
+        assert forall|end:Result<Set<u64>,&'static str>|
+            #[trigger] member_scan(rows@.skip(i as int),id,ids@,end)
+                implies member_scan(rows@,id,Set::empty(),end) by {
+            assert(member_scan(rest,id,before,end));
+        }
+    }
+    assert(member_scan(rows@.skip(i as int),id,ids@,Ok(ids@)));
+    Ok(ids)
+}
+
+/// An iterator with one position per member and no omissions cannot add a foreign ID.
+proof fn exact_members(s: Set<u64>, xs: Seq<u64>)
+    requires s.subset_of(xs.to_set()), s.len() >= xs.len(),
+    ensures s == xs.to_set(), s.len() == xs.len(),
+    decreases xs.len(),
+{
+    if xs.len() == 0 {
+        assert(xs.to_set() =~= Set::<u64>::empty());
+        assert(s =~= Set::<u64>::empty());
+        return;
+    }
+    let prefix = xs.drop_last();
+    let last = xs.last();
+    assert(prefix.push(last) =~= xs);
+    assert(xs.to_set() =~= prefix.to_set().insert(last));
+    assert(s.remove(last).subset_of(prefix.to_set()));
+    exact_members(s.remove(last), prefix);
+    assert(s.contains(last));
+    assert(s =~= s.remove(last).insert(last));
+}
+
+fn ordered_ids(ids: BTreeSet<u64>) -> (out: Vec<u64>)
+    requires btree_set_inv(&ids),
+    ensures out@.to_set() == ids@, increasing_seq(out@), out@.len() == ids@.len(),
+{
+    let mut out = Vec::with_capacity(ids.len());
+    let mut it = ids.iter();
+    let ghost all = it.remaining().map_values(|n:&u64| *n);
+    proof {
+        use vstd::std_specs::cmp::OrdSpec;
+        assert(increasing_seq(it.remaining()));
+        vstd::std_specs::btree::axiom_increasing_seq_meaning(it.remaining());
+        let seq = it.remaining();
+        assert forall|i:int,j:int| 0 <= i < j < seq.len() implies *(#[trigger] seq[i]) < *(#[trigger] seq[j]) by {
+            assert(<&u64 as OrdSpec>::cmp_spec(&seq[i],&seq[j]) is Less);
+            assert(*seq[i] < *seq[j]);
+        }
+        assert(increasing_seq(all));
+        assert forall|n:u64| ids@.contains(n) implies all.to_set().contains(n) by {
+            assert(it.remaining().contains(&n));
+            let j = it.remaining().index_of(&n);
+            assert(all[j] == n);
+            assert(all.contains(n));
+        }
+        assert(ids@.subset_of(all.to_set()));
+        exact_members(ids@,all);
+    }
+    loop
+        invariant
+            all.to_set() == ids@, increasing_seq(all), all.len() == ids@.len(),
+            out@ + it.remaining().map_values(|n:&u64| *n) == all,
+        decreases it.remaining().len(),
+    {
+        match it.next() {
+            Some(id) => { out.push(*id); assert(out@ + it.remaining().map_values(|n:&u64| *n) =~= all); },
+            None => { assert(out@ =~= all); return out; }
+        }
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn members_from<T,I: Fn(&T) -> Option<u64>>(
+    rows: Seq<T>, id: I, result: Result<Vec<u64>,String>,
+) -> bool {
+    match result {
+        Err(e) => exists|reason:&'static str| #[trigger] member_scan(rows,id,Set::empty(),Err(reason)) && e@ == reason@,
+        Ok(ids) => member_scan(rows,id,Set::empty(),Ok(ids@.to_set()))
+            && ids.len() == rows.len() && increasing_seq(ids@),
+    }
+}
+
+fn members<T,I: Fn(&T) -> Option<u64>>(rows: &[T], id: I) -> (out: Result<Vec<u64>,String>)
+    requires forall|row:&T| id.requires((row,)),
+    ensures members_from(rows@,id,out),
+{
+    match member_ids(rows,id) {
+        Err(e) => Err(e.to_string()),
+        Ok(ids) => Ok(ordered_ids(ids)),
+    }
+}
+
+pub(crate) type SuiteIndex<'a> = BTreeMap<u64,(Option<&'a str>,Vec<u64>)>;
+pub(crate) type SuiteCache<'a,T> = BTreeMap<u64,(&'a T,Vec<T>)>;
+
+impl<'a,T> MemberPage<'a,T> {
+    pub open spec fn key_result(&self, suite:u64, suites: &SuiteIndex, cache: &SuiteCache<T>)
+        -> Result<Option<&'a str>,&'static str>
+    {
+        let previous = if suites@.contains_key(suite) { Some(suites@[suite].0) } else { None };
+        let matched = if cache@.contains_key(suite) { Some(cache@[suite].0 == self.first) } else { None };
+        page_key_result(previous,self.key,self.more,matched)
+    }
+
+    fn page_key<F: Fn(&T,&T) -> bool>(&self, suite:u64, suites:&SuiteIndex, cache:&SuiteCache<T>, equal:F)
+        -> (out: Result<Option<&'a str>,&'static str>)
+        requires btree_map_inv(suites), btree_map_inv(cache),
+            forall|a:&T,b:&T| equal.requires((a,b)),
+            forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+        ensures out == self.key_result(suite,suites,cache),
+    {
+        let previous = match suites.get(&suite) { Some(entry) => Some(entry.0), None => None };
+        let matched = match cache.get(&suite) {
+            Some(entry) => Some(equal(entry.0,self.first)),
+            None => None,
+        };
+        suite_page_key(previous,self.key,self.more,matched)
+    }
+
+    pub open spec fn total(&self) -> Option<u64> {
+        match self.count { Some(n) => n, None => None }
+    }
+
+    #[verifier::prophetic]
+    pub open spec fn single<I: Fn(&T) -> Option<u64>>(&self, id:I, result:Result<Vec<u64>,String>) -> bool {
+        if self.more != Some(false) {
+            result matches Err(e) && e@ == "missing or truncated check page; complete facts required"@
+        } else if self.rows.is_none() {
+            result matches Err(e) && e@ == "invalid latest checks"@
+        } else if self.count.is_some() && self.total() != Some(self.rows.unwrap().len() as u64) {
+            result matches Err(e) && e@ == "incomplete suite check page"@
+        } else { members_from(self.rows.unwrap()@,id,result) }
+    }
+
+    fn single_members<I>(&self, id:I) -> (result:Result<Vec<u64>,String>)
+        where I:Fn(&T) -> Option<u64>,
+        requires forall|row:&T| id.requires((row,)),
+        ensures self.single(id,result),
+    {
+        if !complete_check_page(self.more) {
+            return Err("missing or truncated check page; complete facts required".to_string());
+        }
+        let rows = match self.rows { Some(r) => r, None => return Err("invalid latest checks".to_string()) };
+        let total = match self.count { Some(n) => n, None => None };
+        if !single_page_count(self.count.is_some(),total,rows.len()) {
+            return Err("incomplete suite check page".to_string());
+        }
+        members(rows,id)
+    }
+}
+
+/// No reader state change on an early error, a complete view or a cache hit.
+/// A miss loads this suite and origin, and only a successful read installs a page.
+impl<'a,T> MemberPage<'a,T> {
+    #[verifier::prophetic]
+    pub open spec fn loaded<S,L,I>(
+        &self, suite:u64, suites:&SuiteIndex, before:&SuiteCache<'a,T>, after:&SuiteCache<'a,T>,
+        source:S, read:L, id:I, out:(S,Result<Vec<u64>,String>),
+    ) -> bool
+        where L:FnOnce(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>), I:Fn(&T) -> Option<u64>,
+    {
+        match self.key_result(suite,suites,before) {
+            Err(reason) => after@ == before@ && out.0 == source && (out.1 matches Err(e) && e@ == reason@),
+            Ok(None) => after@ == before@ && out.0 == source && self.single(id,out.1),
+            Ok(Some(key)) => if before@.contains_key(suite) {
+                after@ == before@ && out.0 == source && members_from(before@[suite].1@,id,out.1)
+            } else {
+                exists|reply:(S,Result<Vec<T>,String>)|
+                    #[trigger] read.ensures((source,suite,key,self.origin,self.first),reply)
+                    && out.0 == reply.0 && match reply.1 {
+                        Err(e) => after@ == before@ && out.1 == Err::<Vec<u64>,_>(e),
+                        Ok(rows) => after@ == before@.insert(suite,(self.first,rows)) && members_from(rows@,id,out.1),
+                    }
+            },
+        }
+    }
+
+    fn load<S,L,F,I>(
+        &self, suite:u64, suites:&SuiteIndex, cache:&mut SuiteCache<'a,T>,
+        source:S, read:L, equal:F, id:I,
+    ) -> (out:(S,Result<Vec<u64>,String>))
+        where L:FnOnce(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>),
+            F:Fn(&T,&T) -> bool, I:Fn(&T) -> Option<u64>,
+        requires btree_map_inv(suites), btree_map_inv(old(cache)),
+            forall|key:&str| self.key_result(suite,suites,old(cache)) == Ok::<_,&'static str>(Some(key))
+                && !old(cache)@.contains_key(suite) ==> read.requires((source,suite,key,self.origin,self.first)),
+            forall|a:&T,b:&T| equal.requires((a,b)),
+            forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+            forall|row:&T| id.requires((row,)),
+        ensures btree_map_inv(final(cache)), self.loaded(suite,suites,old(cache),final(cache),source,read,id,out),
+    {
+        let key = match self.page_key(suite,suites,cache,equal) {
+            Err(e) => return (source,Err(e.to_string())),
+            Ok(None) => return (source,self.single_members(id)),
+            Ok(Some(key)) => key,
+        };
+        if let Some(entry) = cache.get(&suite) {
+            return (source,members(&entry.1,id));
+        }
+        let reply = read(source,suite,key,self.origin,self.first);
+        assert(read.ensures((source,suite,key,self.origin,self.first),reply));
+        let rows = match reply.1 { Err(e) => return (reply.0,Err(e)), Ok(r) => r };
+        let checked = members(&rows,id);
+        cache.insert(suite,(self.first,rows));
+        (reply.0,checked)
+    }
+}
+
+pub(crate) type SuiteOrigins<'a,T> = BTreeMap<u64,(&'a T,&'a T)>;
+pub(crate) type CheckDelivery<'a> = Result<Option<(&'a str,&'a str,bool)>,String>;
+
+impl<'a,T> MemberPage<'a,T> {
+    pub open spec fn recorded(
+        &self, owners:&BTreeMap<u64,u64>, suites:&SuiteIndex<'a>,
+        next_owners:&BTreeMap<u64,u64>, next_suites:&SuiteIndex<'a>,
+        row:(u64,&'a str,&'a str,u64), protected:bool, state:&str, ids:Vec<u64>, out:CheckDelivery<'a>,
+    ) -> bool {
+        let (check,name,conclusion,suite) = row;
+        match latest_result(ids@,check,protected,state,self.total(),self.null_cursor) {
+            Err(reason) => next_owners@ == owners@ && next_suites@ == suites@ && (out matches Err(e) && e@ == reason@),
+            Ok(selection) => {
+                let prior = suites@.contains_key(suite);
+                &&& next_owners@ == owners@.insert(check,suite)
+                &&& next_suites@ == if prior { suites@ } else { suites@.insert(suite,(self.key,ids)) }
+                &&& if prior && suites@[suite].1@ != ids@ {
+                    out matches Err(e) && e@ == "inconsistent latest check set"@
+                } else {
+                    out == Ok::<_,String>(if selection == LatestCheck::Superseded { None }
+                        else { Some((name,conclusion,selection == LatestCheck::Unresolved)) })
+                }
+            },
+        }
+    }
+
+    fn record(&self, owners:&mut BTreeMap<u64,u64>, suites:&mut SuiteIndex<'a>,
+        row:(u64,&'a str,&'a str,u64), protected:bool, state:&str, ids:Vec<u64>,
+    ) -> (out:CheckDelivery<'a>)
+        requires btree_map_inv(old(owners)), btree_map_inv(old(suites)),
+        ensures btree_map_inv(final(owners)), btree_map_inv(final(suites)),
+            self.recorded(old(owners),old(suites),final(owners),final(suites),row,protected,state,ids,out),
+    {
+        let (check,name,conclusion,suite) = row;
+        let total = match self.count { Some(n) => n, None => None };
+        let selection = match latest_check(&ids,check,protected,state,total,self.null_cursor) {
+            Err(e) => return Err(e.to_string()),
+            Ok(x) => x,
+        };
+        if let Err(e) = bind_members(owners,suites,check,suite,self.key,ids) {
+            return Err(e.to_string());
+        }
+        match selection {
+            LatestCheck::Superseded => Ok(None),
+            LatestCheck::Unresolved => Ok(Some((name,conclusion,true))),
+            LatestCheck::Current => Ok(Some((name,conclusion,false))),
+        }
+    }
+}
+
+/// Check the row before touching a suite. A conflicting source takes
+/// precedence over a stale page, and no failed read can bind an owner.
+pub(crate) fn evaluate_run<'a,T,S,L,F,I>(
+    input: RunInput<'a>, page:MemberPage<'a,T>, head:&str, protected:bool, state:&str,
+    owners:&mut BTreeMap<u64,u64>, suites:&mut SuiteIndex<'a>, origins:&mut SuiteOrigins<'a,T>,
+    cache:&mut SuiteCache<'a,T>, source:S, read:L, equal:F, id:I,
+) -> (out:(S,CheckDelivery<'a>))
+    where L:FnOnce(S,u64,&str,(&T,&T),&T) -> (S,Result<Vec<T>,String>),
+        F:Fn(&T,&T) -> bool + Copy, I:Fn(&T) -> Option<u64>,
+    requires btree_map_inv(old(owners)), btree_map_inv(old(suites)), btree_map_inv(old(origins)),
+        btree_map_inv(old(cache)),
+        forall|s:u64,k:&str| input.suite == Some(s) && page.key == Some(k) ==>
+            read.requires((source,s,k,page.origin,page.first)),
+        forall|a:&T,b:&T| equal.requires((a,b)),
+        forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+        forall|row:&T| id.requires((row,)),
+    ensures btree_map_inv(final(owners)), btree_map_inv(final(suites)),
+        btree_map_inv(final(origins)), btree_map_inv(final(cache)),
+        ({
+            let unchanged = final(owners)@ == old(owners)@ && final(suites)@ == old(suites)@;
+            let unread = final(cache)@ == old(cache)@ && out.0 == source;
+            match input.header(old(owners)@,head) {
+                Err(reason) => unread && unchanged && final(origins)@ == old(origins)@
+                    && (out.1 matches Err(e) && e@ == reason@),
+                Ok(row) => {
+                    let suite = row.3;
+                    &&& final(origins)@ == old(origins)@.insert(suite,page.origin)
+                    &&& if old(origins)@.contains_key(suite) && old(origins)@[suite] != page.origin {
+                        unread && unchanged && (out.1 matches Err(e) && e@ == "inconsistent check suite origin"@)
+                    } else {
+                        exists|loaded:(S,Result<Vec<u64>,String>)|
+                            #[trigger] page.loaded(suite,old(suites),old(cache),final(cache),source,read,id,loaded)
+                            && out.0 == loaded.0 && match loaded.1 {
+                                Err(e) => unchanged && out.1 == Err::<Option<(&str,&str,bool)>,_>(e),
+                                Ok(ids) => page.recorded(old(owners),old(suites),final(owners),final(suites),
+                                    row,protected,state,ids,out.1),
+                            }
+                    }
+                },
+            }
+        }),
+{
+    let row = match input.validate(owners,head) {
+        Err(e) => return (source,Err(e.to_string())),
+        Ok(row) => row,
+    };
+    if let Err(e) = register_origin(origins,row.3,page.origin,equal) {
+        return (source,Err(e.to_string()));
+    }
+    let loaded = page.load(row.3,suites,cache,source,read,equal,id);
+    assert(page.loaded(row.3,suites,old(cache),cache,source,read,id,loaded));
+    let result = match loaded.1 {
+        Err(e) => Err(e),
+        Ok(ids) => page.record(owners,suites,row,protected,state,ids),
+    };
+    (loaded.0,result)
 }
 
 pub open spec fn origin_spec(required: Option<u64>, app: Option<u64>, status: bool,
@@ -4858,6 +5300,27 @@ pub struct CheckSource<'a> {
     pub check: Option<u64>,
 }
 
+/// Raw check fields. An explicit null is distinct from an absent conclusion.
+pub struct RunInput<'a> {
+    pub check: Option<u64>,
+    pub name: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub conclusion: Option<&'a str>,
+    pub explicit_null: bool,
+    pub commit: Option<&'a str>,
+    pub suite: Option<u64>,
+}
+
+pub struct MemberPage<'a,T> {
+    pub key: Option<&'a str>,
+    pub origin: (&'a T,&'a T),
+    pub first: &'a T,
+    pub more: Option<bool>,
+    pub rows: Option<&'a [T]>,
+    pub count: Option<Option<u64>>,
+    pub null_cursor: bool,
+}
+
 pub struct RunRevision<'a> {
     pub pr_head: &'a String,
     pub live: &'a String,
@@ -4880,7 +5343,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {
