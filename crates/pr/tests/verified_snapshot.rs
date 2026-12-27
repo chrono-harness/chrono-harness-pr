@@ -3364,6 +3364,100 @@ fn first_unknown_keeps_the_old_outcome_and_deferral() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn optional_members_precede_revision_and_no_workflow_skips_the_listing() {
+    use std::collections::{BTreeMap,BTreeSet};
+    let mut suites = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    let mut first = Vec::new();
+    first.push(100u64);
+    suites.insert(200u64, ((),first));
+    owners.insert(100u64,200u64);
+    let mut last = Vec::new();
+    last.push(101u64);
+    last.push(102u64);
+    suites.insert(201u64, ((),last));
+    owners.insert(101u64,201u64);
+    let mut keys = BTreeSet::new();
+    let head = "live".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:true, merge:None };
+    let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == 1, r.1.is_err(), { (1, Err("read".to_string())) };
+    let scan = |_:&BTreeSet<u64>, _:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        ensures r.is_err(), { Err("scan".to_string()) };
+    let (n, missing) = policy::initial_runs(&suites,&owners,&keys,&rev,0u8,read,scan);
+    assert(suites@.contains_key(201u64) && suites@[201u64].1@[1] == 102u64);
+    assert(!policy::members_match(201, suites@[201u64].1@, owners@));
+    assert(n == 0 && (missing matches Err(e) && e@ == "latest check missing from complete rollup"@));
+    owners.insert(102,200);
+    let (n, wrong) = policy::initial_runs(&suites,&owners,&keys,&rev,0u8,read,scan);
+    assert(!policy::members_match(201, suites@[201u64].1@, owners@));
+    assert(n == 0 && (wrong matches Err(e) && e@ == "latest check missing from complete rollup"@));
+    owners.insert(102,201);
+    assert(policy::suites_complete(suites@,owners@));
+    let (n, empty) = policy::initial_runs(&suites,&owners,&keys,&rev,0u8,read,scan);
+    assert(n == 0 && (empty matches Ok((ev,None)) && ev.runs@.is_empty() && ev.latest@.is_empty()));
+    keys.insert(7);
+    let (n, stale) = policy::initial_runs(&suites,&owners,&keys,&rev,0u8,read,scan);
+    assert(n == 0 && (stale matches Err(e) && e@ == "missing current merge revision"@));
+    let (events, _) = policy::start_actions();
+    let late = policy::Selection { select:true, events, listing:None };
+    let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
+    let (n, failed) = policy::resolve_pin(late,None,choose,&rev,0u8,read,|w:&u64| Some(*w),scan);
+    assert(n == 0 && (failed matches Err(e) && e@ == "missing current merge revision"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn initial_listing_delivers_the_scanned_rows_and_keeps_the_first_error() {
+    use std::collections::{BTreeMap,BTreeSet};
+    use vstd::std_specs::btree::{btree_map_inv,btree_set_inv};
+    let suites = BTreeMap::<u64,((),Vec<u64>)>::new();
+    let owners = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    keys.insert(7u64);
+    let head = "same".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:false, merge:None };
+    let read = |source:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == 2, if source == 1 {
+            r.1 matches Ok(m) && btree_map_inv(&m) && m@.contains_key(500u64) && m@[500u64] == 7
+                && m@.contains_key(857u64) && m@[857u64] == 8 && m@.len() == 2
+        } else { r.1 matches Err(e) && e@ == "read"@ },
+    {
+        if source != 1 { return (2,Err("read".to_string())); }
+        let mut rows = BTreeMap::new();
+        rows.insert(500,7);
+        rows.insert(857,8);
+        (2,Ok(rows))
+    };
+    let scan = |selected:&BTreeSet<u64>, rows:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        requires btree_set_inv(selected), btree_map_inv(rows),
+        ensures if selected@.len() == 1 && selected@.contains(7u64)
+            && rows@.len() == 2 && rows@.contains_key(500u64) && rows@[500u64] == 7 {
+            r matches Ok(ev) && ev.valid() && ev.runs@.contains_key(500u64)
+                && ev.runs@[500u64].suite == 200 && ev.latest@.contains_key(7u64) && ev.latest@[7u64] == 17
+        } else { r matches Err(e) && e@ == "scan"@ },
+    {
+        if selected.len() != 1 || !selected.contains(&7) || rows.len() != 2 || rows.get(&500) != Some(&7) {
+            return Err("scan".to_string());
+        }
+        let (mut ev, mut seen) = policy::start_actions();
+        let number = || -> (r:Result<u64,&'static str>) ensures r == Ok(17u64), { Ok(17) };
+        let ids = || -> (r:Result<(u64,u64),&'static str>) ensures r == Ok((200u64,2u64)), { Ok((200,2)) };
+        let added = policy::record_action(&mut ev,&mut seen,500,7,true,Ok("passed"),number,ids);
+        assert(added.is_ok());
+        Ok(ev)
+    };
+    let (n, success) = policy::initial_runs(&suites,&owners,&keys,&rev,1u8,read,scan);
+    assert(n == 2 && (success matches Ok((ev,Some(m))) && ev.runs@.contains_key(500u64)
+        && ev.runs@[500u64].suite == 200 && ev.latest@[7u64] == 17
+        && m@.len() == 2 && m@[500u64] == 7 && m@[857u64] == 8));
+    keys.insert(8);
+    let (n, first) = policy::initial_runs(&suites,&owners,&keys,&rev,0u8,read,scan);
+    assert(n == 2 && (first matches Err(e) && e@ == "read"@));
+    let (n, second) = policy::initial_runs(&suites,&owners,&keys,&rev,1u8,read,scan);
+    assert(n == 2 && (second matches Err(e) && e@ == "scan"@));
+}
+
+#[cfg(verus_keep_ghost)]
 fn selecting_an_indexed_foreign_run_cannot_fall_back_to_a_second_listing() {
     use std::collections::{BTreeMap, BTreeSet};
     let (mut events, mut seen) = policy::start_actions();
@@ -3372,13 +3466,15 @@ fn selecting_an_indexed_foreign_run_cannot_fall_back_to_a_second_listing() {
         { Ok((557,2)) };
     let inserted = policy::record_action(&mut events, &mut seen, 857, 8, false, Ok("passed"), number, ids);
     assert(inserted.is_ok());
+    let head = "head".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:false, merge:None };
     let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
     let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.0 == 1, r.1.is_err(), { (1, Err("late read".to_string())) };
     let scan = |_:&BTreeSet<u64>, _:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         ensures r.is_err(), { Err("late scan".to_string()) };
     let selection = policy::Selection { select:true, events, listing:None };
-    let (reads, result) = policy::resolve_pin(selection, None, choose, 0u8, read, |w:&u64| Some(*w), scan);
+    let (reads, result) = policy::resolve_pin(selection, None, choose, &rev, 0u8, read, |w:&u64| Some(*w), scan);
     assert(reads == 0);
     assert(result matches Err(e) && e@ == "selected Actions run does not belong to the current PR"@);
 }
@@ -3386,6 +3482,8 @@ fn selecting_an_indexed_foreign_run_cannot_fall_back_to_a_second_listing() {
 #[cfg(verus_keep_ghost)]
 fn absent_and_zero_workflows_fail_at_different_stages() {
     use std::collections::{BTreeMap, BTreeSet};
+    let head = "head".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:false, merge:None };
     let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
     let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.0 == 1, r.1 matches Err(e) && e@ == "read"@, { (1, Err("read".to_string())) };
@@ -3403,20 +3501,20 @@ fn absent_and_zero_workflows_fail_at_different_stages() {
     };
     let (events, _) = policy::start_actions();
     let choice = policy::Selection { select:true, events, listing:None };
-    let (reads, failed) = policy::resolve_pin(choice, None, choose, 0u8, read, workflow, scan);
+    let (reads, failed) = policy::resolve_pin(choice, None, choose, &rev, 0u8, read, workflow, scan);
     assert(reads == 1 && (failed matches Err(e) && e@ == "read"@));
     let (events, _) = policy::start_actions();
     let mut rows = BTreeMap::new();
     rows.insert(500,7);
     let missing = policy::Selection { select:true, events, listing:Some(rows) };
-    let (reads, absent) = policy::resolve_pin(missing, None, choose, 0u8, read, workflow, scan);
+    let (reads, absent) = policy::resolve_pin(missing, None, choose, &rev, 0u8, read, workflow, scan);
     assert(reads == 0 && (absent matches Err(e) && e@ == "missing selected Actions workflow"@));
     let (events, _) = policy::start_actions();
     let mut rows = BTreeMap::new();
     rows.insert(500,7);
     rows.insert(857,0);
     let zero = policy::Selection { select:true, events, listing:Some(rows) };
-    let (reads, present) = policy::resolve_pin(zero, None, choose, 0u8, read, workflow, scan);
+    let (reads, present) = policy::resolve_pin(zero, None, choose, &rev, 0u8, read, workflow, scan);
     assert(reads == 0 && (present matches Err(e) && e@ == "zero"@));
 }
 

@@ -4488,6 +4488,13 @@ pub struct RequiredRow<'a> {
     pub check: Option<u64>,
 }
 
+pub struct RunRevision<'a> {
+    pub pr_head: &'a String,
+    pub live: &'a String,
+    pub shared: bool,
+    pub merge: Option<&'a str>,
+}
+
 pub struct Selection<R> {
     pub select: bool,
     pub events: Events,
@@ -4503,7 +4510,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {
@@ -5113,9 +5120,162 @@ fn listed_pin<R, W, A>(rows: &BTreeMap<u64,R>, id: u64, workflow: W, scan: A)
     result
 }
 
+pub open spec fn members_match(suite: u64, ids: Seq<u64>, owners: Map<u64,u64>) -> bool {
+    forall|i:int| 0 <= i < ids.len() ==> owners.contains_key(#[trigger] ids[i]) && owners[ids[i]] == suite
+}
+
+fn check_members(suite: u64, ids: &[u64], owners: &BTreeMap<u64,u64>) -> (ok: bool)
+    requires btree_map_inv(owners),
+    ensures ok == members_match(suite, ids@, owners@),
+{
+    let mut observed = Vec::with_capacity(ids.len());
+    while observed.len() < ids.len()
+        invariant
+            btree_map_inv(owners), observed.len() <= ids.len(),
+            forall|j:int| 0 <= j < observed.len() ==> (#[trigger] observed@[j])
+                == if owners@.contains_key(ids@[j]) { Some(owners@[ids@[j]]) } else { None },
+        decreases ids.len() - observed.len(),
+    {
+        let i = observed.len();
+        let id = ids[i];
+        let owner = match owners.get(&id) { Some(n) => Some(*n), None => None };
+        observed.push(owner);
+    }
+    let valid = latest_members_belong(suite, &observed);
+    proof {
+        if valid {
+            assert forall|i:int| 0 <= i < ids.len() implies
+                owners@.contains_key(#[trigger] ids@[i]) && owners@[ids@[i]] == suite by {
+                assert(observed@[i] == Some(suite));
+            }
+        } else if members_match(suite, ids@, owners@) {
+            assert forall|j:int| 0 <= j < observed.len() implies (#[trigger] observed@[j]) == Some(suite) by {
+                assert(owners@.contains_key(ids@[j]) && owners@[ids@[j]] == suite);
+            }
+        }
+    }
+    valid
+}
+
+pub open spec fn suites_complete<K>(suites: Map<u64,(K,Vec<u64>)>, owners: Map<u64,u64>) -> bool {
+    forall|id:u64| #[trigger] suites.contains_key(id) ==> members_match(id, suites[id].1@, owners)
+}
+
+/// A suite is required to be complete even if none of its checks is required.
+fn complete_suites<K>(suites: &BTreeMap<u64,(K,Vec<u64>)>, owners: &BTreeMap<u64,u64>) -> (ok: bool)
+    requires btree_map_inv(suites), btree_map_inv(owners),
+    ensures ok == suites_complete(suites@, owners@),
+{
+    let mut iter = suites.iter();
+    loop
+        invariant
+            btree_map_inv(owners),
+            forall|id:u64| #[trigger] suites@.contains_key(id) && !members_match(id, suites@[id].1@, owners@)
+                ==> iter.remaining().contains((&id, &suites@[id])),
+            forall|i:int| 0 <= i < iter.remaining().len() ==> {
+                let row = #[trigger] iter.remaining()[i];
+                suites@.contains_key(*row.0) && suites@[*row.0] == *row.1
+            },
+        decreases iter.remaining().len(),
+    {
+        let ghost before = iter.remaining();
+        match iter.next() {
+            None => { assert(iter.remaining().len() == 0); return true; },
+            Some((id, row)) => if !check_members(*id, &row.1, owners) {
+                assert(suites@.contains_key(*id) && !members_match(*id, suites@[*id].1@, owners@));
+                return false;
+            },
+        }
+        proof {
+            assert forall|id:u64| #[trigger] suites@.contains_key(id) && !members_match(id, suites@[id].1@, owners@)
+                implies iter.remaining().contains((&id, &suites@[id])) by {
+                let item = (&id, &suites@[id]);
+                let i = before.index_of(item);
+                assert(0 < i && iter.remaining()[i-1] == item);
+            }
+        }
+    }
+}
+
+impl<'a> RunRevision<'a> {
+    pub open spec fn current(&self) -> bool {
+        self.pr_head@ == self.live@ && (!self.shared
+            || (self.merge matches Some(oid) && sha_format(oid.spec_bytes())))
+    }
+}
+
+/// Check the observed heads at the point where a listing is needed, including a late pin.
+fn read_runs<R,S,L>(rev: &RunRevision, source: S, read: L)
+    -> (out: (S,Result<BTreeMap<u64,R>,String>))
+    where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+    requires rev.current() ==> read.requires((source,)),
+    ensures if rev.current() { read.ensures((source,),out) }
+        else { out.0 == source && (out.1 matches Err(e) && e@ == "missing current merge revision"@) },
+{
+    if *rev.pr_head != *rev.live || (rev.shared && !match rev.merge {
+        Some(oid) => valid_sha_text(oid),
+        None => false,
+    }) {
+        return (source, Err("missing current merge revision".to_string()));
+    }
+    read(source)
+}
+
+/// Check every suite before requesting Actions. Retain exactly the rows used to build the index.
+pub(crate) fn initial_runs<K,R,S,L,A>(
+    suites: &BTreeMap<u64,(K,Vec<u64>)>, owners: &BTreeMap<u64,u64>,
+    workflows: &BTreeSet<u64>, rev: &RunRevision, source: S, read: L, scan: A,
+) -> (out: (S, Result<(Events,Option<BTreeMap<u64,R>>),String>))
+    where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+          A: FnOnce(&BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
+    requires btree_map_inv(suites), btree_map_inv(owners), btree_set_inv(workflows),
+        suites_complete(suites@,owners@) && !workflows@.is_empty() && rev.current() ==> read.requires((source,)),
+        forall|next:S, rows:BTreeMap<u64,R>| read.ensures((source,),(next,Ok(rows)))
+            ==> btree_map_inv(&rows) && scan.requires((workflows,&rows)),
+        forall|rows:&BTreeMap<u64,R>, events:Events| scan.ensures((workflows,rows),Ok(events)) ==> events.valid(),
+    ensures
+        out.1 matches Ok((events,m)) ==> events.valid() && (m matches Some(rows) ==> btree_map_inv(&rows)),
+        if !suites_complete(suites@,owners@) {
+            out.0 == source && (out.1 matches Err(e) && e@ == "latest check missing from complete rollup"@)
+        } else if workflows@.is_empty() {
+            out.0 == source && (out.1 matches Ok((ev,None)) && ev.runs@.is_empty() && ev.latest@.is_empty())
+        } else if !rev.current() {
+            out.0 == source && (out.1 matches Err(e) && e@ == "missing current merge revision"@)
+        } else {
+            match out.1 {
+                Ok((events,Some(rows))) => read.ensures((source,),(out.0,Ok(rows)))
+                    && scan.ensures((workflows,&rows),Ok(events)),
+                Ok((_,None)) => false,
+                Err(e) => read.ensures((source,),(out.0,Err(e))) ||
+                    exists|rows:BTreeMap<u64,R>| #[trigger] read.ensures((source,),(out.0,Ok(rows)))
+                        && scan.ensures((workflows,&rows),Err(e)),
+            }
+        },
+{
+    if !complete_suites(suites, owners) {
+        return (source, Err("latest check missing from complete rollup".to_string()));
+    }
+    if workflows.is_empty() {
+        return (source, Ok((start_actions().0, None)));
+    }
+    assert(!workflows@.is_empty());
+    let (next, page) = read_runs(rev, source, read);
+    let rows = match page {
+        Err(e) => return (next, Err(e)),
+        Ok(rows) => rows,
+    };
+    assert(read.ensures((source,),(next,Ok(rows))));
+    let index = scan(workflows, &rows);
+    assert(scan.ensures((workflows,&rows),index));
+    (next, match index {
+        Err(e) => Err(e),
+        Ok(events) => Ok((events,Some(rows))),
+    })
+}
+
 #[verifier::prophetic]
 pub open spec fn pin_lookup<R,S,L,W,A>(
-    s: &Selection<R>, id: u64, source: S, read: L, workflow: W, scan: A, out: (S, PinResult),
+    s: &Selection<R>, id: u64, rev: &RunRevision, source: S, read: L, workflow: W, scan: A, out: (S, PinResult),
 ) -> bool
     where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
           W: FnOnce(&R) -> Option<u64>,
@@ -5125,6 +5285,7 @@ pub open spec fn pin_lookup<R,S,L,W,A>(
         out.0 == source && pinned(&s.events, id, out.1)
     } else { match s.listing {
         Some(rows) => out.0 == source && pin_from_rows(&rows, id, workflow, scan, out.1),
+        None if !rev.current() => out.0 == source && (out.1 matches Err(e) && e@ == "missing current merge revision"@),
         None => exists|page: Result<BTreeMap<u64,R>,String>|
             #[trigger] read.ensures((source,),(out.0,page)) && match page {
                 Err(e) => out.1 == Err::<Pin,String>(e),
@@ -5136,7 +5297,7 @@ pub open spec fn pin_lookup<R,S,L,W,A>(
 /// A hit is authoritative even when it rejects a foreign or stale run.
 /// Consume the reader only on a double miss. No selection preserves the pin.
 pub(crate) fn resolve_pin<R,S,I,L,W,A>(
-    s: Selection<R>, prior: Pin, get_id: I, source: S, read: L, workflow: W, scan: A,
+    s: Selection<R>, prior: Pin, get_id: I, rev: &RunRevision, source: S, read: L, workflow: W, scan: A,
 ) -> (out: (S, PinResult))
     where I: FnOnce() -> Result<u64,String>,
           L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
@@ -5145,7 +5306,7 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
     requires s.events.valid(), s.listing matches Some(m) ==> btree_map_inv(&m),
         s.select ==> get_id.requires(()),
         forall|id:u64| s.select && s.listing.is_none() && get_id.ensures((),Ok(id))
-            && !s.events.runs@.contains_key(id) ==> read.requires((source,)),
+            && !s.events.runs@.contains_key(id) && rev.current() ==> read.requires((source,)),
         forall|next:S, m:BTreeMap<u64,R>| read.ensures((source,),(next,Ok(m))) ==> btree_map_inv(&m),
         forall|row:&R| workflow.requires((row,)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>|
@@ -5156,7 +5317,7 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
         else { exists|request:Result<u64,String>| #[trigger] get_id.ensures((),request)
             && match request {
                 Err(e) => out == (source, Err::<Pin,String>(e)),
-                Ok(id) => pin_lookup(&s, id, source, read, workflow, scan, out),
+                Ok(id) => pin_lookup(&s, id, rev, source, read, workflow, scan, out),
             }
         },
 {
@@ -5170,16 +5331,16 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
     }
     let (next, rows) = match s.listing {
         Some(rows) => (source, rows),
-        None => match read(source) {
+        None => match read_runs(rev, source, read) {
             (next, Err(e)) => return (next, Err(e)),
             (next, Ok(rows)) => (next, rows),
         },
     };
     assert(get_id.ensures((), Ok(id)));
-    assert(s.listing.is_none() ==> read.ensures((source,),(next,Ok(rows))));
+    assert(s.listing.is_none() ==> rev.current() && read.ensures((source,),(next,Ok(rows))));
     let result = listed_pin(&rows, id, workflow, scan);
     assert(pin_from_rows(&rows, id, workflow, scan, result));
-    assert(pin_lookup(&s, id, source, read, workflow, scan, (next, result)));
+    assert(pin_lookup(&s, id, rev, source, read, workflow, scan, (next, result)));
     (next, result)
 }
 
