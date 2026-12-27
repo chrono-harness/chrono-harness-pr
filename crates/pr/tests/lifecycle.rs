@@ -1709,6 +1709,188 @@ fn context_pages() -> (Value, Value) {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn both_associations_must_identify_one_pr_before_trusting_a_push() {
+    let raw = required_push_checks(&[(200, "chrono / collection", "SUCCESS")]);
+    let host = Host::new(vec![api(raw.clone())]);
+    assert_eq!((host.status().0, host.calls().len()), (0, 1));
+    for path in [
+        "/workflow/databaseId",
+        "/databaseId",
+        "/runAttempt",
+        "/event",
+    ] {
+        let mut malformed = raw.clone();
+        let run =
+            &mut malformed.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"];
+        *run.pointer_mut(path).unwrap() = if path == "/event" {
+            json!("")
+        } else {
+            json!(0)
+        };
+        malformed["data"]["repository"]["object"]["associatedPullRequests"]["totalCount"] =
+            json!(2);
+        let host = Host::new(vec![api(malformed)]);
+        let (exit, result) = host.status();
+        assert_eq!((exit, host.calls().len()), (2, 1), "{path}");
+        assert_eq!(result["error"], "inconsistent Actions identity");
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+    }
+    for path in [
+        "/data/repository/object/associatedPullRequests",
+        "/data/repository/pullRequest/headRef/associatedPullRequests",
+    ] {
+        let one = raw.pointer(path).unwrap();
+        let mut other = one["nodes"][0].clone();
+        other["number"] = json!(43);
+        for (field, value) in [
+            ("/nodes/0/baseRefName", json!("other")),
+            ("/nodes/0/headRefOid", json!(OTHER)),
+            ("/nodes/0/number", json!(43)),
+            ("/nodes/0/repository/nameWithOwner", json!("example/other")),
+            ("/pageInfo/hasNextPage", json!(true)),
+            ("/totalCount", json!(2)),
+            ("/nodes", json!([one["nodes"][0], one["nodes"][0]])),
+            ("/nodes", json!([one["nodes"][0], other])),
+        ] {
+            let mut changed = raw.clone();
+            *changed
+                .pointer_mut(path)
+                .unwrap()
+                .pointer_mut(field)
+                .unwrap() = value;
+            let host = Host::new(vec![api(changed)]);
+            let (exit, result) = host.status();
+            assert_eq!(
+                (exit, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{path}{field}"
+            );
+            assert_eq!(result["error"], "ambiguous Actions event");
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (1, 1)
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn context_page_drift_precedes_malformed_identity_and_stops_before_more_reads() {
+    let (mut first, mut second) = context_pages();
+    for value in [&mut first, &mut second] {
+        let pr = &mut value["data"]["repository"]["pullRequest"];
+        pr["createdAt"] = json!("2026-01-01T00:00:00Z");
+        pr["potentialMergeCommit"] = json!({"oid":HEAD});
+    }
+    for drift in [
+        "/object/associatedPullRequests/nodes/0/baseRefName",
+        "/pullRequest/headRef/associatedPullRequests/nodes/0/headRefOid",
+        "/pullRequest/potentialMergeCommit/oid",
+        "/pullRequest/createdAt",
+    ] {
+        for missing in [false, true] {
+            let mut next = second.clone();
+            let repo = &mut next["data"]["repository"];
+            *repo.pointer_mut(drift).unwrap() = json!(OTHER);
+            if missing {
+                repo["object"]["oid"] = Value::Null;
+                repo["pullRequest"]["headRefOid"] = Value::Null;
+            }
+            let host = Host::new(vec![api(first.clone()), api(next)]);
+            let (code, result) = host.status();
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{drift}"
+            );
+            assert_eq!(result["error"], "check continuation identity mismatch");
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (2, 2)
+            );
+        }
+    }
+    let mut denied = second.clone();
+    denied["errors"] = json!([{"message":"page unavailable"}]);
+    denied["data"]["repository"]["pullRequest"]["potentialMergeCommit"] = Value::Null;
+    let host = Host::new(vec![
+        api(first.clone()),
+        api(denied.clone()),
+        api(second.clone()),
+    ]);
+    let (code, result) = host.status();
+    assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+    assert_eq!(
+        result["error"],
+        "GitHub returned errors or a different repository"
+    );
+    assert_eq!(
+        (
+            host.calls().len(),
+            result["receipts"].as_array().unwrap().len()
+        ),
+        (2, 2)
+    );
+    assert_eq!(
+        serde_json::from_value::<Vec<u8>>(result["receipts"][1]["stdout_bytes"].clone()).unwrap(),
+        denied.to_string().as_bytes()
+    );
+
+    let mut middle = second.clone();
+    let contexts = &mut middle["data"]["repository"]["object"]["statusCheckRollup"]["contexts"];
+    contexts["pageInfo"] = json!({"hasNextPage":true,"endCursor":"c2"});
+    contexts["totalCount"] = json!(3);
+    for value in [&mut first, &mut second] {
+        value["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["totalCount"] =
+            json!(3);
+    }
+    for drift in [false, true] {
+        let mut page = middle.clone();
+        if drift {
+            page["data"]["repository"]["pullRequest"]["potentialMergeCommit"] = Value::Null;
+        }
+        let host = Host::new(vec![api(first.clone()), api(page), api(second.clone())]);
+        let (code, result) = host.status();
+        if drift {
+            assert_eq!(result["error"], "check continuation identity mismatch");
+        }
+        let calls = host.calls();
+        assert_eq!(
+            (code, calls.len()),
+            if drift { (2, 2) } else { (0, 3) },
+            "{result}"
+        );
+        assert_eq!(result["receipts"].as_array().unwrap().len(), calls.len());
+        for (i, call) in calls.iter().enumerate().skip(1) {
+            let args = call["args"].as_array().unwrap();
+            assert_eq!(&args[..8], &calls[0]["args"].as_array().unwrap()[..8]);
+            assert_eq!(
+                &args[8..],
+                json!([
+                    "-F",
+                    "number=42",
+                    "-f",
+                    format!("head={HEAD}"),
+                    "-f",
+                    format!("cursor=c{i}")
+                ])
+                .as_array()
+                .unwrap()
+            );
+            assert_eq!(call["stdin"], "");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn status_binds_the_requested_base_on_every_context_page() {
     let (first, mut last) = context_pages();
     for (base, exit, outcome) in [("dev", 0, "passed"), ("other", 2, "unknown")] {
@@ -1798,6 +1980,34 @@ fn paginated_required_failure_and_suite_members_are_read_from_the_fixed_commit()
         "app":{"databaseId":123},"workflowRun":null,
         "commit":{"oid":HEAD,"repository":{"nameWithOwner":"example/host"}},
         "checkRuns":{"totalCount":2,"pageInfo":{"hasNextPage":false},"nodes":[{"databaseId":101}]}}}});
+    for (key, value) in [
+        ("app", json!({"databaseId":456})),
+        ("workflowRun", json!({"databaseId":700})),
+    ] {
+        for malformed in [false, true] {
+            let mut altered = suite.clone();
+            altered["data"]["node"][key] = value.clone();
+            if malformed {
+                altered["data"]["node"]["id"] = Value::Null;
+            }
+            let host = Host::new(vec![api(first.clone()), api(last.clone()), api(altered)]);
+            let (exit, result) = host.status();
+            assert_eq!(
+                (exit, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{key}"
+            );
+            assert_eq!(result["error"], "check suite origin changed");
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (3, 3)
+            );
+        }
+    }
+
     // Only the complete observation's opaque ID differs within each pair.
     let mut observed = Vec::new();
     for complete_first in [false, true] {

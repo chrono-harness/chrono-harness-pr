@@ -457,9 +457,9 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e5c580e211ada132c15bcb5c489cdd5d80f575b999e6ce56056b164d64640068 Project GitHub fields and readers into initial_runs, deliver_required, finish_required and resolve_pin. Encode check rows and unknown conclusions.
-pub(crate) fn evaluate_checks<'a>(
-    value: &Value,
+// verus-boundary cb97afda6fbe662b564ec7fb024b6c6990b977080d3bb27e43d5ba51bfff366e Project GitHub fields and readers into association, continuation, suite registration and required run decisions. Encode rows and diagnostics.
+pub(crate) fn evaluate_checks<'a, 'b>(
+    value: &'b Value,
     result: &mut Snapshot,
     head: &str,
     policy: CheckPolicy<'_>,
@@ -498,73 +498,88 @@ pub(crate) fn evaluate_checks<'a>(
     let mut suites: BTreeMap<u64, (Option<&str>, Vec<u64>)> = BTreeMap::new();
     let pr = &value["data"]["repository"]["pullRequest"];
     let base = field(pr, "/baseRefName")?;
-    let unique = |connection: &Value, allow_empty| {
-        let row = &connection["nodes"][0];
-        verified_snapshot::unique_association(
-            connection["totalCount"].as_u64(),
-            connection["pageInfo"]["hasNextPage"].as_bool(),
-            connection["nodes"].as_array().map(Vec::len),
-            row["number"] == result.number
-                && row["repository"]["nameWithOwner"] == repo
-                && row["headRefOid"] == head
-                && row["baseRefName"] == base,
-            allow_empty,
-        )
+    let target = verified_snapshot::Target {
+        number: result.number,
+        repo,
+        head,
+        base,
+        recorded: &result.pr_head_oid,
+        protected,
+        auto: args.auto_merge,
     };
-    let shared = !unique(&pr["headRef"]["associatedPullRequests"], false)
-        || !unique(
-            &commit["associatedPullRequests"],
-            result.head_repository != repo,
-        );
+    let first = verified_snapshot::PageIdentity {
+        created: &pr["createdAt"],
+        merge: &pr["potentialMergeCommit"],
+        branch_prs: &pr["headRef"]["associatedPullRequests"],
+        commit_prs: &commit["associatedPullRequests"],
+    };
+    let association = |connection: &'b Value| {
+        let row = &connection["nodes"][0];
+        verified_snapshot::Association {
+            count: connection["totalCount"].as_u64(),
+            more: connection["pageInfo"]["hasNextPage"].as_bool(),
+            rows: connection["nodes"].as_array().map(Vec::len),
+            number: row["number"].as_u64(),
+            repo: text_at(row, "/repository/nameWithOwner"),
+            head: text_at(row, "/headRefOid"),
+            base: text_at(row, "/baseRefName"),
+        }
+    };
+    let shared = verified_snapshot::shared_head(
+        &target,
+        &result.head_repository,
+        association(first.branch_prs),
+        association(first.commit_prs),
+    );
     let mut selected = Vec::new();
     let mut workflows = BTreeSet::new();
     let nodes;
     if !rollup.is_null() {
         let contexts = &rollup["contexts"];
         nodes = read_pages(contexts, |cursor| {
-            let mut raw = fetch(Query::Graphql(
-                QUERY,
-                vec![
-                    ("number", result.number.to_string()),
-                    ("head", head.into()),
-                    ("cursor", cursor.into()),
-                ],
-            ))?;
-            let base = field(value, "/data/repository/pullRequest/baseRefName")?;
-            let pr = &raw["data"]["repository"]["pullRequest"];
-            let initial = &value["data"]["repository"]["pullRequest"];
-            if pr["createdAt"] != initial["createdAt"]
-                || pr["potentialMergeCommit"] != initial["potentialMergeCommit"]
-                || pr["headRef"]["associatedPullRequests"]
-                    != initial["headRef"]["associatedPullRequests"]
-                || raw["data"]["repository"]["object"]["associatedPullRequests"]
-                    != commit["associatedPullRequests"]
-            {
-                return Err("check continuation identity mismatch".into());
-            }
-            if verified_snapshot::context_page(
-                field(&raw, "/data/repository/object/oid")?,
-                head,
-                text_at(pr, "/headRefOid"),
-                &result.pr_head_oid,
-                pr["number"].as_u64(),
-                result.number,
-                text_at(pr, "/baseRefName"),
-                base,
-                protected,
-                args.auto_merge,
-            )? {
-                let page = pull_request(&raw, repo, base, result.number)?;
-                verified_snapshot::continuation(
-                    page.state == result.state,
-                    page.head == head,
-                    page.branch == result.branch,
-                    page.head_repository == result.head_repository,
-                    page.draft == result.draft,
-                    page.mergeable == result.mergeable,
-                    page.auto_merge_enabled == result.auto_merge_enabled,
-                )?;
-            }
+            let mut raw = verified_snapshot::read_context(
+                &target,
+                &first,
+                cursor,
+                |number, head, cursor| {
+                    fetch(Query::Graphql(
+                        QUERY,
+                        vec![
+                            ("number", number.to_string()),
+                            ("head", head.into()),
+                            ("cursor", cursor.into()),
+                        ],
+                    ))
+                },
+                |raw| {
+                    let pr = &raw["data"]["repository"]["pullRequest"];
+                    verified_snapshot::ContextPage {
+                        identity: verified_snapshot::PageIdentity {
+                            created: &pr["createdAt"],
+                            merge: &pr["potentialMergeCommit"],
+                            branch_prs: &pr["headRef"]["associatedPullRequests"],
+                            commit_prs: &raw["data"]["repository"]["object"]["associatedPullRequests"],
+                        },
+                        commit: text_at(raw, "/data/repository/object/oid"),
+                        recorded: text_at(pr, "/headRefOid"),
+                        number: pr["number"].as_u64(),
+                        base: text_at(pr, "/baseRefName"),
+                    }
+                },
+                |a, b| a == b,
+                |raw, t| {
+                    let page = pull_request(raw, t.repo, t.base, t.number)?;
+                    Ok(verified_snapshot::Eligibility {
+                        state: page.state == result.state,
+                        head: page.head == t.head,
+                        branch: page.branch == result.branch,
+                        repo: page.head_repository == result.head_repository,
+                        draft: page.draft == result.draft,
+                        mergeable: page.mergeable == result.mergeable,
+                        queue: page.auto_merge_enabled == result.auto_merge_enabled,
+                    })
+                },
+            )?;
             Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
         })?;
         let mut origins = BTreeMap::new();
@@ -574,11 +589,10 @@ pub(crate) fn evaluate_checks<'a>(
             let (name, state) = match verified_snapshot::check_context(field(node, "/__typename")?)
             {
                 CheckContext::Run => {
-                    let id = verified_snapshot::positive_id(node["databaseId"].as_u64())
-                        .ok_or("invalid check ID")?;
-                    if !verified_snapshot::new_check_id(suites_by_check.get(&id).copied()) {
-                        return Err("duplicate check ID".into());
-                    }
+                    let id = verified_snapshot::fresh_check(
+                        &suites_by_check,
+                        node["databaseId"].as_u64(),
+                    )?;
                     let name = field(node, "/name")?;
                     let status = field(node, "/status")?;
                     let run_state = match verified_snapshot::check_run_state(
@@ -606,12 +620,9 @@ pub(crate) fn evaluate_checks<'a>(
                     let suite_id = verified_snapshot::positive_id(suite["databaseId"].as_u64())
                         .ok_or("invalid check suite ID")?;
                     let origin = (&suite["app"], &suite["workflowRun"]);
-                    if origins
-                        .insert(suite_id, origin)
-                        .is_some_and(|seen| seen != origin)
-                    {
-                        return Err("inconsistent check suite origin".into());
-                    }
+                    verified_snapshot::register_origin(&mut origins, suite_id, origin, |a, b| {
+                        a == b
+                    })?;
                     let key = text_at(suite, "/id");
                     let previous = suites.get(&suite_id);
                     let page_key = verified_snapshot::suite_page_key(
@@ -629,25 +640,38 @@ pub(crate) fn evaluate_checks<'a>(
                             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                             std::collections::btree_map::Entry::Vacant(entry) => {
                                 let all = read_pages(latest, |cursor| {
-                                    let mut reply = fetch(Query::Graphql(
-                                        SUITE_QUERY,
-                                        vec![("suite", key.into()), ("cursor", cursor.into())],
-                                    ))?;
-                                    let page = &mut reply["data"]["node"];
-                                    if (&page["app"], &page["workflowRun"]) != origin {
-                                        return Err("check suite origin changed".into());
-                                    }
-                                    verified_snapshot::suite_page(
-                                        field(page, "/id")?,
-                                        key,
-                                        page["databaseId"].as_u64(),
+                                    let mut reply = verified_snapshot::read_suite(
+                                        &target,
                                         suite_id,
-                                        text_at(page, "/commit/oid"),
-                                        head,
-                                        text_at(page, "/commit/repository/nameWithOwner"),
-                                        repo,
+                                        key,
+                                        cursor,
+                                        origin,
+                                        |key, cursor| {
+                                            fetch(Query::Graphql(
+                                                SUITE_QUERY,
+                                                vec![
+                                                    ("suite", key.into()),
+                                                    ("cursor", cursor.into()),
+                                                ],
+                                            ))
+                                        },
+                                        |raw| {
+                                            let page = &raw["data"]["node"];
+                                            verified_snapshot::SuitePage {
+                                                app: &page["app"],
+                                                run: &page["workflowRun"],
+                                                node: text_at(page, "/id"),
+                                                id: page["databaseId"].as_u64(),
+                                                commit: text_at(page, "/commit/oid"),
+                                                repo: text_at(
+                                                    page,
+                                                    "/commit/repository/nameWithOwner",
+                                                ),
+                                            }
+                                        },
+                                        |a, b| a == b,
                                     )?;
-                                    Ok(page["checkRuns"].take())
+                                    Ok(reply["data"]["node"]["checkRuns"].take())
                                 })?;
                                 entry.insert((latest, all))
                             }
@@ -667,12 +691,7 @@ pub(crate) fn evaluate_checks<'a>(
                     };
                     let mut latest_ids = BTreeSet::new();
                     for row in rows {
-                        let latest_id = verified_snapshot::positive_id(row["databaseId"].as_u64())
-                            .ok_or("invalid latest check ID")?;
-                        if !verified_snapshot::new_check_id(latest_ids.get(&latest_id).copied()) {
-                            return Err("duplicate latest check ID".into());
-                        }
-                        latest_ids.insert(latest_id);
+                        verified_snapshot::add_member(&mut latest_ids, row["databaseId"].as_u64())?;
                     }
                     let latest_ids: Vec<_> = latest_ids.into_iter().collect();
                     let selection = verified_snapshot::latest_check(
@@ -685,13 +704,14 @@ pub(crate) fn evaluate_checks<'a>(
                             .pointer("/pageInfo/endCursor")
                             .is_some_and(Value::is_null),
                     )?;
-                    suites_by_check.insert(id, suite_id);
-                    if let Some((_, previous)) = previous {
-                        if !verified_snapshot::canonical_set_equal(previous, &latest_ids) {
-                            return Err("inconsistent latest check set".into());
-                        }
-                    }
-                    suites.entry(suite_id).or_insert((key, latest_ids));
+                    verified_snapshot::bind_members(
+                        &mut suites_by_check,
+                        &mut suites,
+                        id,
+                        suite_id,
+                        key,
+                        latest_ids,
+                    )?;
                     match selection {
                         LatestCheck::Superseded => continue,
                         LatestCheck::Unresolved => empty_suite = true,
@@ -719,40 +739,27 @@ pub(crate) fn evaluate_checks<'a>(
             };
             let suite = &node["checkSuite"];
             let run = &suite["workflowRun"];
-            let app = verified_snapshot::positive_id(suite["app"]["databaseId"].as_u64());
-            let workflow = verified_snapshot::positive_id(run["workflow"]["databaseId"].as_u64());
-            let valid_run = workflow.is_some()
-                && verified_snapshot::positive_id(run["databaseId"].as_u64()).is_some()
-                && verified_snapshot::positive_id(run["runAttempt"].as_u64()).is_some()
-                && text_at(run, "/event").is_some_and(|event| !event.is_empty());
-            let origin = verified_snapshot::check_origin(
+            verified_snapshot::select_source(
+                &mut selected,
+                &mut workflows,
                 apps.get(name).copied().flatten(),
-                app,
-                suite.is_null(),
-                !run.is_null(),
-                valid_run,
                 shared,
-                run["event"] == "pull_request",
-            )?;
-            match origin {
-                verified_snapshot::Origin::Ignore => continue,
-                verified_snapshot::Origin::Commit => {}
-                verified_snapshot::Origin::PullRequest => {
-                    workflows.insert(workflow.ok_or("missing Actions workflow")?);
-                }
-            }
-            selected.push(verified_snapshot::RequiredRow {
+                verified_snapshot::CheckSource {
+                    app: suite["app"]["databaseId"].as_u64(),
+                    status: suite.is_null(),
+                    has_run: !run.is_null(),
+                    event: text_at(run, "/event"),
+                    workflow: run["workflow"]["databaseId"].as_u64(),
+                    suite: suite["databaseId"].as_u64(),
+                    run: run["databaseId"].as_u64(),
+                    attempt: run["runAttempt"].as_u64(),
+                    check: node["databaseId"].as_u64(),
+                },
                 slot,
                 name,
                 state,
-                empty: empty_suite,
-                origin,
-                workflow,
-                suite: suite["databaseId"].as_u64(),
-                run: run["databaseId"].as_u64(),
-                attempt: run["runAttempt"].as_u64(),
-                check: node["databaseId"].as_u64(),
-            });
+                empty_suite,
+            )?;
         }
     }
     let revision = verified_snapshot::RunRevision {
