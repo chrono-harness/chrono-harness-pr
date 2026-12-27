@@ -2986,8 +2986,6 @@ pub fn contains_check_id(ids: &[u64], id: u64) -> (present: bool)
     false
 }
 
-pub(crate) enum LatestCheck { Current, Superseded, Unresolved }
-
 /// Called after page completeness and ID validation. Only a protected open PR
 /// can wait for a fully described empty suite.
 pub(crate) fn latest_check(
@@ -3174,8 +3172,6 @@ pub(crate) fn unique_association(
     more == Some(false) && ((count == Some(1) && rows == Some(1) && matches)
         || (allow_empty && count == Some(0) && rows == Some(0)))
 }
-
-pub(crate) enum Origin { Ignore, Commit, PullRequest }
 
 /// A shared commit cannot attribute a push or an unidentified Actions check to a PR.
 pub(crate) fn check_origin(required: Option<u64>, app: Option<u64>, status: bool,
@@ -3554,6 +3550,11 @@ pub(crate) fn needs_attempt_job(selection: &LatestCheck, empty: bool, attempt: u
     matches!(selection, LatestCheck::Current) && !empty && attempt > 1
 }
 
+pub open spec fn keep_job(selection: LatestCheck, empty: bool, attempt: u64, found: bool) -> bool {
+    selection != LatestCheck::Superseded && (empty ||
+        (selection == LatestCheck::Current && (attempt <= 1 || found)))
+}
+
 /// Return whether the check still participates in the rollup. A superseded
 /// row establishes a requirement but cannot erase a newer job. Unfinished
 /// or missing reruns block their name even if another workflow succeeds.
@@ -3563,8 +3564,7 @@ pub(crate) fn track_job(jobs: &mut BTreeMap<(usize,u64),bool>,
 ) -> (keep: bool)
     requires btree_map_inv(old(jobs)), btree_set_inv(old(unresolved)),
     ensures btree_map_inv(final(jobs)), btree_set_inv(final(unresolved)),
-        keep == (selection != LatestCheck::Superseded && (empty ||
-            (selection == LatestCheck::Current && (attempt <= 1 || found)))),
+        keep == keep_job(selection, empty, attempt, found),
         final(unresolved)@ == if selection != LatestCheck::Superseded && !keep {
             old(unresolved)@.insert(key.0)
         } else { old(unresolved)@ },
@@ -3776,21 +3776,26 @@ fn valid_attempt<'a, R: 'a, I: Fn(&'a R) -> JobIdentity>(
 
 type AttemptCache<R> = BTreeMap<AttemptKey, BTreeMap<u64, R>>;
 
+// Thread the borrowed reader through cache misses without cloning rows or
+// sharing a mutable callback. A skipped read preserves the reader itself.
+type JobPage<S, R> = (S, Result<BTreeMap<u64, R>, String>);
+
 /// Keep the original index on success. A transport or identity error
 /// takes precedence over a missing check ID and never fills the cache.
 #[verifier::prophetic]
-pub open spec fn attempt_loaded<R, L, I>(
+pub open spec fn attempt_loaded<S, R, L, I>(
     before: Map<AttemptKey, BTreeMap<u64, R>>, after: Map<AttemptKey, BTreeMap<u64, R>>,
-    key: AttemptKey, read: L, identity: I, out: Result<(), String>,
+    key: AttemptKey, source: S, read: L, identity: I, out: (S, Result<(), String>),
 ) -> bool
-    where L: FnOnce(u64, u64) -> Result<BTreeMap<u64, R>, String>, I: Fn(&R) -> JobIdentity,
+    where L: FnOnce(S, u64, u64) -> JobPage<S, R>, I: Fn(&R) -> JobIdentity,
 {
-    if before.contains_key(key) { after == before && out.is_ok() }
+    if before.contains_key(key) { after == before && out == (source, Ok::<(),String>(())) }
     else {
-        exists|result: Result<BTreeMap<u64, R>, String>|
-            #[trigger] read.ensures((key.0, key.1), result) && match result {
-                Err(e) => after == before && out == Err::<(), String>(e),
-                Ok(jobs) => match out {
+        exists|result: JobPage<S, R>|
+            #[trigger] read.ensures((source, key.0, key.1), result)
+            && out.0 == result.0 && match result.1 {
+                Err(e) => after == before && out.1 == Err::<(), String>(e),
+                Ok(jobs) => match out.1 {
                     Err(e) => after == before && e@ == "Actions job attempt mismatch"@
                         && attempt_scan(jobs@, key, identity, false),
                     Ok(()) => after == before.insert(key, jobs)
@@ -3800,28 +3805,28 @@ pub open spec fn attempt_loaded<R, L, I>(
     }
 }
 
-fn load_attempt<R, L, I>(
-    cache: &mut AttemptCache<R>, key: AttemptKey, read: L, identity: I,
-) -> (out: Result<(), String>)
-    where L: FnOnce(u64, u64) -> Result<BTreeMap<u64, R>, String>, I: Fn(&R) -> JobIdentity,
-    requires btree_map_inv(old(cache)), !old(cache)@.contains_key(key) ==> read.requires((key.0,key.1)),
-        !old(cache)@.contains_key(key) ==> (forall|jobs:BTreeMap<u64,R>|
-            read.ensures((key.0,key.1),Ok(jobs)) ==> btree_map_inv(&jobs)),
+fn load_attempt<S, R, L, I>(
+    cache: &mut AttemptCache<R>, key: AttemptKey, source: S, read: L, identity: I,
+) -> (out: (S, Result<(), String>))
+    where L: FnOnce(S, u64, u64) -> JobPage<S, R>, I: Fn(&R) -> JobIdentity,
+    requires btree_map_inv(old(cache)), !old(cache)@.contains_key(key) ==> read.requires((source,key.0,key.1)),
+        !old(cache)@.contains_key(key) ==> (forall|next:S,jobs:BTreeMap<u64,R>|
+            read.ensures((source,key.0,key.1),(next,Ok(jobs))) ==> btree_map_inv(&jobs)),
         forall|row:&R| identity.requires((row,)),
     ensures btree_map_inv(final(cache)),
-        out.is_ok() ==> final(cache)@.contains_key(key),
-        out.is_ok() && !old(cache)@.contains_key(key) ==> btree_map_inv(&final(cache)@[key]),
-        attempt_loaded(old(cache)@, final(cache)@, key, read, identity, out),
+        out.1.is_ok() ==> final(cache)@.contains_key(key),
+        out.1.is_ok() && !old(cache)@.contains_key(key) ==> btree_map_inv(&final(cache)@[key]),
+        attempt_loaded(old(cache)@, final(cache)@, key, source, read, identity, out),
 {
-    if cache.contains_key(&key) { return Ok(()); }
-    let loaded = read(key.0, key.1);
-    assert(read.ensures((key.0, key.1), loaded));
-    let jobs = match loaded { Ok(rows) => rows, Err(e) => return Err(e) };
+    if cache.contains_key(&key) { return (source, Ok(())); }
+    let loaded = read(source, key.0, key.1);
+    assert(read.ensures((source, key.0, key.1), loaded));
+    let jobs = match loaded.1 { Ok(rows) => rows, Err(e) => return (loaded.0, Err(e)) };
     if !valid_attempt(&jobs, key, identity) {
-        return Err("Actions job attempt mismatch".to_string());
+        return (loaded.0, Err("Actions job attempt mismatch".to_string()));
     }
     cache.insert(key, jobs);
-    Ok(())
+    (loaded.0, Ok(()))
 }
 
 #[verifier::prophetic]
@@ -3842,45 +3847,56 @@ pub open spec fn job_lookup<R, P: Fn(&R) -> JobFields<'_>>(
     }
 }
 
+#[verifier::prophetic]
+pub open spec fn attempt_result<S, R, L, I, P>(
+    before: Map<AttemptKey, BTreeMap<u64, R>>, after: Map<AttemptKey, BTreeMap<u64, R>>,
+    key: AttemptKey, selection: LatestCheck, empty: bool, check: Option<u64>, name: &str, state: &str,
+    source: S, read: L, identity: I, project: P, out: (S, Result<bool, String>),
+) -> bool
+    where L: FnOnce(S, u64, u64) -> JobPage<S, R>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+{
+    if selection != LatestCheck::Current || empty || key.1 <= 1 {
+        after == before && out == (source, Ok::<bool,String>(false))
+    } else {
+        exists|load: (S, Result<(), String>)|
+            #[trigger] attempt_loaded(before, after, key, source, read, identity, load)
+            && out.0 == load.0 && match load.1 {
+                Err(e) => out.1 == Err::<bool,String>(e),
+                Ok(()) => after.contains_key(key) && btree_map_inv(&after[key])
+                    && job_lookup(after[key]@, check, name, state, project, out.1),
+            }
+    }
+}
+
 /// A cached attempt has already passed the full identity scan. On a miss,
 /// finish that scan before looking up exactly the requested check.
-pub(crate) fn find_attempt_job<R, L, I, P>(
+pub(crate) fn find_attempt_job<S, R, L, I, P>(
     cache: &mut AttemptCache<R>, key: AttemptKey, selection: &LatestCheck, empty: bool,
     check: Option<u64>, name: &str, state: &str,
-    read: L, identity: I, project: P,
-) -> (out: Result<bool, String>)
-    where L: FnOnce(u64, u64) -> Result<BTreeMap<u64, R>, String>,
+    source: S, read: L, identity: I, project: P,
+) -> (out: (S, Result<bool, String>))
+    where L: FnOnce(S, u64, u64) -> JobPage<S, R>,
         I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
     requires btree_map_inv(old(cache)),
         old(cache)@.contains_key(key) ==> btree_map_inv(&old(cache)@[key]),
         *selection == LatestCheck::Current && !empty && key.1 > 1
-            && !old(cache)@.contains_key(key) ==> read.requires((key.0,key.1)),
+            && !old(cache)@.contains_key(key) ==> read.requires((source,key.0,key.1)),
         *selection == LatestCheck::Current && !empty && key.1 > 1
-            && !old(cache)@.contains_key(key) ==> (forall|jobs:BTreeMap<u64,R>|
-                read.ensures((key.0,key.1),Ok(jobs)) ==> btree_map_inv(&jobs)),
+            && !old(cache)@.contains_key(key) ==> (forall|next:S,jobs:BTreeMap<u64,R>|
+                read.ensures((source,key.0,key.1),(next,Ok(jobs))) ==> btree_map_inv(&jobs)),
         forall|row:&R| identity.requires((row,)),
         forall|row:&R| project.requires((row,)),
     ensures btree_map_inv(final(cache)),
-        if *selection != LatestCheck::Current || empty || key.1 <= 1 {
-            final(cache)@ == old(cache)@ && out == Ok::<bool,String>(false)
-        } else {
-            exists|load: Result<(), String>|
-                #[trigger] attempt_loaded(old(cache)@, final(cache)@, key, read, identity, load)
-                && match load {
-                    Err(e) => out == Err::<bool,String>(e),
-                    Ok(()) => final(cache)@.contains_key(key) && btree_map_inv(&final(cache)@[key])
-                        && job_lookup(final(cache)@[key]@, check, name, state, project, out),
-                }
-        },
+        attempt_result(old(cache)@, final(cache)@, key, *selection, empty, check, name, state,
+            source, read, identity, project, out),
 {
-    if !needs_attempt_job(selection, empty, key.1) { return Ok(false); }
-    match load_attempt(cache, key, read, identity) {
-        Err(e) => return Err(e),
-        Ok(()) => {},
-    }
+    if !needs_attempt_job(selection, empty, key.1) { return (source, Ok(false)); }
+    let (next, result) = load_attempt(cache, key, source, read, identity);
+    if let Err(e) = result { return (next, Err(e)); }
     let id = match check {
         Some(id) => id,
-        None => return Err("missing check ID".to_string()),
+        None => return (next, Err("missing check ID".to_string())),
     };
     let jobs = cache.get(&key).unwrap();
     let row = match jobs.get(&id) {
@@ -3892,8 +3908,8 @@ pub(crate) fn find_attempt_job<R, L, I, P>(
         None => None,
     };
     match rerun_job(name, state, row) {
-        Ok(found) => Ok(found),
-        Err(e) => Err(e.to_string()),
+        Ok(found) => (next, Ok(found)),
+        Err(e) => (next, Err(e.to_string())),
     }
 }
 
@@ -3913,15 +3929,6 @@ pub(crate) fn target_sequence(number: u64, fresh: bool, target: bool)
 {
     if !fresh { return Err("duplicate Actions run number"); }
     if target { Ok(Some(number)) } else { Ok(None) }
-}
-
-pub(crate) struct ActionEvent {
-    pub(crate) suite: u64,
-    pub(crate) workflow: u64,
-    pub(crate) sequence: u64,
-    pub(crate) attempt: u64,
-    pub(crate) target: bool,
-    pub(crate) completed: bool,
 }
 
 /// A bad workflow status takes precedence over a duplicate number. Even a
@@ -3980,12 +3987,6 @@ pub(crate) fn next_sequence(previous: Option<u64>, number: u64) -> (next: u64)
     match previous { Some(n) if n > number => n, _ => number }
 }
 
-#[cfg_attr(not(verus_keep_ghost), derive(Default))]
-pub(crate) struct Events {
-    pub(crate) runs: BTreeMap<u64, ActionEvent>,
-    pub(crate) latest: BTreeMap<u64, u64>,
-}
-
 impl Events {
     pub(crate) closed spec fn valid(&self) -> bool {
         btree_map_inv(&self.runs) && btree_map_inv(&self.latest)
@@ -4015,29 +4016,36 @@ fn indexed_run(events: &Events, id: u64) -> (row: Option<(&ActionEvent, Option<u
     Some((event, last))
 }
 
+pub open spec fn run_result(events: &Events, id: u64, workflow: Option<u64>,
+    suite: Option<u64>, attempt: Option<u64>,
+) -> Result<Option<(LatestCheck, u64, u64)>, &'static str>
+{
+    if !events.runs@.contains_key(id) { Err("missing Actions run") }
+    else if workflow.is_none() { Err("missing Actions workflow") }
+    else if suite.is_none() { Err("invalid suite") }
+    else if attempt.is_none() { Err("missing run attempt") }
+    else {
+        let e = events.runs@[id];
+        if (suite, workflow, attempt) != (Some(e.suite), Some(e.workflow), Some(e.attempt)) {
+            Err("Actions suite or attempt mismatch")
+        } else if !e.target { Ok(None) }
+        else {
+            let state = if !events.latest@.contains_key(e.workflow)
+                || events.latest@[e.workflow] != e.sequence { LatestCheck::Superseded }
+            else if e.attempt > 1 && !e.completed { LatestCheck::Unresolved }
+            else { LatestCheck::Current };
+            Ok(Some((state, e.workflow, e.attempt)))
+        }
+    }
+}
+
 /// Identity errors precede filtering a foreign or superseded check. Hand
 /// the caller the same workflow and attempt for grouping and job lookup.
 pub(crate) fn required_run(events: &Events, id: u64, workflow: Option<u64>,
     suite: Option<u64>, attempt: Option<u64>,
 ) -> (out: Result<Option<(LatestCheck, u64, u64)>, &'static str>)
     requires events.valid(),
-    ensures out == if !events.runs@.contains_key(id) { Err("missing Actions run") }
-        else if workflow.is_none() { Err("missing Actions workflow") }
-        else if suite.is_none() { Err("invalid suite") }
-        else if attempt.is_none() { Err("missing run attempt") }
-        else {
-            let e = events.runs@[id];
-            if (suite, workflow, attempt) != (Some(e.suite), Some(e.workflow), Some(e.attempt)) {
-                Err("Actions suite or attempt mismatch")
-            } else if !e.target { Ok(None) }
-            else {
-                let state = if !events.latest@.contains_key(e.workflow)
-                    || events.latest@[e.workflow] != e.sequence { LatestCheck::Superseded }
-                else if e.attempt > 1 && !e.completed { LatestCheck::Unresolved }
-                else { LatestCheck::Current };
-                Ok(Some((state, e.workflow, e.attempt)))
-            }
-        },
+    ensures out == run_result(events, id, workflow, suite, attempt),
 {
     let (event, last) = match indexed_run(events, id) {
         None => return Err("missing Actions run"),
@@ -4442,8 +4450,50 @@ pub struct RequiredChecks<'a> {
     pub empty: BTreeSet<usize>,
     pub unresolved: BTreeSet<usize>,
 }
+
+pub enum LatestCheck { Current, Superseded, Unresolved }
+pub enum Origin { Ignore, Commit, PullRequest }
+
+pub struct ActionEvent {
+    pub suite: u64,
+    pub workflow: u64,
+    pub sequence: u64,
+    pub attempt: u64,
+    pub target: bool,
+    pub completed: bool,
 }
-pub(crate) use self::rollup_inputs::RequiredChecks;
+
+#[cfg_attr(not(verus_keep_ghost), derive(Default))]
+pub struct Events {
+    pub runs: BTreeMap<u64, ActionEvent>,
+    pub latest: BTreeMap<u64, u64>,
+}
+
+/// The original workflow and suite still identify the source at registration.
+/// Only PR runs need to consult the attempt index.
+pub struct RequiredRow<'a> {
+    pub slot: usize,
+    pub name: &'a str,
+    pub state: &'a str,
+    pub empty: bool,
+    pub origin: Origin,
+    pub workflow: Option<u64>,
+    pub suite: Option<u64>,
+    pub run: Option<u64>,
+    pub attempt: Option<u64>,
+    pub check: Option<u64>,
+}
+
+pub struct Delivery<'a, S, R> {
+    pub source: S,
+    pub cache: super::AttemptCache<R>,
+    pub jobs: BTreeMap<(usize,u64),bool>,
+    pub checks: RequiredChecks<'a>,
+    pub first: BTreeMap<usize,Option<u64>>,
+    pub seen: BTreeSet<(usize,u64)>,
+}
+}
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {
@@ -4494,6 +4544,15 @@ pub(crate) fn start_required<'a>() -> (out: (
     (checks, BTreeMap::new(), BTreeSet::new())
 }
 
+pub open spec fn accepts_source<'a>(
+    prior: Map<usize, &'a str>, first: Map<usize, Option<u64>>, seen: Set<(usize, u64)>,
+    slot: usize, state: &'a str, workflow: Option<u64>, suite: Option<u64>,
+) -> bool {
+    !prior.contains_key(slot) || (prior[slot]@ == "SUCCESS"@ && state@ == "SUCCESS"@
+        && workflow.is_some() && first.contains_key(slot) && first[slot] == workflow
+        && suite.is_some() && !seen.contains((slot, suite.unwrap())))
+}
+
 /// The first observation fixes the workflow for this required name.
 /// A later row may repeat success only from a different suite of that
 /// workflow. Empty suites signal a gap without supplying a source.
@@ -4511,10 +4570,7 @@ pub(crate) fn record_required<'a>(
         ({
             let prior = old(checks).observed@;
             let repeat = prior.contains_key(slot);
-            let accept = !repeat || (prior[slot]@ == "SUCCESS"@ && state@ == "SUCCESS"@
-                && workflow.is_some() && old(first)@.contains_key(slot)
-                && old(first)@[slot] == workflow
-                && suite.is_some() && !old(seen)@.contains((slot, suite.unwrap())));
+            let accept = accepts_source(prior, old(first)@, old(seen)@, slot, state, workflow, suite);
             let record = !empty && accept;
             &&& out == if empty || accept { Ok(()) } else { Err("empty or ambiguous check name") }
             &&& final(checks).observed@ == if record { prior.insert(slot, state) } else { prior }
@@ -4541,6 +4597,259 @@ pub(crate) fn record_required<'a>(
     if let Some(id) = suite { seen.insert((slot, id)); }
     checks.observed.insert(slot, state);
     Ok(())
+}
+
+impl<'a, S, R> Delivery<'a, S, R> {
+    pub open spec fn valid(&self) -> bool {
+        &&& self.checks.valid()
+        &&& btree_map_inv(&self.first) && btree_set_inv(&self.seen)
+        &&& btree_map_inv(&self.jobs) && btree_map_inv(&self.cache)
+        &&& forall|k:AttemptKey| self.cache@.contains_key(k) ==>
+            btree_map_inv(&#[trigger] self.cache@[k])
+    }
+}
+
+pub(crate) fn start_delivery<'a, S, R>(source: S) -> (d: Delivery<'a, S, R>)
+    ensures d.valid(), d.source == source, d.cache@.is_empty(), d.jobs@.is_empty(),
+        d.checks.observed@.is_empty(), d.checks.empty@.is_empty(), d.checks.unresolved@.is_empty(),
+        d.first@.is_empty(), d.seen@.is_empty(),
+{
+    let (checks, first, seen) = start_required();
+    Delivery { source, cache: BTreeMap::new(), jobs: BTreeMap::new(), checks, first, seen }
+}
+
+/// The first error does not supply a check. Skipping a source preserves every
+/// observation, including the first workflow and all already recorded suites.
+pub open spec fn registration<'a, S, R>(
+    row: &RequiredRow<'a>, before: &Delivery<'a,S,R>, after: &Delivery<'a,S,R>,
+    keep: Result<bool, String>, out: Result<(), String>,
+) -> bool {
+    let slot = row.slot;
+    let prior = before.checks.observed@;
+    let repeat = prior.contains_key(slot);
+    let accept = accepts_source(prior, before.first@, before.seen@, slot, row.state,
+        row.workflow, row.suite);
+    let record = keep == Ok::<bool,String>(true) && !row.empty && accept;
+    &&& match keep {
+        Err(e) => out == Err::<(),String>(e),
+        Ok(true) if !row.empty && !accept => out matches Err(e) && e@ == "empty or ambiguous check name"@,
+        _ => out.is_ok(),
+    }
+    &&& after.checks.empty@ == if keep == Ok::<bool,String>(true) && row.empty {
+        before.checks.empty@.insert(slot)
+    } else { before.checks.empty@ }
+    &&& after.checks.observed@ == if record { prior.insert(slot, row.state) } else { prior }
+    &&& after.first@ == if record && !repeat { before.first@.insert(slot, row.workflow) }
+        else { before.first@ }
+    &&& after.seen@ == if record && row.suite.is_some() {
+        before.seen@.insert((slot, row.suite.unwrap()))
+    } else { before.seen@ }
+}
+
+pub open spec fn unchanged_jobs<'a,S,R>(
+    before: &Delivery<'a,S,R>, after: &Delivery<'a,S,R>,
+) -> bool {
+    after.jobs@ == before.jobs@ && after.checks.unresolved@ == before.checks.unresolved@
+}
+
+#[verifier::prophetic]
+pub open spec fn tracked_result<'a,S,R,L,I,P>(
+    row: &RequiredRow<'a>, before: &Delivery<'a,S,R>, after: &Delivery<'a,S,R>,
+    selection: LatestCheck, workflow:u64, attempt:u64, read:L, identity:I, project:P,
+    reply: (S, Result<bool, String>), out: Result<(), String>,
+) -> bool
+    where L: FnOnce(S, u64, u64) -> JobPage<S,R>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+{
+    let key = (row.slot, workflow);
+    attempt_result(before.cache@, after.cache@,
+        (row.run.unwrap(), attempt), selection, row.empty, row.check, row.name,
+        row.state, before.source, read, identity, project, reply)
+    && reply.0 == after.source && match reply.1 {
+        Err(e) => unchanged_jobs(before, after)
+            && registration(row, before, after, Err(e), out),
+        Ok(found) => {
+            let keep = keep_job(selection, row.empty, attempt, found);
+            &&& after.checks.unresolved@ == if selection != LatestCheck::Superseded && !keep {
+                before.checks.unresolved@.insert(row.slot)
+            } else { before.checks.unresolved@ }
+            &&& after.jobs@ == before.jobs@.insert(key, if keep { !row.empty }
+                else { before.jobs@.contains_key(key) && before.jobs@[key] })
+            &&& registration(row, before, after, Ok(keep), out)
+        }
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn required_step<'a,S,R,L,I,P>(
+    events: &Events, row: &RequiredRow<'a>, before: &Delivery<'a,S,R>, after: &Delivery<'a,S,R>,
+    read: L, identity: I, project: P, out: Result<(), String>,
+) -> bool
+    where L: FnOnce(S, u64, u64) -> JobPage<S,R>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+{
+    let untouched = before.source == after.source && before.cache@ == after.cache@
+        && unchanged_jobs(before, after);
+    if row.origin != Origin::PullRequest {
+        untouched && registration(row, before, after, Ok(row.origin == Origin::Commit), out)
+    } else {
+        let run = match row.run {
+            Some(id) => run_result(events, id, row.workflow, row.suite, row.attempt),
+            None => Err("invalid Actions run"),
+        };
+        match run {
+            Err(e) => untouched && registration(row, before, after, Ok(false), Ok(()))
+                && (out matches Err(error) && error@ == e@),
+            Ok(None) => untouched && registration(row, before, after, Ok(false), out),
+            Ok(Some((selection, workflow, attempt))) => {
+                // A lookup error must be the original error. A successful lookup
+                // may still be rejected by registration.
+                ||| tracked_result(row, before, after, selection, workflow, attempt,
+                        read, identity, project, (after.source, Ok(false)), out)
+                ||| tracked_result(row, before, after, selection, workflow, attempt,
+                        read, identity, project, (after.source, Ok(true)), out)
+                ||| out.is_err() && tracked_result(row, before, after, selection, workflow, attempt,
+                        read, identity, project, (after.source, Err(out.unwrap_err())), out)
+            },
+        }
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn job_reader<S,R,L,I,P>(read: L, identity: I, project: P) -> bool
+    where L: FnOnce(S, u64, u64) -> JobPage<S,R>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+{
+    &&& forall|s:S,run:u64,a:u64| read.requires((s,run,a))
+    &&& forall|s:S,run:u64,a:u64,next:S,jobs:BTreeMap<u64,R>|
+        read.ensures((s,run,a),(next,Ok(jobs))) ==> btree_map_inv(&jobs)
+    &&& forall|job:&R| identity.requires((job,))
+    &&& forall|job:&R| project.requires((job,))
+}
+
+/// A foreign run never contributes a requirement. A local gap is tracked
+/// even when no observation may be registered for it.
+pub(crate) fn deliver_row<'a,S,R,L,I,P>(
+    events: &Events, row: &RequiredRow<'a>, mut d: Delivery<'a,S,R>,
+    read: L, identity: I, project: P,
+) -> (out: (Delivery<'a,S,R>, Result<(), String>))
+    where L: FnOnce(S, u64, u64) -> JobPage<S,R>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+    requires events.valid(), d.valid(), job_reader(read, identity, project),
+    ensures out.0.valid(), required_step(events, row, &d, &out.0, read, identity, project, out.1),
+{
+    match row.origin {
+        Origin::Ignore => return (d, Ok(())),
+        Origin::Commit => {},
+        Origin::PullRequest => {
+            let id = match row.run {
+                Some(id) => id,
+                None => return (d, Err("invalid Actions run".to_string())),
+            };
+            let (selection, workflow, attempt) = match required_run(
+                events, id, row.workflow, row.suite, row.attempt,
+            ) {
+                Err(e) => return (d, Err(e.to_string())),
+                Ok(None) => return (d, Ok(())),
+                Ok(Some(current)) => current,
+            };
+            let (next, lookup) = find_attempt_job(&mut d.cache, (id, attempt), &selection,
+                row.empty, row.check, row.name, row.state, d.source, read, identity, project);
+            d.source = next;
+            let found = match lookup {
+                Err(e) => return (d, Err(e)),
+                Ok(found) => found,
+            };
+            if !track_job(&mut d.jobs, &mut d.checks.unresolved, (row.slot, workflow),
+                selection, row.empty, attempt, found) {
+                return (d, Ok(()));
+            }
+        },
+    }
+    match record_required(&mut d.checks, &mut d.first, &mut d.seen, row.slot, row.state,
+        row.workflow, row.suite, row.empty) {
+        Err(e) => (d, Err(e.to_string())),
+        Ok(()) => (d, Ok(())),
+    }
+}
+
+/// States are proof-only. Every row before a failure succeeded in context
+/// order, including skipped rows. Only the failing row can supply the error.
+#[verifier::prophetic]
+pub open spec fn required_prefix<'a,S,R,L,I,P>(
+    events: &Events, rows: Seq<RequiredRow<'a>>, start: Delivery<'a,S,R>,
+    read: L, identity: I, project: P, states: Seq<Delivery<'a,S,R>>,
+) -> bool
+    where L: Fn(S, u64, u64) -> JobPage<S,R>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+{
+    &&& 0 < states.len() <= rows.len()+1
+    &&& states[0] == start
+    &&& forall|j:int| 0 <= j < states.len()-1 ==>
+        #[trigger] required_step(events, &rows[j], &states[j], &states[j+1],
+            read, identity, project, Ok(()))
+}
+
+#[verifier::prophetic]
+pub open spec fn required_scan<'a,S,R,L,I,P>(
+    events: &Events, rows: Seq<RequiredRow<'a>>, start: Delivery<'a,S,R>,
+    read: L, identity: I, project: P, states: Seq<Delivery<'a,S,R>>,
+    last: Delivery<'a,S,R>, out: Result<Delivery<'a,S,R>,String>,
+) -> bool
+    where L: Fn(S, u64, u64) -> JobPage<S,R>,
+        I: Fn(&R) -> JobIdentity, P: Fn(&R) -> JobFields<'_>,
+{
+    &&& required_prefix(events, rows, start, read, identity, project, states)
+    &&& match out {
+        Ok(d) => states.len() == rows.len()+1 && states.last() == d && last == d,
+        Err(e) => states.len() <= rows.len() && required_step(events, &rows[states.len()-1],
+            &states.last(), &last, read, identity, project, Err(e)),
+    }
+}
+
+pub(crate) fn deliver_required<'a,S,R,L,I,P>(
+    events: &Events, rows: &[RequiredRow<'a>], start: Delivery<'a,S,R>,
+    read: L, identity: I, project: P,
+) -> (out: Result<Delivery<'a,S,R>,String>)
+    where L: Fn(S, u64, u64) -> JobPage<S,R> + Copy,
+        I: Fn(&R) -> JobIdentity + Copy, P: Fn(&R) -> JobFields<'_> + Copy,
+    requires events.valid(), start.valid(), job_reader(read, identity, project),
+    ensures out matches Ok(d) ==> d.valid(),
+        exists|states:Seq<Delivery<'a,S,R>>, last:Delivery<'a,S,R>|
+            #[trigger] required_scan(events, rows@, start, read, identity, project, states, last, out),
+{
+    let ghost mut states = seq![start];
+    let mut d = start;
+    let mut i = 0;
+    while i < rows.len()
+        invariant
+            i <= rows.len(), events.valid(), d.valid(), job_reader(read, identity, project),
+            states.len() == i+1, d == states.last(),
+            required_prefix(events, rows@, start, read, identity, project, states),
+        decreases rows.len() - i,
+    {
+        let (next, result) = deliver_row(events, &rows[i], d, read, identity, project);
+        if let Err(e) = result {
+            assert(required_scan(events, rows@, start, read, identity, project, states, next, Err(e)));
+            return Err(e);
+        }
+        proof {
+            let before = states;
+            states = states.push(next);
+            assert forall|j:int| 0 <= j < states.len()-1 implies
+                #[trigger] required_step(events, &rows@[j], &states[j], &states[j+1],
+                    read, identity, project, Ok(())) by {
+                if j < i {
+                    assert(required_step(events, &rows@[j], &before[j], &before[j+1],
+                        read, identity, project, Ok(())));
+                }
+            }
+        }
+        d = next;
+        i += 1;
+    }
+    assert(required_scan(events, rows@, start, read, identity, project, states, d, Ok(d)));
+    Ok(d)
 }
 
 #[verifier::prophetic]
