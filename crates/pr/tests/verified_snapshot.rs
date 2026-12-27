@@ -2815,6 +2815,86 @@ fn only_a_complete_dependency_list_admits_the_link<'a>(oid:&'a str, version:&'a 
 }
 
 #[cfg(verus_keep_ghost)]
+fn missing_source_fields_depend_on_repository_identity(local:bool, has_repo:bool) {
+    proof { reveal_strlit("a"); reveal_strlit("b"); assert("a"@ != "b"@); }
+    let repo = if !has_repo { None } else if local { Some("a") } else { Some("b") };
+    let head = policy::run_head_matches(repo,"a","head",
+        || -> (h:Option<&'static str>) requires has_repo && local, ensures h == Some("head"), { Some("head") });
+    assert(head == (local && has_repo));
+    let result = policy::read_run_source(repo,"a","topic",
+        || -> (b:Option<&'static str>) requires has_repo && local, ensures b.is_none(), { None },
+        || -> (e:Option<&'static str>) requires has_repo && !local, ensures e.is_none(), { None });
+    if !has_repo {
+        assert(result matches Err(e) && e@ == "invalid remote field /head_repository/full_name"@);
+    } else if local {
+        assert(result matches Err(e) && e@ == "invalid remote field /head_branch"@);
+    } else {
+        assert(result matches Err(e) && e@ == "invalid remote field /event"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_readable_event_retains_the_real_source<'a>(repo:&'a str, branch:&'a str, event:&'a str) {
+    let result = policy::read_run_source(Some(repo),"x/y","topic",
+        || -> (b:Option<&'a str>) requires repo@ == "x/y"@, ensures b == Some(branch), { Some(branch) },
+        || -> (e:Option<&'a str>) ensures e == Some(event), { Some(event) });
+    assert(result == Ok::<_,&str>((repo@ == "x/y"@ && branch@ == "topic"@,event)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn fallback_needs_each_field_before_an_identity_verdict(step:u8) {
+    let origin = policy::RunSource { number:42, head:"head", branch:"topic", head_repository:"x/y", merged:false };
+    let rows = if step == 0 { None } else { Some((2usize,(None,None,None,None))) };
+    let result = policy::source_fallback(&origin,"x/y",true,false,false,false,"push",rows,
+        || -> (b:Option<&'static str>) requires step > 0, ensures b.is_some() == (step > 1),
+            { if step > 1 { Some("dev") } else { None } },
+        || -> (o:Option<&'static str>) requires step > 1, ensures o.is_some() == (step > 2),
+            { if step > 2 { Some("bad") } else { None } },
+        || -> (c:Option<&'static str>) requires step > 2, ensures c.is_some() == (step > 3),
+            { if step > 3 { Some("bad") } else { None } });
+    match step {
+        0 => assert(result matches Err(e) && e@ == "missing Actions associations"@),
+        1 => assert(result matches Err(e) && e@ == "invalid remote field /baseRefName"@),
+        2 => assert(result matches Err(e) && e@ == "invalid remote field /createdAt"@),
+        3 => assert(result matches Err(e) && e@ == "invalid remote field /created_at"@),
+        _ => assert(result matches Err(e) && e@ == "Actions run identity mismatch"@),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_unique_link_accepts_the_opening_second_but_not_an_earlier_one<'a>(
+    opened:&'a str, created:&'a str, shared:bool, number:u64, first:usize,
+)
+    requires policy::action_second(opened.spec_bytes()), policy::action_second(created.spec_bytes()),
+        first <= 20,
+        forall|i:int| 0 <= i < first ==> opened.spec_bytes()[i] == created.spec_bytes()[i],
+        first < 20 ==> opened.spec_bytes()[first as int] != created.spec_bytes()[first as int],
+{
+    let origin = policy::RunSource { number:42, head:"head", branch:"topic", head_repository:"fork", merged:true };
+    let row = (Some(number),Some("topic"),Some("head"),Some("dev"));
+    let result = policy::source_fallback(&origin,"x/y",shared,true,true,true,"pull_request",Some((1,row)),
+        || -> (b:Option<&'a str>) ensures b == Some("dev"), { Some("dev") },
+        || -> (o:Option<&'a str>) ensures o == Some(opened), { Some(opened) },
+        || -> (c:Option<&'a str>) ensures c == Some(created), { Some(created) });
+    proof {
+        let a = opened.spec_bytes();
+        let b = created.spec_bytes();
+        if first == 20 || a[first as int] < b[first as int] {
+            assert forall|i:int| 0 <= i < 20 && (forall|j:int| 0 <= j < i ==> a[j] == b[j])
+                implies a[i] <= b[i] by {
+                if i > first { assert(a[first as int] == b[first as int]); }
+            }
+            assert(policy::not_before(a,b));
+            assert(result.is_ok() == (!shared && number == 42));
+            assert(result.is_ok() ==> result.unwrap());
+        } else {
+            assert(policy::not_before(a,b) ==> a[first as int] <= b[first as int]);
+            assert(result matches Err(e) && e@ == "missing Actions merge evidence"@);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn empty_links_need_a_unique_fork_or_recorded_merge(shared: bool, fork: bool,
     merged: bool, absent: bool, since_open: bool) {
     let empty = policy::source_association(shared, None, fork, merged, absent);

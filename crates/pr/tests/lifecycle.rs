@@ -4802,6 +4802,98 @@ mod pr_event {
     }
 
     #[test]
+    fn run_source_skips_only_the_foreign_branch_and_preserves_fallback_errors() {
+        let check = |raw: Value, row: Value, error: Option<&str>| {
+            let host = Host::new(vec![api(raw), runs(vec![row])]);
+            let (exit, result) = host.status();
+            assert_eq!(host.calls().len(), 2, "{result}");
+            assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+            if let Some(reason) = error {
+                assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+                assert_eq!(result["error"], reason);
+                assert_eq!(result["checks"], json!([]));
+            } else {
+                assert_eq!((exit, result["outcome"].as_str()), (0, Some("passed")));
+                assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+            }
+        };
+        let raw = observation(false);
+        let mut missing = run(42, 500);
+        missing.as_object_mut().unwrap().remove("head_branch");
+        missing.as_object_mut().unwrap().remove("event");
+        check(
+            raw.clone(),
+            missing.clone(),
+            Some("invalid remote field /head_branch"),
+        );
+        missing["head_repository"]["full_name"] = json!("example/fork");
+        check(
+            raw.clone(),
+            missing.clone(),
+            Some("invalid remote field /event"),
+        );
+        missing["head_repository"] = Value::Null;
+        check(
+            raw.clone(),
+            missing,
+            Some("invalid remote field /head_repository/full_name"),
+        );
+
+        let mut no_time = raw.clone();
+        no_time["data"]["repository"]["pullRequest"]
+            .as_object_mut()
+            .unwrap()
+            .remove("createdAt");
+        let mut row = run(42, 500);
+        row.as_object_mut().unwrap().remove("created_at");
+        let links = row
+            .as_object_mut()
+            .unwrap()
+            .remove("pull_requests")
+            .unwrap();
+        // A matching local merge reference needs none of the fallback fields.
+        check(no_time.clone(), row.clone(), None);
+        row["referenced_workflows"] = json!([]);
+        check(
+            no_time.clone(),
+            row.clone(),
+            Some("missing Actions associations"),
+        );
+        row["pull_requests"] = links;
+        // An ambiguous link must not suppress a required field error.
+        check(
+            no_time,
+            row.clone(),
+            Some("invalid remote field /createdAt"),
+        );
+        check(
+            raw.clone(),
+            row.clone(),
+            Some("invalid remote field /created_at"),
+        );
+        row["pull_requests"].as_array_mut().unwrap().truncate(1);
+        for (created, expected) in [
+            (
+                "2026-01-01T23:59:59Z",
+                Some("missing Actions merge evidence"),
+            ),
+            ("2026-01-02T00:00:00Z", None),
+            ("2026-01-02T00:00:01Z", None),
+            (
+                "2026-01-02T00:00:01.1Z",
+                Some("missing Actions merge evidence"),
+            ),
+            (
+                "2026-01-02T00:00:01X",
+                Some("missing Actions merge evidence"),
+            ),
+        ] {
+            row["created_at"] = json!(created);
+            check(raw.clone(), row.clone(), expected);
+        }
+    }
+
+    #[test]
     fn merge_references_keep_the_first_error_across_dependencies_and_a_valid_link() {
         let mut row = run(42, 500);
         row["pull_requests"].as_array_mut().unwrap().truncate(1);
