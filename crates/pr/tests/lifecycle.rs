@@ -4069,6 +4069,75 @@ mod pr_event {
         assert!(host.waits().is_empty());
     }
 
+    fn check_action_fields(delayed: bool) {
+        let mut raw = observation(true);
+        let mut selected = run(42, 500);
+        if delayed {
+            raw["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+            selected = run(42, 857);
+            selected["workflow_id"] = json!(8);
+        }
+        let mut other = run(43, 499);
+        other["workflow_id"] = json!(9);
+        other["run_attempt"] = json!(3);
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let reject = |row: Value, expected: &str| {
+            let host = Host::new(vec![
+                api(raw.clone()),
+                runs(vec![row.clone(), other.clone()]),
+            ]);
+            let (exit, result) = if delayed {
+                host.watch(&args, b"")
+            } else {
+                host.status()
+            };
+            assert_eq!(result["error"], expected, "{row} -> {result}");
+            assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+            assert_eq!(result["checks"], json!([]));
+            assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+            let calls = host.calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1]["stdin"], "");
+            if delayed {
+                assert!(host.waits().is_empty());
+            }
+        };
+
+        // Repair one field at a time. JSON null is explicit, absence is not.
+        let mut row = selected.clone();
+        row.as_object_mut().unwrap().remove("status");
+        row.as_object_mut().unwrap().remove("run_number");
+        row["conclusion"] = json!(false);
+        reject(row.clone(), "invalid remote field /conclusion");
+        row["conclusion"] = Value::Null;
+        reject(row.clone(), "invalid remote field /status");
+        row["status"] = json!("completed");
+        reject(row.clone(), "unknown completed workflow conclusion");
+        row["status"] = json!("in_progress");
+        reject(row, "invalid Actions run ID");
+
+        // A valid neighbouring row and the run ID cannot supply missing identity.
+        for key in ["run_number", "check_suite_id", "run_attempt"] {
+            let mut row = selected.clone();
+            row.as_object_mut().unwrap().remove(key);
+            reject(row.clone(), "invalid Actions run ID");
+            for value in [json!(0), json!("1"), json!(1.5)] {
+                row[key] = value;
+                reject(row.clone(), "invalid Actions run ID");
+            }
+        }
+    }
+
+    #[test]
+    fn required_listing_keeps_action_field_errors() {
+        check_action_fields(false);
+    }
+
+    #[test]
+    fn deferred_listing_keeps_action_field_errors() {
+        check_action_fields(true);
+    }
+
     #[test]
     fn selected_run_scan_failure_survives_both_listing_paths() {
         let args = [&WATCH[..], &["--run", "857"]].concat();

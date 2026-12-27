@@ -2630,6 +2630,90 @@ fn selected_and_required_runs_share_a_workflow_but_not_a_foreign_maximum() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn explicit_null_allows_status_but_a_missing_conclusion_stops(null: bool, status: bool, head: bool) {
+    let fields = |key: &'static str| -> (v: (bool, Option<&'static str>))
+        requires key@ == "conclusion"@ || (null && key@ == "status"@)
+            || (null && status && key@ == "head_sha"@),
+        ensures v == if key@ == "conclusion"@ { (null,None) }
+            else if key@ == "status"@ { (false,if status { Some("queued") } else { None }) }
+            else { (false,if head { Some("live") } else { None }) },
+    {
+        if key == "conclusion" { (null,None) }
+        else if key == "status" { (false,if status { Some("queued") } else { None }) }
+        else { (false,if head { Some("live") } else { None }) }
+    };
+    let state = policy::action_outcome("live",fields);
+    if !null { assert(state == Err::<&str,&str>("invalid remote field /conclusion")); }
+    else if !status { assert(state == Err::<&str,&str>("invalid remote field /status")); }
+    else if !head { assert(state == Err::<&str,&str>("invalid remote field /head_sha")); }
+    else { assert(state matches Ok(label) && label@ == "pending"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn completed_fields_compare_the_observed_head_to_the_expected_head(current: bool) {
+    let fields = |key: &'static str| -> (v: (bool, Option<&'static str>))
+        ensures v == (false,Some(if key@ == "status"@ { "completed" }
+            else if key@ == "conclusion"@ { "success" } else { "observed" })),
+    {
+        (false,Some(if key == "status" { "completed" }
+            else if key == "conclusion" { "success" } else { "observed" }))
+    };
+    let state = policy::action_outcome(if current { "observed" } else { "different" },fields);
+    if current { assert(state matches Ok(s) && s@ == "passed"@); }
+    else { assert(state matches Ok(s) && s@ == "stale"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn action_identity_needs_the_suite_before_the_attempt(suite: u64, attempt: u64) {
+    let ids = |key: &'static str| -> (v: Option<u64>)
+        requires key@ == "check_suite_id"@ || (suite != 0 && key@ == "run_attempt"@),
+        ensures v == Some(if key@ == "check_suite_id"@ { suite } else { attempt }),
+    { Some(if key == "check_suite_id" { suite } else { attempt }) };
+    let pair = policy::action_identity(ids);
+    if suite == 0 || attempt == 0 { assert(pair == Err::<(u64,u64),&str>("invalid Actions run ID")); }
+    else { assert(pair == Ok::<_,&str>((suite,attempt))); }
+    let number = policy::action_number(|key: &'static str| -> (n: Option<u64>)
+        requires key@ == "run_number"@, ensures n == Some(attempt), { Some(attempt) });
+    if attempt == 0 { assert(number == Err::<u64,&str>("invalid Actions run ID")); }
+    else { assert(number == Ok::<u64,&str>(attempt)); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn selected_row_delivers_only_the_first_error_or_its_own_indexes(stage: u8, target: bool) {
+    let (mut events, mut seen) = policy::start_actions();
+    let selected = if stage == 0 { Err("source".to_string()) } else { Ok(target) };
+    let state = || -> (s: Result<&'static str,&'static str>)
+        requires stage > 0,
+        ensures s == if stage == 1 { Err("status") } else { Ok("pending") },
+    { if stage == 1 { Err("status") } else { Ok("pending") } };
+    let number = || -> (n: Result<u64,&'static str>)
+        requires stage > 1,
+        ensures n == if stage == 2 { Err("sequence") } else { Ok(53u64) },
+    { if stage == 2 { Err("sequence") } else { Ok(53) } };
+    let identity = || -> (p: Result<(u64,u64),&'static str>)
+        requires stage > 2,
+        ensures p == if stage == 3 { Err("identity") } else { Ok((557u64,3u64)) },
+    { if stage == 3 { Err("identity") } else { Ok((557,3)) } };
+    let result = policy::record_observation(&mut events,&mut seen,857,8,selected,state,number,identity);
+    if stage < 4 {
+        let reason = if stage == 0 { "source" } else if stage == 1 { "status" }
+            else if stage == 2 { "sequence" } else { "identity" };
+        assert(result matches Err(e) && e@ == reason@);
+        assert(seen@.is_empty() && events.runs@.is_empty() && events.latest@.is_empty());
+    } else {
+        assert(result.is_ok() && seen@.contains((8u64,53u64)) && events.runs@.contains_key(857u64));
+        let ghost row = events.runs@[857u64];
+        assert(row.sequence == 53 && row.suite == 557 && row.workflow == 8 && row.attempt == 3);
+        assert(!row.completed && row.target == target && events.latest@.contains_key(8u64) == target);
+        if target { assert(events.latest@[8u64] == 53); }
+        let again = policy::record_observation(&mut events,&mut seen,858,8,Ok(true),state,number,
+            || -> (p: Result<(u64,u64),&'static str>) requires stage < 4, { Err("too late") });
+        assert(again matches Err(e) && e@ == "duplicate Actions run number"@);
+        assert(events.runs@[857u64] == row && !events.runs@.contains_key(858u64));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn foreign_numbers_are_reserved_but_do_not_displace_target_runs() {
     let (mut events, mut seen) = policy::start_actions();
     let high = || -> (r: Result<u64,&'static str>) ensures r == Ok(900u64), { Ok(900) };

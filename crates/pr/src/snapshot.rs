@@ -355,7 +355,7 @@ fn run_target(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 882fc6f35d9d6f88dfa57f04206a964328b43b5831749d8639321fac9589e60c Project GitHub JSON and source observations into scan_actions and record_action.
+// verus-boundary 42f0897cb8183515d281df9b246efc8b5bb8cdac3da39f65dec4d2c01f50c892 Bind the selected GitHub row to its target and JSON field readers.
 fn action_events(
     pr: &Value,
     origin: &RunSource<'_>,
@@ -364,35 +364,30 @@ fn action_events(
     workflows: &BTreeSet<u64>,
     runs: &BTreeMap<u64, Value>,
 ) -> Result<Events, String> {
-    let id = |row: &Value, key: &str| {
-        verified_snapshot::positive_id(row[key].as_u64()).ok_or("invalid Actions run ID")
-    };
     let (events, _) = verified_snapshot::scan_actions(
         runs,
         workflows,
         verified_snapshot::start_actions(),
         |run| run["workflow_id"].as_u64(),
         |(mut events, mut sequences), run_id, workflow, run| {
-            let target = run_target(pr, origin, repo, shared, run)?;
-            let conclusion = match run.get("conclusion") {
-                Some(Value::Null) => "",
-                _ => field(run, "/conclusion")?,
-            };
-            let outcome = verified_snapshot::workflow_outcome(
-                field(run, "/status")?,
-                conclusion,
-                field(run, "/head_sha")?,
-                origin.head,
-            );
-            verified_snapshot::record_action(
+            let id = |key: &str| run[key].as_u64();
+            verified_snapshot::record_observation(
                 &mut events,
                 &mut sequences,
                 run_id,
                 workflow,
-                target,
-                outcome,
-                || id(run, "run_number"),
-                || Ok((id(run, "check_suite_id")?, id(run, "run_attempt")?)),
+                run_target(pr, origin, repo, shared, run),
+                || {
+                    verified_snapshot::action_outcome(origin.head, |key| {
+                        let value = run.get(key);
+                        (
+                            value.is_some_and(Value::is_null),
+                            value.and_then(Value::as_str),
+                        )
+                    })
+                },
+                || verified_snapshot::action_number(id),
+                || verified_snapshot::action_identity(id),
             )?;
             Ok((events, sequences))
         },
