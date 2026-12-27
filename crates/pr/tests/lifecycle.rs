@@ -3936,6 +3936,48 @@ mod pr_event {
     }
 
     #[test]
+    fn required_rerun_errors_stop_before_resolving_the_wake_up_run() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        // Repair one fault at a time. Even the final green row needs no wake-up.
+        for (bad_check, short_page, attempt, reads, error) in [
+            (true, true, 1, 1, Some("invalid completed check conclusion")),
+            (false, true, 1, 2, Some("incomplete Actions runs")),
+            (false, false, 1, 3, Some("Actions job attempt mismatch")),
+            (false, false, 2, 3, None),
+        ] {
+            let mut raw = observation(true);
+            let check = &mut raw.pointer_mut(CONTEXT_NODES).unwrap()[0];
+            check["checkSuite"]["workflowRun"]["runAttempt"] = json!(2);
+            if bad_check {
+                check["conclusion"] = json!("UNKNOWN");
+            }
+            let mut current = run(42, 500);
+            current["run_attempt"] = json!(2);
+            let mut listing = runs(vec![current]);
+            if short_page {
+                let mut page: Value =
+                    serde_json::from_str(listing["stdout"].as_str().unwrap()).unwrap();
+                page["total_count"] = json!(2);
+                listing["stdout"] = json!(page.to_string());
+            }
+            let host = Host::new(vec![api(raw), listing, jobs(attempt, 100)]);
+            let (exit, result) = host.watch(&args, b"");
+            let calls = host.calls();
+            assert_eq!(calls.len(), reads, "{result}");
+            assert_eq!(result["receipts"].as_array().unwrap().len(), reads);
+            assert!(host.waits().is_empty());
+            if let Some(reason) = error {
+                assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+                assert_eq!(result["error"], reason);
+                assert_eq!(result["checks"], json!([]));
+            } else {
+                assert_eq!((exit, result["outcome"].as_str()), (0, Some("passed")));
+                assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+            }
+        }
+    }
+
+    #[test]
     fn a_bad_continuation_stops_before_the_selected_run() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         let (first, mut last) = context_pages();

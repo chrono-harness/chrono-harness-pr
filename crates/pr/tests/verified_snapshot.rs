@@ -4264,6 +4264,158 @@ fn optional_members_precede_revision_and_no_workflow_skips_the_listing() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn an_earlier_context_or_inventory_error_cannot_become_a_wake_up_error() {
+    use policy::{ContextState, Delivery, Events, evaluate_required, start_contexts};
+    use std::collections::{BTreeMap,BTreeSet};
+    let head = "current".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:false, merge:None };
+    let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.1 matches Err(e) && e@ == if s == 1 { "inventory"@ } else { "wrong source"@ },
+    { (2, Err(if s == 1 { "inventory" } else { "wrong source" }.to_string())) };
+    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<Events,String>)
+        ensures r.is_err(), { Err("scan".to_string()) };
+    let jobs = |_:u8,_:u64,_:u64| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.1.is_err(), { (3,Err("jobs".to_string())) };
+    let id = |_:&u64| -> (r:(Option<u64>,Option<u64>,bool)) { (None,None,false) };
+    let finish = |d:Delivery<u8,u64>,_:Events,m:Option<BTreeMap<u64,u64>>|
+        -> (r:Result<Option<(u64,u64)>,String>)
+        ensures r matches Err(e) && e@ == if d.source == 1 && m.is_none() { "late"@ } else { "other"@ },
+    {
+        Err(if d.source == 1 && m.is_none() { "late" } else { "other" }.to_string())
+    };
+
+    let bad:Result<ContextState<u64,u8>,String> = Err("context".to_string());
+    let first = evaluate_required(bad,&rev,read,scan,jobs,id,rerun_fields,finish);
+    assert(first matches Err(e) && e@ == "context"@);
+
+    let mut incomplete = start_contexts::<u64,u8>(1);
+    let mut members = Vec::new();
+    members.push(100u64);
+    incomplete.suites.insert(200,(None,members));
+    incomplete.workflows.insert(7);
+    assert(incomplete.suites@.contains_key(200u64) && incomplete.suites@[200u64].1@[0] == 100u64);
+    assert(!policy::members_match(200,incomplete.suites@[200u64].1@,incomplete.owners@));
+    let gap = evaluate_required(Ok(incomplete),&rev,read,scan,jobs,id,rerun_fields,finish);
+    assert(gap matches Err(e) && e@ == "latest check missing from complete rollup"@);
+
+    let mut ready = start_contexts::<u64,u8>(1);
+    ready.workflows.insert(7);
+    let failed = evaluate_required(Ok(ready),&rev,read,scan,jobs,id,rerun_fields,finish);
+    assert(failed matches Err(e) && e@ == "inventory"@);
+    let empty = start_contexts::<u64,u8>(1);
+    let late = evaluate_required(Ok(empty),&rev,read,scan,jobs,id,rerun_fields,finish);
+    assert(late matches Err(e) && e@ == "late"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn the_listing_reader_reaches_the_job_and_the_same_report(fail:bool) {
+    use policy::{Delivery, Events, Origin, RequiredRow};
+    use std::collections::{BTreeMap,BTreeSet};
+    use vstd::std_specs::btree::{btree_map_inv,btree_set_inv};
+    let mut c = policy::start_contexts::<u64,u8>(1);
+    c.workflows.insert(7);
+    c.rows.push(RequiredRow { slot:0, name:"build", state:"SUCCESS", empty:false,
+        origin:Origin::PullRequest, run:Some(500), workflow:Some(7), suite:Some(200),
+        attempt:Some(2), check:Some(100) });
+    let head = "same".to_string();
+    let rev = policy::RunRevision { pr_head:&head, live:&head, shared:false, merge:None };
+    let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == if s == 1 { 2u8 } else { 0u8 },
+            r.1 matches Ok(m) && btree_map_inv(&m) && m@.contains_key(857u64) && m@[857u64] == 8,
+    {
+        let mut m = BTreeMap::new();
+        m.insert(500,7);
+        m.insert(857,8);
+        (if s == 1 { 2 } else { 0 }, Ok(m))
+    };
+    let scan = |keys:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<Events,String>)
+        requires btree_set_inv(keys),
+        ensures if keys@.contains(7u64) {
+            r matches Ok(ev) && ev.valid() && ev.runs@.contains_key(500u64)
+                && ev.runs@[500u64].suite == 200 && ev.runs@[500u64].attempt == 2
+                && ev.runs@[500u64].workflow == 7 && ev.runs@[500u64].target
+                && ev.runs@[500u64].completed && ev.runs@[500u64].sequence == 17
+                && ev.latest@.contains_key(7u64) && ev.latest@[7u64] == 17
+        } else { r.is_err() },
+    {
+        if !keys.contains(&7) { return Err("scan".to_string()); }
+        let (mut ev, mut seen) = policy::start_actions();
+        let number = || -> (n:Result<u64,&'static str>) ensures n == Ok(17u64), { Ok(17) };
+        let ids = || -> (p:Result<(u64,u64),&'static str>) ensures p == Ok((200u64,2u64)), { Ok((200,2)) };
+        let added = policy::record_action(&mut ev,&mut seen,500,7,true,Ok("passed"),number,ids);
+        assert(added.is_ok());
+        Ok(ev)
+    };
+    let jobs = |s:u8,id:u64,a:u64| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == if s == 2 && id == 500 && a == 2 { 3u8 } else { 0u8 },
+            if fail { r.1 matches Err(e) && e@ == "denied"@ }
+            else { r.1 matches Ok(m) && btree_map_inv(&m) && m@.is_empty() },
+    {
+        let next = if s == 2 && id == 500 && a == 2 { 3 } else { 0 };
+        (next, if fail { Err("denied".to_string()) } else { Ok(BTreeMap::new()) })
+    };
+    let identity = |_:&u64| -> (r:(Option<u64>,Option<u64>,bool)) { (None,None,false) };
+    let finish = |d:Delivery<u8,u64>, ev:Events, listing:Option<BTreeMap<u64,u64>>|
+        -> (r:Result<Option<(u64,u64)>,String>)
+        requires d.valid(), ev.valid(), listing matches Some(m) ==> btree_map_inv(&m),
+        ensures if d.source == 3 && d.checks.unresolved@.contains(0usize)
+            && d.jobs@.contains_key((0usize,7u64)) && !d.jobs@[(0usize,7u64)]
+            && (listing matches Some(m) && m@.contains_key(857u64) && m@[857u64] == 8) {
+            policy::pinned(&ev,500,r)
+        } else { r.is_err() },
+    {
+        if d.source == 3 && d.checks.unresolved.contains(&0)
+            && d.jobs.get(&(0,7)) == Some(&false) {
+            if let Some(m) = listing {
+                if m.get(&857) == Some(&8) {
+                    return match policy::selected_run_pin(&ev,500) {
+                        Ok(pin) => Ok(Some(pin)),
+                        Err(e) => Err(e.to_string()),
+                    };
+                }
+            }
+        }
+        Err("wrong report".to_string())
+    };
+    let result = policy::evaluate_required(Ok(c),&rev,read,scan,jobs,identity,rerun_fields,finish);
+    proof {
+        let initial = choose|x:(u8,Result<(Events,Option<BTreeMap<u64,u64>>),String>)|
+            #[trigger] policy::initial_observation(&c.suites,&c.owners,&c.workflows,&rev,c.source,read,scan,x)
+            && policy::required_delivery(c.rows@,x,jobs,identity,rerun_fields,finish,result);
+        assert(c.workflows@.contains(7u64));
+        assert(initial.0 == 2 && initial.1.is_ok());
+        let (events,listing) = initial.1.unwrap();
+        assert(listing matches Some(m) && m@.contains_key(857u64) && m@[857u64] == 8);
+        let (start,states,last,delivery) = choose|s:Delivery<u8,u64>, steps:Seq<Delivery<u8,u64>>,
+                end:Delivery<u8,u64>, r:Result<Delivery<u8,u64>,String>|
+            #[trigger] policy::required_scan(&events,c.rows@,s,jobs,identity,rerun_fields,steps,end,r)
+            && s.source == 2 && s.cache@.is_empty() && s.jobs@.is_empty()
+            && s.checks.unresolved@.is_empty()
+            && match r {
+                Err(e) => result == Err::<Option<(u64,u64)>,String>(e),
+                Ok(d) => d.valid() && finish.ensures((d,events,listing),result),
+            };
+        assert(policy::run_result(&events,500,Some(7),Some(200),Some(2))
+            == Ok::<_,&str>(Some((policy::LatestCheck::Current,7u64,2u64))));
+        if states.len() > 1 {
+            assert(policy::required_step(&events,&c.rows@[0],&states[0],&states[1],
+                jobs,identity,rerun_fields,Ok(())));
+            assert(!fail);
+            assert(states[1].source == 3 && states[1].checks.unresolved@.contains(0usize));
+            assert(states[1].jobs@.contains_key((0usize,7u64)) && !states[1].jobs@[(0usize,7u64)]);
+        } else {
+            assert(delivery.is_err());
+            assert(fail);
+        }
+    }
+    if fail {
+        assert(result matches Err(e) && e@ == "denied"@);
+    } else {
+        assert(result == Ok::<_,String>(Some((7u64,2u64))));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn initial_listing_delivers_the_scanned_rows_and_keeps_the_first_error() {
     use std::collections::{BTreeMap,BTreeSet};
     use vstd::std_specs::btree::{btree_map_inv,btree_set_inv};

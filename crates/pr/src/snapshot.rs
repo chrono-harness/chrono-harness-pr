@@ -430,7 +430,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8cf7c711a76b4cb027bd0988ec550b0b1b80cbe3b1c196adc95a07ba51162a93 Supply JSON projections, readers and required job evaluation to open_checks and deliver_rollup. Encode rows and diagnostics.
+// verus-boundary f0a842ffc6c9d4ba22db14c30ea440e79bed279cdc86404b3643d94cbf437acb Project JSON, supply readers to open_checks and evaluate_required, and render the report and pin through deliver_rollup.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -554,14 +554,7 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 association(first.branch_prs),
                 association(first.commit_prs),
             );
-            let verified_snapshot::ContextState {
-                source,
-                suites,
-                owners: suites_by_check,
-                workflows,
-                rows: selected,
-                ..
-            } = verified_snapshot::collect_contexts(
+            let contexts = verified_snapshot::collect_contexts(
                 &nodes,
                 target.head,
                 target.protected,
@@ -632,7 +625,7 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 },
                 |a, b| a == b,
                 |row| row["databaseId"].as_u64(),
-            )?;
+            );
             let revision = verified_snapshot::RunRevision {
                 pr_head: &result.pr_head_oid,
                 live: &result.head,
@@ -643,20 +636,11 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 let rows = action_rows("workflow_runs", Query::Runs, fetch);
                 (fetch, rows)
             };
-            let (source, initial) = verified_snapshot::initial_runs(
-                &suites,
-                &suites_by_check,
-                &workflows,
+            verified_snapshot::evaluate_required(
+                contexts,
                 &revision,
-                source,
                 read,
                 |keys, rows| action_events(pr, &origin, repo, shared, keys, rows),
-            );
-            let (events, listing) = initial?;
-            let delivered = verified_snapshot::deliver_required(
-                &events,
-                &selected,
-                verified_snapshot::start_delivery(source),
                 |fetch, run, attempt| {
                     let page = action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch);
                     (fetch, page)
@@ -675,37 +659,39 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                         job["conclusion"].as_str(),
                     )
                 },
-            )?;
-            let mut checks = delivered.checks;
-            let selection = verified_snapshot::finish_required(
-                required,
-                &delivered.jobs,
-                &mut checks,
-                legacy_receipt,
-                state,
-                &result.mergeable,
-                &mut result.checks,
-                |name, state| json!({"name":name,"state":state}),
-                &mut result.empty_latest,
-                &mut result.outcome,
-                &mut result.defer_queue,
-                shared,
-                args.values.contains_key("--run"),
-                events,
-                listing,
+                |delivered, events, listing| {
+                    let mut checks = delivered.checks;
+                    let selection = verified_snapshot::finish_required(
+                        required,
+                        &delivered.jobs,
+                        &mut checks,
+                        legacy_receipt,
+                        state,
+                        &result.mergeable,
+                        &mut result.checks,
+                        |name, state| json!({"name":name,"state":state}),
+                        &mut result.empty_latest,
+                        &mut result.outcome,
+                        &mut result.defer_queue,
+                        shared,
+                        args.values.contains_key("--run"),
+                        events,
+                        listing,
+                    )
+                    .map_err(|raw| format!("unknown check conclusion {raw}"))?;
+                    let (_, pin) = verified_snapshot::resolve_pin(
+                        selection,
+                        prior,
+                        || args.run_id(),
+                        &revision,
+                        delivered.source,
+                        read,
+                        |row| row["workflow_id"].as_u64(),
+                        |workflows, rows| action_events(pr, &origin, repo, shared, workflows, rows),
+                    );
+                    pin
+                },
             )
-            .map_err(|raw| format!("unknown check conclusion {raw}"))?;
-            let (_, pin) = verified_snapshot::resolve_pin(
-                selection,
-                prior,
-                || args.run_id(),
-                &revision,
-                delivered.source,
-                read,
-                |row| row["workflow_id"].as_u64(),
-                |workflows, rows| action_events(pr, &origin, repo, shared, workflows, rows),
-            );
-            pin
         },
     )
 }

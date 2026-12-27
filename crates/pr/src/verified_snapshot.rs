@@ -6466,12 +6466,16 @@ impl<'a, S, R> Delivery<'a, S, R> {
         &&& forall|k:AttemptKey| self.cache@.contains_key(k) ==>
             btree_map_inv(&#[trigger] self.cache@[k])
     }
+
+    pub open spec fn empty(&self, source:S) -> bool {
+        &&& self.source == source && self.cache@.is_empty() && self.jobs@.is_empty()
+        &&& self.checks.observed@.is_empty() && self.checks.empty@.is_empty()
+        &&& self.checks.unresolved@.is_empty() && self.first@.is_empty() && self.seen@.is_empty()
+    }
 }
 
 pub(crate) fn start_delivery<'a, S, R>(source: S) -> (d: Delivery<'a, S, R>)
-    ensures d.valid(), d.source == source, d.cache@.is_empty(), d.jobs@.is_empty(),
-        d.checks.observed@.is_empty(), d.checks.empty@.is_empty(), d.checks.unresolved@.is_empty(),
-        d.first@.is_empty(), d.seen@.is_empty(),
+    ensures d.valid(), d.empty(source),
 {
     let (checks, first, seen) = start_required();
     Delivery { source, cache: BTreeMap::new(), jobs: BTreeMap::new(), checks, first, seen }
@@ -7096,11 +7100,39 @@ fn read_runs<R,S,L>(rev: &RunRevision, source: S, read: L)
     read(source)
 }
 
+type InitialRuns<S,R> = (S,Result<(Events,Option<BTreeMap<u64,R>>),String>);
+
+#[verifier::prophetic]
+pub open spec fn initial_observation<K,R,S,L,A>(
+    suites: &BTreeMap<u64,(K,Vec<u64>)>, owners: &BTreeMap<u64,u64>,
+    workflows: &BTreeSet<u64>, rev: &RunRevision, source: S, read: L, scan: A, out: InitialRuns<S,R>,
+) -> bool
+    where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+          A: FnOnce(&BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
+{
+    if !suites_complete(suites@,owners@) {
+        out.0 == source && (out.1 matches Err(e) && e@ == "latest check missing from complete rollup"@)
+    } else if workflows@.is_empty() {
+        out.0 == source && (out.1 matches Ok((ev,None)) && ev.runs@.is_empty() && ev.latest@.is_empty())
+    } else if !rev.current() {
+        out.0 == source && (out.1 matches Err(e) && e@ == "missing current merge revision"@)
+    } else {
+        match out.1 {
+            Ok((events,Some(rows))) => read.ensures((source,),(out.0,Ok(rows)))
+                && scan.ensures((workflows,&rows),Ok(events)),
+            Ok((_,None)) => false,
+            Err(e) => read.ensures((source,),(out.0,Err(e))) ||
+                exists|rows:BTreeMap<u64,R>| #[trigger] read.ensures((source,),(out.0,Ok(rows)))
+                    && scan.ensures((workflows,&rows),Err(e)),
+        }
+    }
+}
+
 /// Check every suite before requesting Actions. Retain exactly the rows used to build the index.
 pub(crate) fn initial_runs<K,R,S,L,A>(
     suites: &BTreeMap<u64,(K,Vec<u64>)>, owners: &BTreeMap<u64,u64>,
     workflows: &BTreeSet<u64>, rev: &RunRevision, source: S, read: L, scan: A,
-) -> (out: (S, Result<(Events,Option<BTreeMap<u64,R>>),String>))
+) -> (out: InitialRuns<S,R>)
     where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
           A: FnOnce(&BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
     requires btree_map_inv(suites), btree_map_inv(owners), btree_set_inv(workflows),
@@ -7110,22 +7142,7 @@ pub(crate) fn initial_runs<K,R,S,L,A>(
         forall|rows:&BTreeMap<u64,R>, events:Events| scan.ensures((workflows,rows),Ok(events)) ==> events.valid(),
     ensures
         out.1 matches Ok((events,m)) ==> events.valid() && (m matches Some(rows) ==> btree_map_inv(&rows)),
-        if !suites_complete(suites@,owners@) {
-            out.0 == source && (out.1 matches Err(e) && e@ == "latest check missing from complete rollup"@)
-        } else if workflows@.is_empty() {
-            out.0 == source && (out.1 matches Ok((ev,None)) && ev.runs@.is_empty() && ev.latest@.is_empty())
-        } else if !rev.current() {
-            out.0 == source && (out.1 matches Err(e) && e@ == "missing current merge revision"@)
-        } else {
-            match out.1 {
-                Ok((events,Some(rows))) => read.ensures((source,),(out.0,Ok(rows)))
-                    && scan.ensures((workflows,&rows),Ok(events)),
-                Ok((_,None)) => false,
-                Err(e) => read.ensures((source,),(out.0,Err(e))) ||
-                    exists|rows:BTreeMap<u64,R>| #[trigger] read.ensures((source,),(out.0,Ok(rows)))
-                        && scan.ensures((workflows,&rows),Err(e)),
-            }
-        },
+        initial_observation(suites,owners,workflows,rev,source,read,scan,out),
 {
     if !complete_suites(suites, owners) {
         return (source, Err("latest check missing from complete rollup".to_string()));
@@ -7146,6 +7163,74 @@ pub(crate) fn initial_runs<K,R,S,L,A>(
         Err(e) => Err(e),
         Ok(events) => Ok((events,Some(rows))),
     })
+}
+
+/// The initial listing and its event index stay paired through every required row.
+/// Only a successful scan gives the report builder its updated reader and jobs.
+#[verifier::prophetic]
+pub open spec fn required_delivery<'a,S,R,J,I,P,F>(
+    rows: Seq<RequiredRow<'a>>, initial: InitialRuns<S,R>,
+    jobs:J, identity:I, project:P, finish:F, out:PinResult,
+) -> bool
+    where J: Fn(S,u64,u64) -> JobPage<S,R>, I: Fn(&R) -> JobIdentity,
+          P: Fn(&R) -> JobFields<'_>,
+          F: FnOnce(Delivery<'a,S,R>,Events,Option<BTreeMap<u64,R>>) -> PinResult,
+{
+    match initial.1 {
+        Err(e) => out == Err::<Pin,String>(e),
+        Ok((events,listing)) => exists|start:Delivery<'a,S,R>, states:Seq<Delivery<'a,S,R>>,
+            last:Delivery<'a,S,R>, result:Result<Delivery<'a,S,R>,String>|
+            #[trigger] required_scan(&events,rows,start,jobs,identity,project,states,last,result)
+            && (listing matches Some(m) ==> btree_map_inv(&m))
+            && start.valid() && start.empty(initial.0)
+            && match result {
+                Err(e) => out == Err::<Pin,String>(e),
+                Ok(d) => d.valid() && finish.requires((d,events,listing)) && finish.ensures((d,events,listing),out),
+            },
+    }
+}
+
+pub(crate) fn evaluate_required<'a,T,S,R,L,A,J,I,P,F>(
+    contexts: Result<ContextState<'a,T,S>,String>, rev:&RunRevision, read:L, scan:A,
+    jobs:J, identity:I, project:P, finish:F,
+) -> (out: PinResult)
+    where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
+          A: FnOnce(&BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
+          J: Fn(S,u64,u64) -> JobPage<S,R> + Copy, I: Fn(&R) -> JobIdentity + Copy,
+          P: Fn(&R) -> JobFields<'_> + Copy,
+          F: FnOnce(Delivery<'a,S,R>,Events,Option<BTreeMap<u64,R>>) -> PinResult,
+    requires
+        contexts matches Ok(c) ==> c.valid(),
+        forall|s:S| read.requires((s,)),
+        forall|s:S,t:S,m:BTreeMap<u64,R>| read.ensures((s,),(t,Ok(m))) ==> btree_map_inv(&m),
+        forall|k:&BTreeSet<u64>,m:&BTreeMap<u64,R>|
+            btree_set_inv(k) && btree_map_inv(m) ==> scan.requires((k,m)),
+        forall|k:&BTreeSet<u64>,m:&BTreeMap<u64,R>,ev:Events| scan.ensures((k,m),Ok(ev)) ==> ev.valid(),
+        job_reader(jobs,identity,project),
+        forall|d:Delivery<'a,S,R>, ev:Events, m:Option<BTreeMap<u64,R>>|
+            d.valid() && ev.valid() && (m matches Some(page) ==> btree_map_inv(&page))
+                ==> finish.requires((d,ev,m)),
+    ensures match contexts {
+        Err(e) => out == Err::<Pin,String>(e),
+        Ok(c) => exists|initial:InitialRuns<S,R>|
+            #[trigger] initial_observation(&c.suites,&c.owners,&c.workflows,rev,c.source,read,scan,initial)
+            && required_delivery(c.rows@,initial,jobs,identity,project,finish,out),
+    },
+{
+    let ContextState { source, owners, suites, rows, workflows, .. } = match contexts {
+        Err(e) => return Err(e),
+        Ok(c) => c,
+    };
+    let initial = initial_runs(&suites,&owners,&workflows,rev,source,read,scan);
+    let (events,listing) = match initial.1 {
+        Err(e) => return Err(e),
+        Ok(pair) => pair,
+    };
+    let start = start_delivery(initial.0);
+    match deliver_required(&events,&rows,start,jobs,identity,project) {
+        Err(e) => Err(e),
+        Ok(d) => finish(d,events,listing),
+    }
 }
 
 #[verifier::prophetic]
