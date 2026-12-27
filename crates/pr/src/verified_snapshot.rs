@@ -1253,7 +1253,7 @@ pub fn receipt_detail(outcome: &str, expected: &str, head: &str, complete: bool,
             else if complete && outcome@ == "timeout"@ { Ok(ReceiptDetail::Timeout) }
             else { Err("incomplete terminal evidence") }),
         head@ == expected@ && outcome@ == "passed"@ && result != Ok(ReceiptDetail::Green)
-            ==> result.is_err(),
+            ==> result == Err("incomplete terminal evidence"),
 {
     if watch_green(outcome, expected, head, complete, states) { return Ok(ReceiptDetail::Green); }
     if !same_text(head, expected) {
@@ -1525,6 +1525,221 @@ pub fn confirmed_requirements(unchanged: bool, expired: bool) -> (ok: bool)
 pub fn request_after_green(requested: bool, open: bool, ready: bool, queued: bool) -> (send: bool)
     ensures send == (requested && open && ready && !queued),
 { requested && open && ready && !queued }
+
+mod watch_inputs {
+/// A receipt can request the pinned merge only after live requirements were confirmed.
+/// Keep the expected head with the request, never with an unverified status row.
+pub enum WatchVerdict<'a> {
+    Reply(&'static str, String),
+    Merge(&'a str),
+}
+
+pub enum WatchFields<'a> {
+    Plain,
+    Observed(&'a str),
+    Conflict,
+    Failed(&'a str, &'a str),
+    TimedOut(usize, usize),
+}
+
+pub struct WatchInput<'a> {
+    pub outcome: &'a str,
+    pub names: &'a [&'a str],
+    pub states: &'a [&'a str],
+    pub required: &'a [String],
+    pub observed: &'a str,
+    pub deadline: bool,
+    pub legacy: bool,
+    pub requested: bool,
+    pub open: bool,
+    pub ready: bool,
+    pub queued: bool,
+}
+
+}
+pub(crate) use self::watch_inputs::{WatchInput, WatchFields, WatchVerdict};
+
+spec fn policy_rows(raw: Seq<&str>, mode: bool, rows: Seq<&str>) -> bool {
+    rows.len() == raw.len() && forall|i:int| 0 <= i < raw.len() ==>
+        (#[trigger] rows[i])@ == receipt_state_spec(raw[i]@, mode)
+}
+
+fn receipt_states<'a>(raw: &[&'a str], legacy: bool) -> (rows: Vec<&'a str>)
+    ensures policy_rows(raw@, legacy, rows@),
+{
+    let mut rows = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len()
+        invariant rows@.len() == i, i <= raw.len(),
+            forall|j:int| 0 <= j < i ==> (#[trigger] rows@[j])@ == receipt_state_spec(raw@[j]@, legacy),
+        decreases raw.len() - i,
+    {
+        rows.push(receipt_state(raw[i], legacy));
+        i += 1;
+    }
+    rows
+}
+
+#[verifier::prophetic]
+pub open spec fn printed<'a, 'h, F: FnOnce(WatchFields<'a>) -> String>(
+    format: F, fields: WatchFields<'a>, label: Seq<char>, out: Result<WatchVerdict<'h>, &'static str>,
+) -> bool {
+    out matches Ok(WatchVerdict::Reply(text, body)) && text@ == label && format.ensures((fields,), body)
+}
+
+impl<'a> WatchInput<'a> {
+    pub open spec fn complete(&self) -> bool {
+        self.names.len() == self.required.len() && self.states.len() == self.required.len()
+            && forall|i:int| 0 <= i < self.names.len() ==>
+                (#[trigger] self.names@[i])@ == self.required@[i]@
+    }
+
+    pub open spec fn failed(&self, i:int) -> bool {
+        check_class_spec(receipt_state_spec(self.states@[i]@, self.legacy)) == CheckClass::Failed
+    }
+
+    #[verifier::prophetic]
+    pub open spec fn decision<'h, F: FnOnce(WatchFields<'a>) -> String>(
+        &self, expected: &'h str, format: F, out: Result<WatchVerdict<'h>, &'static str>,
+    ) -> bool {
+        if self.observed@ != expected@ {
+            if self.deadline && self.legacy {
+                printed(format, WatchFields::Observed(self.observed), "timeout"@, out)
+            } else if self.outcome@ == "stale"@ {
+                printed(format, WatchFields::Observed(self.observed), "stale"@, out)
+            } else { out == Err("head mismatch") }
+        } else if self.outcome@ == "passed"@ {
+            if self.complete() && self.states.len() > 0 && (forall|i:int| 0 <= i < self.states.len() ==>
+                    receipt_state_spec((#[trigger] self.states@[i])@, self.legacy) == "SUCCESS"@) {
+                if self.requested && self.open && self.ready && !self.queued {
+                    out == Ok(WatchVerdict::Merge(expected))
+                } else { printed(format, WatchFields::Plain, "green"@, out) }
+            } else { out == Err("incomplete terminal evidence") }
+        } else if self.outcome@ == "closed"@ {
+            printed(format, WatchFields::Plain, "closed"@, out)
+        } else if self.outcome@ == "conflict"@ {
+            printed(format, WatchFields::Conflict, "red"@, out)
+        } else if self.complete() && self.outcome@ == "failed"@ {
+            if forall|i:int| 0 <= i < self.states.len() ==> !(#[trigger] self.failed(i)) {
+                out == Err("no failed context")
+            } else {
+                exists|i:int| 0 <= i < self.states.len() && (#[trigger] self.failed(i))
+                    && (forall|j:int| 0 <= j < i ==> !(#[trigger] self.failed(j)))
+                    && printed(format, WatchFields::Failed(self.names@[i], self.states@[i]), "red"@, out)
+            }
+        } else if self.complete() && self.outcome@ == "timeout"@ {
+            let p = pending_prefix(self.states@, self.states@.len(), false);
+            let m = pending_prefix(self.states@, self.states@.len(), true);
+            if p == 0 && m == 0 { out == Err("missing pending observation") }
+            else { printed(format, WatchFields::TimedOut(p as usize, m as usize), "timeout"@, out) }
+        } else { out == Err("incomplete terminal evidence") }
+    }
+
+    pub(crate) fn verdict<'h, F: FnOnce(WatchFields<'a>) -> String>(
+        &self, expected: &'h str, format: F,
+    ) -> (out: Result<WatchVerdict<'h>, &'static str>)
+        requires forall|fields: WatchFields<'a>| format.requires((fields,)),
+        ensures self.decision(expected, format, out),
+    {
+        let complete = complete_rows(self.names, self.states.len(), self.required);
+        let policy = receipt_states(self.states, self.legacy);
+        assert(complete == self.complete());
+        proof {
+            assert((forall|i:int| 0 <= i < self.states.len() ==>
+                receipt_state_spec((#[trigger] self.states@[i])@, self.legacy) == "SUCCESS"@) ==
+                    (forall|i:int| 0 <= i < policy.len() ==> (#[trigger] policy@[i])@ == "SUCCESS"@)) by {
+                if forall|i:int| 0 <= i < policy.len() ==> (#[trigger] policy@[i])@ == "SUCCESS"@ {
+                    assert forall|j:int| 0 <= j < self.states.len() implies
+                        receipt_state_spec((#[trigger] self.states@[j])@, self.legacy) == "SUCCESS"@ by {
+                        assert(policy@[j]@ == "SUCCESS"@);
+                    }
+                }
+            }
+        }
+        let detail = match receipt_detail(self.outcome, expected, self.observed, complete,
+            &policy, self.deadline, self.legacy) {
+            Err(e) => return Err(e),
+            Ok(detail) => detail,
+        };
+        let label = receipt_label(&detail);
+        let fields = match detail {
+            ReceiptDetail::Green => {
+                if request_after_green(self.requested, self.open, self.ready, self.queued) {
+                    return Ok(WatchVerdict::Merge(expected));
+                }
+                WatchFields::Plain
+            },
+            ReceiptDetail::LegacyDeadline | ReceiptDetail::Stale => WatchFields::Observed(self.observed),
+            ReceiptDetail::Closed => WatchFields::Plain,
+            ReceiptDetail::Conflict => WatchFields::Conflict,
+            ReceiptDetail::Failure => {
+                let i = match first_failed_check(&policy) {
+                    Some(i) => i,
+                    None => {
+                        assert forall|j:int| 0 <= j < self.states.len() implies !(#[trigger] self.failed(j)) by {
+                            assert(check_class_spec(policy@[j]@) != CheckClass::Failed);
+                        }
+                        return Err("no failed context");
+                    },
+                };
+                assert(self.failed(i as int));
+                assert forall|j:int| 0 <= j < i implies !(#[trigger] self.failed(j)) by {
+                    assert(check_class_spec(policy@[j]@) != CheckClass::Failed);
+                }
+                WatchFields::Failed(self.names[i], self.states[i])
+            },
+            ReceiptDetail::Timeout => match timeout_counts(self.states) {
+                Ok((p, m)) => WatchFields::TimedOut(p, m),
+                Err(e) => return Err(e),
+            },
+        };
+        let body = format(fields);
+        assert(format.ensures((fields,), body));
+        Ok(WatchVerdict::Reply(label, body))
+    }
+}
+
+/// Keep the original observation error or receipt. Resolve the PR number
+/// lazily and use that number and the confirmed head for the only write.
+pub(crate) fn finish_watch<'h, S, N, M>(
+    client: S, step: &mut &'static str, verdict: Result<WatchVerdict<'h>, String>,
+    number: N, send: M,
+) -> (out: (S, Result<(&'static str, String), String>))
+    where N: FnOnce() -> Result<u64, String>, M: FnOnce(S, u64, &'h str) -> (S, Result<(), String>),
+    requires number.requires(()), forall|n:u64, h:&'h str| send.requires((client,n,h)),
+    ensures match verdict {
+        Err(e) => *final(step) == *old(step) && out == (client, Err::<(&'static str,String),String>(e)),
+        Ok(WatchVerdict::Reply(label, body)) => *final(step) == *old(step)
+            && out == (client, Ok::<(&'static str,String),String>((label, body))),
+        Ok(WatchVerdict::Merge(head)) => *final(step) == "auto-merge"
+            && exists|id:Result<u64,String>| #[trigger] number.ensures((), id) && match id {
+                Err(e) => out == (client, Err::<(&'static str,String),String>(e)),
+                Ok(n) => exists|sent:(S,Result<(),String>)| #[trigger] send.ensures((client,n,head),sent)
+                    && out.0 == sent.0 && match sent.1 {
+                        Err(e) => out.1 == Err(e),
+                        Ok(()) => out.1 matches Ok((label,body)) && label@ == "green"@ && body@.len() == 0,
+                    },
+            },
+    },
+{
+    let head = match verdict {
+        Err(e) => return (client, Err(e)),
+        Ok(WatchVerdict::Reply(label, body)) => return (client, Ok((label, body))),
+        Ok(WatchVerdict::Merge(head)) => head,
+    };
+    *step = "auto-merge";
+    let id = number();
+    assert(number.ensures((), id));
+    let n = match id { Ok(n) => n, Err(e) => return (client, Err(e)) };
+    let ghost before = client;
+    let sent = send(client, n, head);
+    assert(send.ensures((before,n,head), sent));
+    let (next, reply) = sent;
+    match reply {
+        Err(e) => (next, Err(e)),
+        Ok(()) => (next, Ok(("green", String::new()))),
+    }
+}
 
 /// A request already visible on this PR needs no second mutation.
 pub(crate) fn queue_target(enabled: bool, id: Option<&str>)
