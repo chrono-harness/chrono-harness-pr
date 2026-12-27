@@ -1709,6 +1709,151 @@ fn context_pages() -> (Value, Value) {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn terminal_heads_precede_closed_conflict_and_check_reads() {
+    for (state, head, code, outcome) in [
+        ("CLOSED", OTHER, 4, "stale"),
+        ("CLOSED", HEAD, 1, "closed"),
+        ("OPEN", OTHER, 4, "stale"),
+        ("OPEN", HEAD, 1, "conflict"),
+    ] {
+        for broken in [false, true] {
+            let (mut raw, last) = context_pages();
+            let repo = &mut raw["data"]["repository"];
+            let pr = &mut repo["pullRequest"];
+            pr["state"] = json!(state);
+            pr["headRefOid"] = json!(head);
+            pr["headRef"]["target"]["oid"] = json!(head);
+            pr["mergeable"] = json!("CONFLICTING");
+            if broken {
+                repo["object"] = Value::Null;
+            }
+            let host = Host::new(vec![api(raw), api(last)]);
+            let (exit, result) = host.status();
+            assert_eq!(
+                (exit, result["outcome"].as_str()),
+                (code, Some(outcome)),
+                "{result}"
+            );
+            assert_eq!(result["pr"], 42);
+            assert_eq!(result["pr_state"], state);
+            assert_eq!(result["expected_head"], HEAD);
+            assert_eq!(result["observed_head"], head);
+            assert_eq!(result["mergeable"], "CONFLICTING");
+            assert_eq!(result["checks"], json!([]));
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (1, 1)
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn commit_errors_win_over_missing_rollup_even_with_allowed_conflict() {
+    for (oid, error) in [
+        (Value::Null, "invalid remote field /oid"),
+        (json!(OTHER), "check commit does not match expected head"),
+    ] {
+        for allow in [false, true] {
+            let mut raw = snapshot();
+            let repo = &mut raw["data"]["repository"];
+            repo["object"] = json!({"oid":oid});
+            if allow {
+                repo["pullRequest"]["mergeable"] = json!("CONFLICTING");
+            }
+            let host = Host::new(vec![api(raw)]);
+            let (code, result) = if allow {
+                host.run(&[
+                    "pr-status",
+                    "--pr",
+                    "42",
+                    "--head-sha",
+                    HEAD,
+                    "--allow-conflict",
+                ])
+            } else {
+                host.status()
+            };
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{result}"
+            );
+            assert_eq!(result["error"], error);
+            assert_eq!(result["checks"], json!([]));
+            assert_eq!(
+                (
+                    host.calls().len(),
+                    result["receipts"].as_array().unwrap().len()
+                ),
+                (1, 1)
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn absent_malformed_and_null_rollups_have_distinct_results() {
+    for (object, code, outcome, error) in [
+        (
+            json!({"oid":HEAD}),
+            2,
+            "unknown",
+            Some("missing check rollup field"),
+        ),
+        (
+            json!({"oid":HEAD,"statusCheckRollup":false}),
+            2,
+            "unknown",
+            Some("invalid check page nodes"),
+        ),
+        (
+            json!({"oid":HEAD,"statusCheckRollup":null}),
+            3,
+            "pending",
+            None,
+        ),
+    ] {
+        let mut raw = snapshot();
+        raw["data"]["repository"]["object"] = object;
+        let host = Host::new(vec![api(raw)]);
+        let (exit, result) = host.status();
+        assert_eq!(
+            (exit, result["outcome"].as_str()),
+            (code, Some(outcome)),
+            "{result}"
+        );
+        assert_eq!(result["error"].as_str(), error);
+        if error.is_some() {
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            assert_eq!(
+                result["checks"],
+                json!([{"name":"chrono / collection","state":"MISSING"}])
+            );
+        }
+        let calls = host.calls();
+        assert_eq!(
+            (calls.len(), result["receipts"].as_array().unwrap().len()),
+            (1, 1)
+        );
+        assert_eq!(calls[0]["stdin"], "");
+        assert!(
+            calls[0]["args"]
+                .as_array()
+                .unwrap()
+                .ends_with(&[json!("-f"), json!(format!("head={HEAD}"))])
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn a_single_check_page_validates_present_counts_after_nodes_and_page_info() {
     let path = "/data/repository/object/statusCheckRollup/contexts";
     for count in [Value::Null, json!("1"), json!(2), json!(1)] {

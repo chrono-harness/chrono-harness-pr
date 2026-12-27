@@ -3542,6 +3542,103 @@ fn an_unmatched_name_needs_an_empty_suite_and_a_valid_source_to_hold() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn stale_precedes_closed_and_open_conflict_without_a_check_read() {
+    use policy::{RollupInput,Target,open_checks};
+    proof { reveal_strlit("live"); reveal_strlit("pin"); }
+    let read = |_:u8,_:&Target,_:&u8| -> (r:(u8,Result<Vec<u8>,String>))
+        ensures r.0 == 99, { (99,Err("unexpected read".to_string())) };
+    let mut outcome = "before";
+    let stale = RollupInput { observed:"live", state:"CLOSED", mergeable:"CONFLICTING", allow_conflict:false,
+        commit:None, rollup:None, base:None, number:42, repo:"r", head:"pin", recorded:"pin", protected:true, auto:false };
+    let (s,r) = open_checks(stale,&mut outcome,1u8,read);
+    assert(s == 1 && r == Ok(None) && outcome@ == "stale"@);
+    let closed = RollupInput { observed:"pin", state:"CLOSED", mergeable:"CONFLICTING", allow_conflict:true,
+        commit:None, rollup:None, base:None, number:42, repo:"r", head:"pin", recorded:"live", protected:false, auto:true };
+    let (s,r) = open_checks(closed,&mut outcome,2u8,read);
+    assert(s == 2 && r == Ok(None) && outcome@ == "closed"@);
+    let conflict = RollupInput { observed:"pin", state:"OPEN", mergeable:"CONFLICTING", allow_conflict:false,
+        commit:None, rollup:None, base:None, number:42, repo:"r", head:"pin", recorded:"live", protected:false, auto:true };
+    let (s,r) = open_checks(conflict,&mut outcome,3u8,read);
+    assert(s == 3 && r == Ok(None) && outcome@ == "conflict"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn allowed_conflict_keeps_the_first_invalid_check_field() {
+    use policy::{RollupInput,Target,open_checks};
+    proof { reveal_strlit("old"); reveal_strlit("pin"); }
+    let read = |_:u8,_:&Target,_:&u8| -> (r:(u8,Result<Vec<u8>,String>))
+        ensures r.0 == 99, { (99,Err("unexpected read".to_string())) };
+    let mut outcome = "unchanged";
+    let invalid = RollupInput { observed:"pin", state:"OPEN", mergeable:"CONFLICTING", allow_conflict:true,
+        commit:None, rollup:None, base:None, number:42, repo:"r", head:"pin", recorded:"old", protected:false, auto:false };
+    let (s,r) = open_checks(invalid,&mut outcome,4u8,read);
+    assert(s == 4 && outcome@ == "unchanged"@ && (r matches Err(e) && e@ == "invalid remote field /oid"@));
+    let stale_commit = RollupInput { observed:"pin", state:"OPEN", mergeable:"CONFLICTING", allow_conflict:true,
+        commit:Some("old"), rollup:None, base:None, number:42, repo:"r", head:"pin", recorded:"old", protected:false, auto:false };
+    let (s,r) = open_checks(stale_commit,&mut outcome,5u8,read);
+    assert(s == 5 && outcome@ == "unchanged"@ && (r matches Err(e) && e@ == "check commit does not match expected head"@));
+    let absent = RollupInput { observed:"pin", state:"OPEN", mergeable:"CONFLICTING", allow_conflict:true,
+        commit:Some("pin"), rollup:None, base:None, number:42, repo:"r", head:"pin", recorded:"old", protected:false, auto:false };
+    let (s,r) = open_checks(absent,&mut outcome,6u8,read);
+    assert(s == 6 && outcome@ == "unchanged"@ && (r matches Err(e) && e@ == "missing check rollup field"@));
+    let page = 9u8;
+    let no_base = RollupInput { observed:"pin", state:"OPEN", mergeable:"CONFLICTING", allow_conflict:true,
+        commit:Some("pin"), rollup:Some((true,&page)), base:None, number:42, repo:"r", head:"pin", recorded:"old", protected:false, auto:false };
+    let (s,r) = open_checks(no_base,&mut outcome,7u8,read);
+    assert(s == 7 && outcome@ == "unchanged"@ && (r matches Err(e) && e@ == "invalid remote field /baseRefName"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn null_rollup_returns_the_bound_target_and_empty_rows_without_reading() {
+    use policy::{RollupInput,Target,open_checks};
+    let page = 7u8;
+    let input = RollupInput { observed:"head", state:"OPEN", mergeable:"MERGEABLE", allow_conflict:false,
+        commit:Some("head"), rollup:Some((true,&page)), base:Some("dev"), number:31, repo:"source",
+        head:"head", recorded:"record", protected:true, auto:false };
+    let mut outcome = "pending";
+    let (s,r) = open_checks(input,&mut outcome,4u8,
+        |_:u8,_:&Target,_:&u8| -> (reply:(u8,Result<Vec<u8>,String>))
+            ensures reply.0 == 99, { (99,Err("unexpected read".to_string())) });
+    assert(s == 4 && outcome@ == "pending"@);
+    assert(r matches Ok(Some((t,rows))) && rows@.len() == 0 && t.number == 31
+        && t.repo@ == "source"@ && t.base@ == "dev"@ && t.head@ == "head"@
+        && t.recorded@ == "record"@ && t.protected && !t.auto);
+}
+
+#[cfg(verus_keep_ghost)]
+fn check_reader_receives_the_target_and_returns_the_same_rows_or_error(fail:bool) {
+    use policy::{RollupInput,Target,open_checks};
+    let page = 9u8;
+    let input = RollupInput { observed:"head", state:"OPEN", mergeable:"CONFLICTING", allow_conflict:true,
+        commit:Some("head"), rollup:Some((false,&page)), base:Some("dev"), number:31, repo:"source",
+        head:"head", recorded:"record", protected:false, auto:true };
+    let read = |s:u8,t:&Target,p:&u8| -> (r:(u8,Result<Vec<u8>,String>))
+        ensures
+            r.0 == if s == 4 && *p == 9 && t.number == 31 && t.repo@ == "source"@ && t.base@ == "dev"@
+                && t.head@ == "head"@ && t.recorded@ == "record"@ && !t.protected && t.auto { 5u8 } else { 99 },
+            if fail { r.1 matches Err(e) && e@ == "cannot read page"@ }
+            else { r.1 matches Ok(rows) && rows@ == seq![9u8,2u8] },
+        {
+            let next = if s == 4 && *p == 9 && t.number == 31 && t.repo == "source" && t.base == "dev"
+                && t.head == "head" && t.recorded == "record" && !t.protected && t.auto { 5 } else { 99 };
+            let mut rows = Vec::new();
+            rows.push(9); rows.push(2);
+            assert(rows@ =~= seq![9u8,2u8]);
+            if fail { (next,Err("cannot read page".to_string())) } else { (next,Ok(rows)) }
+        };
+    let mut outcome = "before";
+    let (s,r) = open_checks(input,&mut outcome,4u8,read);
+    assert(s == 5 && outcome@ == "before"@);
+    if fail {
+        assert(r matches Err(e) && e@ == "cannot read page"@);
+    } else {
+        assert(r matches Ok(Some((t,rows))) && rows@ == seq![9u8,2u8] && t.number == 31
+            && t.repo@ == "source"@ && t.base@ == "dev"@ && t.head@ == "head"@
+            && t.recorded@ == "record"@ && !t.protected && t.auto);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn single_check_pages_reject_bad_counts_and_keep_the_first_error() {
     use policy::{CheckPage,check_pages};
     let read = |_:u8,_:&String| -> (r:(u8,Result<CheckPage<u8>,String>))
