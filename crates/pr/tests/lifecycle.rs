@@ -4962,6 +4962,63 @@ mod pr_event {
         }
     }
 
+    fn check_context_identity(watch: bool) {
+        let check = |raw: Value, expected: Option<&str>| {
+            let host = Host::new(vec![api(raw)]);
+            let (exit, result) = if watch {
+                host.watch(&WATCH, b"")
+            } else {
+                host.status()
+            };
+            if let Some(reason) = expected {
+                assert_eq!(result["error"], reason, "{result}");
+                assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+                assert_eq!(result["checks"], json!([]));
+            } else {
+                assert_eq!(
+                    (exit, result["outcome"].as_str()),
+                    (0, Some("passed")),
+                    "{result}"
+                );
+                assert_eq!(result["checks"][0]["state"], "SUCCESS");
+            }
+            assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+            assert_eq!(host.calls().len(), 1);
+            if watch {
+                assert!(host.waits().is_empty());
+            }
+        };
+
+        // A non-Actions check has no run. A malformed run is still present.
+        let inconsistent = Some("inconsistent Actions identity");
+        let mut other = snapshot();
+        check(other.clone(), None);
+        other.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"] = json!(false);
+        check(other, inconsistent);
+
+        // A suite ID cannot certify the App, even when both could be positive.
+        let mut missing = snapshot();
+        missing.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["app"] = Value::Null;
+        check(missing, Some("missing required check App"));
+
+        // Preserve the JSON type of the attempt, even for a valid decimal.
+        let mut actions = required_push_checks(&[(200, NAME, "SUCCESS")]);
+        check(actions.clone(), None);
+        actions.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+            json!("1");
+        check(actions, inconsistent);
+    }
+
+    #[test]
+    fn status_keeps_context_ids_and_nulls_on_their_own_node() {
+        check_context_identity(false);
+    }
+
+    #[test]
+    fn watch_keeps_context_ids_and_nulls_on_their_own_node() {
+        check_context_identity(true);
+    }
+
     fn check_workflow_reference(delayed: bool) {
         let mut raw = observation(delayed);
         let mut selected = run(42, if delayed { 857 } else { 500 });

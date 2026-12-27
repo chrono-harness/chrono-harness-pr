@@ -4615,6 +4615,79 @@ pub(crate) fn start_contexts<'a,T,S>(source:S) -> (d:ContextState<'a,T,S>)
         cache:BTreeMap::new(), rows:Vec::new(), workflows:BTreeSet::new() }
 }
 
+/// Keep the App and workflow run used for attribution identical to the two
+/// objects saved for suite pagination. JSON type tests belong to the readers.
+pub(crate) fn project_context<'a,T:'a,C,F,U,N,H,P>(
+    node:&'a T, child:C, text:F, number:U, null:N, null_field:H, members:P,
+) -> (out:ContextInput<'a,T>)
+    where C:Fn(&'a T,&'static str) -> &'a T,
+          F:Fn(&'a T,&'static str) -> Option<&'a str>,
+          U:Fn(&'a T,&'static str) -> Option<u64>,
+          N:Fn(&'a T) -> bool,
+          H:FnOnce(&'a T,&'static str) -> Option<bool>,
+          P:FnOnce(&'a T) -> MemberPage<'a,T>,
+    requires
+        forall|v:&'a T,k:&'static str| child.requires((v,k)),
+        forall|v:&'a T,k:&'static str| text.requires((v,k)),
+        forall|v:&'a T,k:&'static str| number.requires((v,k)),
+        forall|v:&'a T| null.requires((v,)),
+        null_field.requires((node,"conclusion")),
+        forall|suite:&'a T| members.requires((suite,)),
+    ensures
+        text.ensures((node,"/__typename"),out.kind),
+        text.ensures((node,"/commit/oid"),out.status.commit),
+        text.ensures((node,"/state"),out.status.state),
+        text.ensures((node,"/context"),out.status.context),
+        number.ensures((node,"databaseId"),out.run.check),
+        text.ensures((node,"/name"),out.run.name),
+        text.ensures((node,"/status"),out.run.status),
+        text.ensures((node,"/conclusion"),out.run.conclusion),
+        exists|v:Option<bool>| #[trigger] null_field.ensures((node,"conclusion"),v)
+            && out.run.explicit_null == (v == Some(true)),
+        exists|suite:&'a T| #[trigger] child.ensures((node,"checkSuite"),suite)
+            && members.ensures((suite,),out.page) && null.ensures((suite,),out.legacy)
+            && number.ensures((suite,"databaseId"),out.run.suite)
+            && text.ensures((suite,"/commit/oid"),out.run.commit),
+        number.ensures((out.page.origin.0,"databaseId"),out.app),
+        null.ensures((out.page.origin.1,),!out.has_run),
+        text.ensures((out.page.origin.1,"/event"),out.event),
+        number.ensures((out.page.origin.1,"databaseId"),out.run_id),
+        number.ensures((out.page.origin.1,"runAttempt"),out.attempt),
+        exists|flow:&'a T| #[trigger] child.ensures((out.page.origin.1,"workflow"),flow)
+            && number.ensures((flow,"databaseId"),out.workflow),
+{
+    let suite = child(node,"checkSuite");
+    let page = members(suite);
+    let (app,run) = page.origin;
+    let conclusion = null_field(node,"conclusion");
+    let flow = child(run,"workflow");
+    ContextInput {
+        kind:text(node,"/__typename"),
+        status:StatusInput {
+            commit:text(node,"/commit/oid"),
+            state:text(node,"/state"),
+            context:text(node,"/context"),
+        },
+        run:RunInput {
+            check:number(node,"databaseId"),
+            name:text(node,"/name"),
+            status:text(node,"/status"),
+            conclusion:text(node,"/conclusion"),
+            explicit_null:matches!(conclusion,Some(true)),
+            commit:text(suite,"/commit/oid"),
+            suite:number(suite,"databaseId"),
+        },
+        app:number(app,"databaseId"),
+        legacy:null(suite),
+        has_run:!null(run),
+        event:text(run,"/event"),
+        workflow:number(flow,"databaseId"),
+        run_id:number(run,"databaseId"),
+        attempt:number(run,"runAttempt"),
+        page,
+    }
+}
+
 impl<'a,T> ContextInput<'a,T> {
     pub open spec fn identity(&self) -> CheckSource<'a> {
         CheckSource { app:self.app, status:self.legacy, has_run:self.has_run, event:self.event,
