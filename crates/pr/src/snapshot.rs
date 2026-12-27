@@ -457,7 +457,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d8b4f5191651c0b1732d57f6d801e5345e4cfa936705d8874921737e2bb42fbd Project selected GitHub fields, paged reads and job fields into deliver_required and encode required_rollup rows.
+// verus-boundary f9559e38cbe1b7f88e2a1ac067d5b3164331fe1a8f6b9014c067180863d583de Project GitHub fields and readers into deliver_required, finish_required and resolve_pin. Encode check rows and unknown conclusions.
 pub(crate) fn evaluate_checks(
     value: &Value,
     result: &mut Snapshot,
@@ -803,42 +803,37 @@ pub(crate) fn evaluate_checks(
         },
     )?;
     let mut checks = delivered.checks;
-    verified_snapshot::missing_workflows(&delivered.jobs, &mut checks.unresolved);
-    let (empty_latest, outcome) = verified_snapshot::required_rollup(
+    let selection = verified_snapshot::finish_required(
         required,
-        &checks,
+        &delivered.jobs,
+        &mut checks,
         legacy_receipt,
         state,
         &result.mergeable,
         &mut result.checks,
         |name, state| json!({"name":name,"state":state}),
-    );
-    result.empty_latest = empty_latest;
-    result.outcome = outcome.map_err(|raw| format!("unknown check conclusion {raw}"))?;
-    let (hold, select_run) = verified_snapshot::pending_actions(
-        result.outcome,
+        &mut result.empty_latest,
+        &mut result.outcome,
+        &mut result.defer_queue,
         shared,
-        events.runs.values().any(|event| !event.target),
-        !checks.unresolved.is_empty(),
-        listing.is_some(),
         args.values.contains_key("--run"),
+        events,
+        listing,
+    )
+    .map_err(|raw| format!("unknown check conclusion {raw}"))?;
+    let (_, pin) = verified_snapshot::resolve_pin(
+        selection,
+        result.run_pin,
+        || args.run_id(),
+        delivered.source,
+        |fetch| {
+            let rows = read_runs(fetch);
+            (fetch, rows)
+        },
+        |row| row["workflow_id"].as_u64(),
+        |workflows, rows| action_events(pr, result, repo, shared, workflows, rows),
     );
-    result.defer_queue = hold;
-    if select_run {
-        let id = args.run_id()?;
-        if !events.runs.contains_key(&id) {
-            let rows = match listing {
-                Some(rows) => rows,
-                None => read_runs(fetch)?,
-            };
-            let workflow = rows
-                .get(&id)
-                .and_then(|row| row["workflow_id"].as_u64())
-                .ok_or("missing selected Actions workflow")?;
-            events = action_events(pr, result, repo, shared, &BTreeSet::from([workflow]), &rows)?;
-        }
-        result.run_pin = Some(verified_snapshot::selected_run_pin(&events, id)?);
-    }
+    result.run_pin = pin?;
     Ok(())
 }
 
