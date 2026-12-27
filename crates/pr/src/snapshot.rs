@@ -297,18 +297,29 @@ fn action_rows(
     )
 }
 
+/// The Actions readers only borrow identity fields. They cannot change the
+/// selected run while the rollup is being evaluated.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary be445f744a6ff9cbf8234c7ceb14e7f56ddc1c34edb66359314413e401d7353e Decode run sources, UTC seconds and merge_evidence for source_link, source_event and target_event.
+struct RunSource<'a> {
+    number: u64,
+    head: &'a str,
+    branch: &'a str,
+    head_repository: &'a str,
+    merged: bool,
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b38192ce13207df853ff4855e57b552e9852c76d78b89e22eeb53f926a46b785 Decode run sources, UTC seconds and merge_evidence for source_link, source_event and target_event.
 fn run_target(
     pr: &Value,
-    result: &Snapshot,
+    origin: &RunSource<'_>,
     repo: &str,
     shared: bool,
     run: &Value,
 ) -> Result<bool, String> {
-    let repo_head = run["repository"]["full_name"] == repo && run["head_sha"] == result.head;
-    let source = field(run, "/head_repository/full_name")? == result.head_repository
-        && field(run, "/head_branch")? == result.branch;
+    let repo_head = run["repository"]["full_name"] == repo && run["head_sha"] == origin.head;
+    let source = field(run, "/head_repository/full_name")? == origin.head_repository
+        && field(run, "/head_branch")? == origin.branch;
     let event = field(run, "/event")?;
     if let Some((number, oid)) = merge_evidence(run, repo)? {
         let merge = field(pr, "/potentialMergeCommit/oid")?;
@@ -316,7 +327,7 @@ fn run_target(
             return Err("missing current merge revision".into());
         }
         return Ok(verified_snapshot::target_event(
-            result.number,
+            origin.number,
             merge,
             number,
             oid,
@@ -338,17 +349,17 @@ fn run_target(
             first["base"]["ref"].as_str(),
         ),
         (
-            result.number,
-            &result.branch,
-            &result.head,
+            origin.number,
+            origin.branch,
+            origin.head,
             field(pr, "/baseRefName")?,
         ),
     );
     let unique = verified_snapshot::source_association(
         shared,
         link,
-        result.head_repository != repo,
-        result.merge_commit.is_some(),
+        origin.head_repository != repo,
+        origin.merged,
         pr.get("potentialMergeCommit").is_some_and(Value::is_null),
     );
     let opened = field(pr, "/createdAt")?;
@@ -365,10 +376,10 @@ fn run_target(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b80f07d5ecc23b5d698492d8fdcd1c3bcfeb26cf567519db7959744311b7d5fc Project GitHub JSON and source observations into scan_actions and record_action.
+// verus-boundary 882fc6f35d9d6f88dfa57f04206a964328b43b5831749d8639321fac9589e60c Project GitHub JSON and source observations into scan_actions and record_action.
 fn action_events(
     pr: &Value,
-    result: &Snapshot,
+    origin: &RunSource<'_>,
     repo: &str,
     shared: bool,
     workflows: &BTreeSet<u64>,
@@ -383,7 +394,7 @@ fn action_events(
         verified_snapshot::start_actions(),
         |run| run["workflow_id"].as_u64(),
         |(mut events, mut sequences), run_id, workflow, run| {
-            let target = run_target(pr, result, repo, shared, run)?;
+            let target = run_target(pr, origin, repo, shared, run)?;
             let conclusion = match run.get("conclusion") {
                 Some(Value::Null) => "",
                 _ => field(run, "/conclusion")?,
@@ -392,7 +403,7 @@ fn action_events(
                 field(run, "/status")?,
                 conclusion,
                 field(run, "/head_sha")?,
-                &result.head,
+                origin.head,
             );
             verified_snapshot::record_action(
                 &mut events,
@@ -419,7 +430,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 33655c0d3be6d989389fd2cf5882444e562841a4f6cf8a799e21795ffbb61fae Project snapshot fields, page readers and required jobs into verified decisions. Encode rows and diagnostics.
+// verus-boundary 8cf7c711a76b4cb027bd0988ec550b0b1b80cbe3b1c196adc95a07ba51162a93 Supply JSON projections, readers and required job evaluation to open_checks and deliver_rollup. Encode rows and diagnostics.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -444,7 +455,7 @@ pub(crate) fn evaluate_checks<'a, 'b>(
         branch_prs: &pr["headRef"]["associatedPullRequests"],
         commit_prs: &commit["associatedPullRequests"],
     };
-    let (fetch, opened) = verified_snapshot::open_checks(
+    let opened = verified_snapshot::open_checks(
         verified_snapshot::RollupInput {
             observed: &result.head,
             state,
@@ -514,180 +525,189 @@ pub(crate) fn evaluate_checks<'a, 'b>(
             (fetch, loaded)
         },
     );
-    let Some((target, nodes)) = opened? else {
-        return Ok(());
-    };
-    let association = |connection: &'b Value| {
-        let row = &connection["nodes"][0];
-        verified_snapshot::Association {
-            count: connection["totalCount"].as_u64(),
-            more: connection["pageInfo"]["hasNextPage"].as_bool(),
-            rows: connection["nodes"].as_array().map(Vec::len),
-            number: row["number"].as_u64(),
-            repo: text_at(row, "/repository/nameWithOwner"),
-            head: text_at(row, "/headRefOid"),
-            base: text_at(row, "/baseRefName"),
-        }
-    };
-    let shared = verified_snapshot::shared_head(
-        &target,
-        &result.head_repository,
-        association(first.branch_prs),
-        association(first.commit_prs),
-    );
-    let verified_snapshot::ContextState {
-        source,
-        suites,
-        owners: suites_by_check,
-        workflows,
-        rows: selected,
-        ..
-    } = verified_snapshot::collect_contexts(
-        &nodes,
-        target.head,
-        target.protected,
-        state,
-        required,
-        apps,
-        shared,
-        verified_snapshot::start_contexts(&mut *fetch),
-        |node| {
-            let suite = &node["checkSuite"];
-            let run = &suite["workflowRun"];
-            verified_snapshot::ContextInput {
-                kind: text_at(node, "/__typename"),
-                status: verified_snapshot::StatusInput {
-                    commit: text_at(node, "/commit/oid"),
-                    state: text_at(node, "/state"),
-                    context: text_at(node, "/context"),
+    verified_snapshot::deliver_rollup(
+        opened,
+        &mut result.run_pin,
+        |fetch, target, nodes, prior| {
+            let origin = RunSource {
+                number: result.number,
+                head: &result.head,
+                branch: &result.branch,
+                head_repository: &result.head_repository,
+                merged: result.merge_commit.is_some(),
+            };
+            let association = |connection: &'b Value| {
+                let row = &connection["nodes"][0];
+                verified_snapshot::Association {
+                    count: connection["totalCount"].as_u64(),
+                    more: connection["pageInfo"]["hasNextPage"].as_bool(),
+                    rows: connection["nodes"].as_array().map(Vec::len),
+                    number: row["number"].as_u64(),
+                    repo: text_at(row, "/repository/nameWithOwner"),
+                    head: text_at(row, "/headRefOid"),
+                    base: text_at(row, "/baseRefName"),
+                }
+            };
+            let shared = verified_snapshot::shared_head(
+                &target,
+                &result.head_repository,
+                association(first.branch_prs),
+                association(first.commit_prs),
+            );
+            let verified_snapshot::ContextState {
+                source,
+                suites,
+                owners: suites_by_check,
+                workflows,
+                rows: selected,
+                ..
+            } = verified_snapshot::collect_contexts(
+                &nodes,
+                target.head,
+                target.protected,
+                state,
+                required,
+                apps,
+                shared,
+                verified_snapshot::start_contexts(&mut *fetch),
+                |node| {
+                    let suite = &node["checkSuite"];
+                    let run = &suite["workflowRun"];
+                    verified_snapshot::ContextInput {
+                        kind: text_at(node, "/__typename"),
+                        status: verified_snapshot::StatusInput {
+                            commit: text_at(node, "/commit/oid"),
+                            state: text_at(node, "/state"),
+                            context: text_at(node, "/context"),
+                        },
+                        run: verified_snapshot::RunInput {
+                            check: node["databaseId"].as_u64(),
+                            name: text_at(node, "/name"),
+                            status: text_at(node, "/status"),
+                            conclusion: text_at(node, "/conclusion"),
+                            explicit_null: node.get("conclusion").is_some_and(Value::is_null),
+                            commit: text_at(node, "/checkSuite/commit/oid"),
+                            suite: suite["databaseId"].as_u64(),
+                        },
+                        page: member_page(suite),
+                        app: suite["app"]["databaseId"].as_u64(),
+                        legacy: suite.is_null(),
+                        has_run: !run.is_null(),
+                        event: text_at(run, "/event"),
+                        workflow: run["workflow"]["databaseId"].as_u64(),
+                        run_id: run["databaseId"].as_u64(),
+                        attempt: run["runAttempt"].as_u64(),
+                    }
                 },
-                run: verified_snapshot::RunInput {
-                    check: node["databaseId"].as_u64(),
-                    name: text_at(node, "/name"),
-                    status: text_at(node, "/status"),
-                    conclusion: text_at(node, "/conclusion"),
-                    explicit_null: node.get("conclusion").is_some_and(Value::is_null),
-                    commit: text_at(node, "/checkSuite/commit/oid"),
-                    suite: suite["databaseId"].as_u64(),
+                |fetch, suite_id, key, origin, latest| {
+                    let loaded = read_pages(latest, |cursor| {
+                        let mut reply = verified_snapshot::read_suite(
+                            &target,
+                            suite_id,
+                            key,
+                            cursor,
+                            origin,
+                            |key, cursor| {
+                                fetch(Query::Graphql(
+                                    SUITE_QUERY,
+                                    vec![("suite", key.into()), ("cursor", cursor.into())],
+                                ))
+                            },
+                            |raw| {
+                                let page = &raw["data"]["node"];
+                                verified_snapshot::SuitePage {
+                                    app: &page["app"],
+                                    run: &page["workflowRun"],
+                                    node: text_at(page, "/id"),
+                                    id: page["databaseId"].as_u64(),
+                                    commit: text_at(page, "/commit/oid"),
+                                    repo: text_at(page, "/commit/repository/nameWithOwner"),
+                                }
+                            },
+                            |a, b| a == b,
+                        )?;
+                        Ok(reply["data"]["node"]["checkRuns"].take())
+                    });
+                    (fetch, loaded)
                 },
-                page: member_page(suite),
-                app: suite["app"]["databaseId"].as_u64(),
-                legacy: suite.is_null(),
-                has_run: !run.is_null(),
-                event: text_at(run, "/event"),
-                workflow: run["workflow"]["databaseId"].as_u64(),
-                run_id: run["databaseId"].as_u64(),
-                attempt: run["runAttempt"].as_u64(),
-            }
-        },
-        |fetch, suite_id, key, origin, latest| {
-            let loaded = read_pages(latest, |cursor| {
-                let mut reply = verified_snapshot::read_suite(
-                    &target,
-                    suite_id,
-                    key,
-                    cursor,
-                    origin,
-                    |key, cursor| {
-                        fetch(Query::Graphql(
-                            SUITE_QUERY,
-                            vec![("suite", key.into()), ("cursor", cursor.into())],
-                        ))
-                    },
-                    |raw| {
-                        let page = &raw["data"]["node"];
-                        verified_snapshot::SuitePage {
-                            app: &page["app"],
-                            run: &page["workflowRun"],
-                            node: text_at(page, "/id"),
-                            id: page["databaseId"].as_u64(),
-                            commit: text_at(page, "/commit/oid"),
-                            repo: text_at(page, "/commit/repository/nameWithOwner"),
-                        }
-                    },
-                    |a, b| a == b,
-                )?;
-                Ok(reply["data"]["node"]["checkRuns"].take())
-            });
-            (fetch, loaded)
-        },
-        |a, b| a == b,
-        |row| row["databaseId"].as_u64(),
-    )?;
-    let revision = verified_snapshot::RunRevision {
-        pr_head: &result.pr_head_oid,
-        live: &result.head,
-        shared,
-        merge: text_at(pr, "/potentialMergeCommit/oid"),
-    };
-    let read = |fetch: &'a mut _| {
-        let rows = action_rows("workflow_runs", Query::Runs, fetch);
-        (fetch, rows)
-    };
-    let (source, initial) = verified_snapshot::initial_runs(
-        &suites,
-        &suites_by_check,
-        &workflows,
-        &revision,
-        source,
-        read,
-        |keys, rows| action_events(pr, result, repo, shared, keys, rows),
-    );
-    let (events, listing) = initial?;
-    let delivered = verified_snapshot::deliver_required(
-        &events,
-        &selected,
-        verified_snapshot::start_delivery(source),
-        |fetch, run, attempt| {
-            let page = action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch);
-            (fetch, page)
-        },
-        |job| {
-            (
-                job["run_id"].as_u64(),
-                job["run_attempt"].as_u64(),
-                job["head_sha"] == head,
+                |a, b| a == b,
+                |row| row["databaseId"].as_u64(),
+            )?;
+            let revision = verified_snapshot::RunRevision {
+                pr_head: &result.pr_head_oid,
+                live: &result.head,
+                shared,
+                merge: text_at(pr, "/potentialMergeCommit/oid"),
+            };
+            let read = |fetch: &'a mut _| {
+                let rows = action_rows("workflow_runs", Query::Runs, fetch);
+                (fetch, rows)
+            };
+            let (source, initial) = verified_snapshot::initial_runs(
+                &suites,
+                &suites_by_check,
+                &workflows,
+                &revision,
+                source,
+                read,
+                |keys, rows| action_events(pr, &origin, repo, shared, keys, rows),
+            );
+            let (events, listing) = initial?;
+            let delivered = verified_snapshot::deliver_required(
+                &events,
+                &selected,
+                verified_snapshot::start_delivery(source),
+                |fetch, run, attempt| {
+                    let page = action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch);
+                    (fetch, page)
+                },
+                |job| {
+                    (
+                        job["run_id"].as_u64(),
+                        job["run_attempt"].as_u64(),
+                        job["head_sha"] == head,
+                    )
+                },
+                |job| {
+                    (
+                        job["name"].as_str(),
+                        job["status"].as_str(),
+                        job["conclusion"].as_str(),
+                    )
+                },
+            )?;
+            let mut checks = delivered.checks;
+            let selection = verified_snapshot::finish_required(
+                required,
+                &delivered.jobs,
+                &mut checks,
+                legacy_receipt,
+                state,
+                &result.mergeable,
+                &mut result.checks,
+                |name, state| json!({"name":name,"state":state}),
+                &mut result.empty_latest,
+                &mut result.outcome,
+                &mut result.defer_queue,
+                shared,
+                args.values.contains_key("--run"),
+                events,
+                listing,
             )
+            .map_err(|raw| format!("unknown check conclusion {raw}"))?;
+            let (_, pin) = verified_snapshot::resolve_pin(
+                selection,
+                prior,
+                || args.run_id(),
+                &revision,
+                delivered.source,
+                read,
+                |row| row["workflow_id"].as_u64(),
+                |workflows, rows| action_events(pr, &origin, repo, shared, workflows, rows),
+            );
+            pin
         },
-        |job| {
-            (
-                job["name"].as_str(),
-                job["status"].as_str(),
-                job["conclusion"].as_str(),
-            )
-        },
-    )?;
-    let mut checks = delivered.checks;
-    let selection = verified_snapshot::finish_required(
-        required,
-        &delivered.jobs,
-        &mut checks,
-        legacy_receipt,
-        state,
-        &result.mergeable,
-        &mut result.checks,
-        |name, state| json!({"name":name,"state":state}),
-        &mut result.empty_latest,
-        &mut result.outcome,
-        &mut result.defer_queue,
-        shared,
-        args.values.contains_key("--run"),
-        events,
-        listing,
     )
-    .map_err(|raw| format!("unknown check conclusion {raw}"))?;
-    let (_, pin) = verified_snapshot::resolve_pin(
-        selection,
-        result.run_pin,
-        || args.run_id(),
-        &revision,
-        delivered.source,
-        read,
-        |row| row["workflow_id"].as_u64(),
-        |workflows, rows| action_events(pr, result, repo, shared, workflows, rows),
-    );
-    result.run_pin = pin?;
-    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
