@@ -3173,16 +3173,318 @@ pub(crate) fn unique_association(
         || (allow_empty && count == Some(0) && rows == Some(0)))
 }
 
-/// A shared commit cannot attribute a push or an unidentified Actions check to a PR.
-pub(crate) fn check_origin(required: Option<u64>, app: Option<u64>, status: bool,
-    has_run: bool, valid_run: bool, shared: bool, pr_event: bool) -> (decision: Result<Origin, &'static str>)
-    ensures decision == if !status && app.is_none() {
+impl<'a> Association<'a> {
+    pub open spec fn identifies(&self, target: &Target, allow_empty: bool) -> bool {
+        self.more == Some(false) && ((self.count == Some(1u64) && self.rows == Some(1usize)
+            && self.number == Some(target.number) && self.repo.is_some() && self.repo.unwrap()@ == target.repo@
+            && self.head.is_some() && self.head.unwrap()@ == target.head@
+            && self.base.is_some() && self.base.unwrap()@ == target.base@)
+            || (allow_empty && self.count == Some(0u64) && self.rows == Some(0usize)))
+    }
+
+    fn unique(&self, target: &Target, allow_empty: bool) -> (yes: bool)
+        ensures yes == self.identifies(target, allow_empty),
+    {
+        let matched = match (self.repo, self.head, self.base) {
+            (Some(repo), Some(head), Some(base)) => matches_pr_number(self.number, target.number)
+                && same_text(repo, target.repo) && same_text(head, target.head) && same_text(base, target.base),
+            _ => false,
+        };
+        unique_association(self.count, self.more, self.rows, matched, allow_empty)
+    }
+}
+
+/// Only a fork can omit the commit association. The branch still must identify the PR.
+pub(crate) fn shared_head(target: &Target, source: &str, branch: Association, commit: Association)
+    -> (shared: bool)
+    ensures shared == (!branch.identifies(target, false) || !commit.identifies(target, source@ != target.repo@)),
+{
+    !branch.unique(target, false) || !commit.unique(target, !same_text(source, target.repo))
+}
+
+impl<'a,T> ContextPage<'a,T> {
+    pub open spec fn decision(&self, first: &PageIdentity<T>, t: &Target) -> Result<bool,&'static str> {
+        let mismatch = "check continuation identity mismatch";
+        if self.identity.created != first.created || self.identity.merge != first.merge
+            || self.identity.branch_prs != first.branch_prs || self.identity.commit_prs != first.commit_prs {
+            Err(mismatch)
+        } else if self.commit.is_none() { Err("invalid remote field /data/repository/object/oid") }
+        else if self.commit.unwrap()@ != t.head@ { Err(mismatch) }
+        else if self.recorded.is_none() { Err("invalid remote field /data/repository/pullRequest/headRefOid") }
+        else if self.recorded.unwrap()@ != t.recorded@ || self.number != Some(t.number)
+            || self.base.is_none() || self.base.unwrap()@ != t.base@ { Err(mismatch) }
+        else { Ok(t.protected || t.auto) }
+    }
+
+    fn check<F: Fn(&T,&T) -> bool>(&self, first: &PageIdentity<T>, t: &Target, equal: F) -> (out: Result<bool,&'static str>)
+        requires
+            forall|a:&T,b:&T| equal.requires((a,b)),
+            forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+        ensures out == self.decision(first,t),
+    {
+        if !equal(self.identity.created,first.created) || !equal(self.identity.merge,first.merge)
+            || !equal(self.identity.branch_prs,first.branch_prs) || !equal(self.identity.commit_prs,first.commit_prs) {
+            return Err("check continuation identity mismatch");
+        }
+        let oid = match self.commit {
+            Some(value) => value,
+            None => return Err("invalid remote field /data/repository/object/oid"),
+        };
+        context_page(oid, t.head, self.recorded, t.recorded, self.number, t.number,
+            self.base, t.base, t.protected, t.auto)
+    }
+}
+
+impl Eligibility {
+    pub open spec fn decision(&self) -> Result<(),&'static str> {
+        if !self.state || !self.head || !self.branch || !self.repo {
+            Err("check continuation PR branch mismatch")
+        } else if !self.draft || !self.mergeable || !self.queue {
+            Err("check continuation PR merge eligibility changed")
+        } else { Ok(()) }
+    }
+}
+
+/// A failed read wins over any page diagnosis. Only a matching page may require
+/// live PR checks, and the consumer receives the very reply that passed them.
+pub(crate) fn read_context<T,L,P,F,E>(
+    t: &Target, first: &PageIdentity<T>, cursor: &str, read: L, project: P, equal: F, eligibility: E,
+) -> (out: Result<T,String>)
+    where L: FnOnce(u64,&str,&str) -> Result<T,String>,
+        P: FnOnce(&T) -> ContextPage<'_,T>, F: Fn(&T,&T) -> bool,
+        E: FnOnce(&T,&Target) -> Result<Eligibility,String>,
+    requires read.requires((t.number,t.head,cursor)), forall|r:&T| project.requires((r,)),
+        forall|r:&T| eligibility.requires((r,t)),
+        forall|a:&T,b:&T| equal.requires((a,b)),
+        forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+    ensures exists|reply:Result<T,String>| #[trigger] read.ensures((t.number,t.head,cursor),reply)
+        && match reply {
+            Err(e) => out == Err(e),
+            Ok(row) => exists|p:ContextPage<T>| #[trigger] project.ensures((&row,),p) && match p.decision(first,t) {
+                Err(reason) => out matches Err(e) && e@ == reason@,
+                Ok(false) => out == Ok(row),
+                Ok(true) => exists|state:Result<Eligibility,String>|
+                    #[trigger] eligibility.ensures((&row,t),state) && match state {
+                        Err(e) => out == Err(e),
+                        Ok(flags) => match flags.decision() {
+                            Err(reason) => out matches Err(e) && e@ == reason@,
+                            Ok(()) => out == Ok(row),
+                        },
+                    },
+            },
+        },
+{
+    let reply = read(t.number, t.head, cursor);
+    assert(read.ensures((t.number,t.head,cursor),reply));
+    let row = match reply { Err(e) => return Err(e), Ok(row) => row };
+    let p = project(&row);
+    assert(project.ensures((&row,),p));
+    match p.check(first,t,equal) {
+        Err(reason) => return Err(reason.to_string()),
+        Ok(false) => return Ok(row),
+        Ok(true) => (),
+    }
+    let state = eligibility(&row, t);
+    assert(eligibility.ensures((&row,t),state));
+    let f = match state { Err(e) => return Err(e), Ok(f) => f };
+    match continuation(f.state, f.head, f.branch, f.repo, f.draft, f.mergeable, f.queue) {
+        Err(reason) => Err(reason.to_string()),
+        Ok(()) => Ok(row),
+    }
+}
+
+impl<'a,T> SuitePage<'a,T> {
+    pub open spec fn decision(&self, origin: (&T,&T), key: &str, suite: u64, t: &Target) -> Result<(),&'static str> {
+        let mismatch = "check suite continuation identity mismatch";
+        if self.app != origin.0 || self.run != origin.1 { Err("check suite origin changed") }
+        else if self.node.is_none() { Err("invalid remote field /id") }
+        else if self.node.unwrap()@ != key@ || self.id != Some(suite) { Err(mismatch) }
+        else if self.commit.is_none() { Err("invalid remote field /commit/oid") }
+        else if self.commit.unwrap()@ != t.head@ { Err(mismatch) }
+        else if self.repo.is_none() { Err("invalid remote field /commit/repository/nameWithOwner") }
+        else if self.repo.unwrap()@ != t.repo@ { Err(mismatch) }
+        else { Ok(()) }
+    }
+}
+
+pub(crate) fn read_suite<T,L,P,F>(
+    t: &Target, suite: u64, key: &str, cursor: &str, origin: (&T,&T), read: L, project: P, equal: F,
+) -> (out: Result<T,String>)
+    where L: FnOnce(&str,&str) -> Result<T,String>, P: FnOnce(&T) -> SuitePage<'_,T>, F: Fn(&T,&T) -> bool,
+    requires read.requires((key,cursor)), forall|r:&T| project.requires((r,)),
+        forall|a:&T,b:&T| equal.requires((a,b)),
+        forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+    ensures exists|reply:Result<T,String>| #[trigger] read.ensures((key,cursor),reply)
+        && match reply {
+            Err(e) => out == Err(e),
+            Ok(row) => exists|p:SuitePage<T>| #[trigger] project.ensures((&row,),p)
+                && match p.decision(origin,key,suite,t) {
+                    Err(reason) => out matches Err(e) && e@ == reason@,
+                    Ok(()) => out == Ok(row),
+                },
+        },
+{
+    let reply = read(key,cursor);
+    assert(read.ensures((key,cursor),reply));
+    let row = match reply { Err(e) => return Err(e), Ok(row) => row };
+    let p = project(&row);
+    assert(project.ensures((&row,),p));
+    if !equal(p.app,origin.0) || !equal(p.run,origin.1) { return Err("check suite origin changed".to_string()); }
+    let node = match p.node { Some(node) => node, None => return Err("invalid remote field /id".to_string()) };
+    match suite_page(node,key,p.id,suite,p.commit,t.head,p.repo,t.repo) {
+        Err(reason) => Err(reason.to_string()),
+        Ok(()) => Ok(row),
+    }
+}
+
+/// Bind the entire App and workflow run to the numeric suite before consulting a cached page.
+pub(crate) fn register_origin<'a,T,F>(
+    origins: &mut BTreeMap<u64,(&'a T,&'a T)>, suite: u64, origin: (&'a T,&'a T), equal: F,
+) -> (out: Result<(),&'static str>)
+    where F: Fn(&T,&T) -> bool,
+    requires btree_map_inv(old(origins)),
+        forall|a:&T,b:&T| equal.requires((a,b)),
+        forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
+    ensures btree_map_inv(final(origins)), final(origins)@ == old(origins)@.insert(suite,origin),
+        out == if old(origins)@.contains_key(suite) && old(origins)@[suite] != origin {
+            Err("inconsistent check suite origin")
+        } else { Ok(()) },
+{
+    if let Some(prior) = origins.insert(suite,origin) {
+        if !equal(prior.0,origin.0) || !equal(prior.1,origin.1) { return Err("inconsistent check suite origin"); }
+    }
+    Ok(())
+}
+
+pub(crate) fn fresh_check(owners: &BTreeMap<u64,u64>, raw: Option<u64>)
+    -> (out: Result<u64,&'static str>)
+    requires btree_map_inv(owners),
+    ensures out == match raw {
+        Some(id) if id > 0 => if owners@.contains_key(id) { Err("duplicate check ID") } else { Ok(id) },
+        _ => Err("invalid check ID"),
+    },
+{
+    let id = match positive_id(raw) { Some(id) => id, None => return Err("invalid check ID") };
+    let owner = match owners.get(&id) { None => None, Some(n) => Some(*n) };
+    if !new_check_id(owner) { return Err("duplicate check ID"); }
+    Ok(id)
+}
+
+pub(crate) fn add_member(ids: &mut BTreeSet<u64>, raw: Option<u64>)
+    -> (out: Result<(),&'static str>)
+    requires btree_set_inv(old(ids)),
+    ensures btree_set_inv(final(ids)), match raw {
+        Some(id) if id > 0 => if old(ids)@.contains(id) {
+            out == Err("duplicate latest check ID") && final(ids)@ == old(ids)@
+        } else { out == Ok(()) && final(ids)@ == old(ids)@.insert(id) },
+        _ => out == Err("invalid latest check ID") && final(ids)@ == old(ids)@,
+    },
+{
+    let id = match positive_id(raw) { Some(id) => id, None => return Err("invalid latest check ID") };
+    if ids.contains(&id) { return Err("duplicate latest check ID"); }
+    ids.insert(id);
+    Ok(())
+}
+
+/// Retain the first complete view, including an absent opaque ID. Every
+/// check gets an owner even when the current view will supersede it.
+pub(crate) fn bind_members<'a>(
+    owners: &mut BTreeMap<u64,u64>, suites: &mut BTreeMap<u64,(Option<&'a str>,Vec<u64>)>,
+    check: u64, suite: u64, key: Option<&'a str>, ids: Vec<u64>,
+) -> (out: Result<(),&'static str>)
+    requires btree_map_inv(old(owners)), btree_map_inv(old(suites)),
+    ensures btree_map_inv(final(owners)), btree_map_inv(final(suites)),
+        final(owners)@ == old(owners)@.insert(check,suite),
+        if old(suites)@.contains_key(suite) {
+            final(suites)@ == old(suites)@ && out == if old(suites)@[suite].1@ == ids@ {
+                Ok(())
+            } else { Err("inconsistent latest check set") }
+        } else {
+            final(suites)@ == old(suites)@.insert(suite,(key,ids)) && out == Ok(())
+        },
+{
+    owners.insert(check,suite);
+    match suites.get(&suite) {
+        Some(previous) => if !canonical_set_equal(&previous.1, &ids) {
+            return Err("inconsistent latest check set");
+        },
+        None => { suites.insert(suite,(key,ids)); },
+    }
+    Ok(())
+}
+
+pub open spec fn origin_spec(required: Option<u64>, app: Option<u64>, status: bool,
+    has_run: bool, valid_run: bool, shared: bool, pr_event: bool) -> Result<Origin, &'static str>
+{
+    if !status && app.is_none() {
         Err("missing required check App")
     } else if required.is_some() && (status || required != app) { Ok(Origin::Ignore) }
     else if has_run != (app == Some(15368u64)) || (has_run && !valid_run) { Err("inconsistent Actions identity") }
     else if shared && has_run && !pr_event { Err("ambiguous Actions event") }
     else if has_run && pr_event { Ok(Origin::PullRequest) }
-    else { Ok(Origin::Commit) },
+    else { Ok(Origin::Commit) }
+}
+
+pub open spec fn positive(raw: Option<u64>) -> Option<u64> {
+    match raw { Some(id) if id > 0 => Some(id), _ => None }
+}
+
+impl<'a> CheckSource<'a> {
+    pub open spec fn decision(&self, required: Option<u64>, shared: bool) -> Result<Origin,&'static str> {
+        origin_spec(required, positive(self.app), self.status, self.has_run,
+            positive(self.workflow).is_some() && positive(self.run).is_some() && positive(self.attempt).is_some()
+                && self.event.is_some() && self.event.unwrap()@.len() > 0,
+            shared, self.event.is_some() && self.event.unwrap()@ == "pull_request"@)
+    }
+}
+
+/// A foreign App contributes neither a row nor a listing. Only PR events
+/// add workflow IDs, and the row keeps the source that made that decision.
+pub(crate) fn select_source<'a>(
+    selected: &mut Vec<RequiredRow<'a>>, workflows: &mut BTreeSet<u64>,
+    required: Option<u64>, shared: bool, source: CheckSource, slot: usize, name: &'a str, state: &'a str, empty: bool,
+) -> (out: Result<(),&'static str>)
+    requires btree_set_inv(old(workflows)),
+    ensures btree_set_inv(final(workflows)),
+        match source.decision(required,shared) {
+            Err(reason) => out == Err(reason) && final(selected)@ == old(selected)@ && final(workflows)@ == old(workflows)@,
+            Ok(Origin::Ignore) => out == Ok(()) && final(selected)@ == old(selected)@ && final(workflows)@ == old(workflows)@,
+            Ok(origin) => out == Ok(()) && final(selected)@ == old(selected)@.push(RequiredRow {
+                slot, name, state, empty, origin, workflow: positive(source.workflow), suite: source.suite,
+                run: source.run, attempt: source.attempt, check: source.check,
+            }) && final(workflows)@ == if origin == Origin::PullRequest {
+                old(workflows)@.insert(source.workflow.unwrap())
+            } else { old(workflows)@ },
+        },
+{
+    let workflow = positive_id(source.workflow);
+    let valid_run = workflow.is_some() && positive_id(source.run).is_some()
+        && positive_id(source.attempt).is_some() && match source.event {
+            Some(event) => !event.is_empty(), None => false,
+        };
+    let pr_event = match source.event { Some(event) => same_text(event,"pull_request"), None => false };
+    let origin = match check_origin(required, positive_id(source.app), source.status,
+        source.has_run, valid_run, shared, pr_event) {
+        Err(reason) => return Err(reason),
+        Ok(origin) => origin,
+    };
+    match origin {
+        Origin::Ignore => return Ok(()),
+        Origin::Commit => (),
+        Origin::PullRequest => {
+            let id = match workflow { Some(id) => id, None => return Err("missing Actions workflow") };
+            workflows.insert(id);
+        }
+    }
+    selected.push(RequiredRow { slot, name, state, empty, origin, workflow, suite: source.suite,
+        run: source.run, attempt: source.attempt, check: source.check });
+    Ok(())
+}
+
+/// A shared commit cannot attribute a push or an unidentified Actions check to a PR.
+pub(crate) fn check_origin(required: Option<u64>, app: Option<u64>, status: bool,
+    has_run: bool, valid_run: bool, shared: bool, pr_event: bool) -> (decision: Result<Origin, &'static str>)
+    ensures decision == origin_spec(required,app,status,has_run,valid_run,shared,pr_event),
 {
     if !status && app.is_none() { return Err("missing required check App"); }
     if required.is_some() && (status || required != app) { return Ok(Origin::Ignore); }
@@ -4488,6 +4790,74 @@ pub struct RequiredRow<'a> {
     pub check: Option<u64>,
 }
 
+pub struct Target<'a> {
+    pub number: u64,
+    pub repo: &'a str,
+    pub head: &'a str,
+    pub base: &'a str,
+    pub recorded: &'a str,
+    pub protected: bool,
+    pub auto: bool,
+}
+
+pub struct Association<'a> {
+    pub count: Option<u64>,
+    pub more: Option<bool>,
+    pub rows: Option<usize>,
+    pub number: Option<u64>,
+    pub repo: Option<&'a str>,
+    pub head: Option<&'a str>,
+    pub base: Option<&'a str>,
+}
+
+/// Compare whole fields, including absent or null values as projected by JSON indexing.
+pub struct PageIdentity<'a,T> {
+    pub created: &'a T,
+    pub merge: &'a T,
+    pub branch_prs: &'a T,
+    pub commit_prs: &'a T,
+}
+
+pub struct ContextPage<'a,T> {
+    pub identity: PageIdentity<'a,T>,
+    pub commit: Option<&'a str>,
+    pub recorded: Option<&'a str>,
+    pub number: Option<u64>,
+    pub base: Option<&'a str>,
+}
+
+pub struct Eligibility {
+    pub state: bool,
+    pub head: bool,
+    pub branch: bool,
+    pub repo: bool,
+    pub draft: bool,
+    pub mergeable: bool,
+    pub queue: bool,
+}
+
+pub struct SuitePage<'a,T> {
+    pub app: &'a T,
+    pub run: &'a T,
+    pub node: Option<&'a str>,
+    pub id: Option<u64>,
+    pub commit: Option<&'a str>,
+    pub repo: Option<&'a str>,
+}
+
+/// Projected fields for a named check that reached a required slot.
+pub struct CheckSource<'a> {
+    pub app: Option<u64>,
+    pub status: bool,
+    pub has_run: bool,
+    pub event: Option<&'a str>,
+    pub workflow: Option<u64>,
+    pub suite: Option<u64>,
+    pub run: Option<u64>,
+    pub attempt: Option<u64>,
+    pub check: Option<u64>,
+}
+
 pub struct RunRevision<'a> {
     pub pr_head: &'a String,
     pub live: &'a String,
@@ -4510,7 +4880,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {

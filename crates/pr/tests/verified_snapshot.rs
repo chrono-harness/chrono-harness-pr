@@ -3151,6 +3151,159 @@ fn unresolved_names_hide_success_and_preserve_only_independent_policy_failures()
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_fork_can_omit_only_the_commit_association() {
+    proof { reveal_strlit("a/r"); reveal_strlit("b/r"); reveal_strlit("dev"); reveal_strlit("dst"); }
+    let t = policy::Target { number:42, repo:"a/r", head:"live", base:"dev", recorded:"pr", protected:false, auto:true };
+    let one = |base:&'static str| -> (a:policy::Association<'static>)
+        ensures a.count == Some(1u64), a.more == Some(false), a.rows == Some(1usize),
+            a.number == Some(42u64), a.repo == Some("a/r"), a.head == Some("live"), a.base == Some(base),
+    {
+        policy::Association { count:Some(1), more:Some(false), rows:Some(1), number:Some(42),
+            repo:Some("a/r"), head:Some("live"), base:Some(base) }
+    };
+    let none = || -> (a:policy::Association<'static>)
+        ensures a.count == Some(0u64), a.more == Some(false), a.rows == Some(0usize),
+    {
+        policy::Association { count:Some(0), more:Some(false), rows:Some(0), number:None,
+            repo:None, head:None, base:None }
+    };
+    let exact = policy::shared_head(&t,"a/r",one("dev"),one("dev"));
+    let wrong = policy::shared_head(&t,"a/r",one("dev"),one("dst"));
+    let absent = policy::shared_head(&t,"a/r",one("dev"),none());
+    let fork = policy::shared_head(&t,"b/r",one("dev"),none());
+    let branch = policy::shared_head(&t,"b/r",none(),one("dev"));
+    assert(!exact && wrong && absent && !fork && branch);
+}
+
+#[cfg(verus_keep_ghost)]
+fn context_projection(row:&u64) -> (p:policy::ContextPage<'_,u64>)
+    ensures *p.identity.created == 1, *p.identity.merge == 2, *p.identity.branch_prs == 3,
+        *p.identity.commit_prs == *row, p.number == Some(42u64), p.commit == Some("live"),
+        p.recorded == Some("pr"), p.base == Some("dev"),
+{
+    policy::ContextPage {
+        identity:policy::PageIdentity { created:&1u64, merge:&2u64, branch_prs:&3u64, commit_prs:row },
+        commit:Some("live"), recorded:Some("pr"), number:Some(42), base:Some("dev"),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_context_read_keeps_the_response_and_stops_at_the_first_error() {
+    let t = policy::Target { number:42, repo:"a/r", head:"live", base:"dev", recorded:"pr", protected:false, auto:true };
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let first = policy::PageIdentity { created:&1u64, merge:&2u64, branch_prs:&3u64, commit_prs:&4u64 };
+    let read = |n:u64,h:&str,c:&str| -> (r:Result<u64,String>)
+        requires n == 42, h@ == "live"@, c@ == "c2"@,
+        ensures r == Ok(4u64), { Ok(4) };
+    let eligible = |row:&u64, _: &policy::Target| -> (r:Result<policy::Eligibility,String>)
+        ensures r matches Ok(f) && f.state == (*row == 4) && f.head && f.branch && f.repo && f.draft && f.mergeable && f.queue,
+    {
+        Ok(policy::Eligibility { state:*row == 4, head:true, branch:true, repo:true, draft:true, mergeable:true, queue:true })
+    };
+    let good = policy::read_context(&t,&first,"c2",read,context_projection,equal,eligible);
+    assert(good == Ok(4u64));
+    let parse = |_:&u64,_:&policy::Target| -> (r:Result<policy::Eligibility,String>)
+        ensures r matches Err(e) && e@ == "parse"@, { Err("parse".to_string()) };
+    let late = policy::read_context(&t,&first,"c2",read,context_projection,equal,parse);
+    assert(late matches Err(e) && e@ == "parse"@);
+    let changed = |_:u64,_:&str,_:&str| -> (r:Result<u64,String>) ensures r == Ok(9u64), { Ok(9) };
+    let mismatch = policy::read_context(&t,&first,"c2",changed,context_projection,equal,parse);
+    assert(mismatch matches Err(e) && e@ == "check continuation identity mismatch"@);
+    let denied = |_:u64,_:&str,_:&str| -> (r:Result<u64,String>)
+        ensures r matches Err(e) && e@ == "denied"@, { Err("denied".to_string()) };
+    let bad = policy::read_context(&t,&first,"c2",denied,context_projection,equal,parse);
+    assert(bad matches Err(e) && e@ == "denied"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn suite_projection(row:&u64) -> (p:policy::SuitePage<'_,u64>)
+    ensures *p.app == *row, *p.run == 23, p.node == (if *row == 8 { None } else { Some("node") }),
+        p.id == Some(200u64), p.commit == Some("live"), p.repo == Some("a/r"),
+{
+    policy::SuitePage { app:row, run:&23u64, node:if *row == 8 { None } else { Some("node") },
+        id:Some(200), commit:Some("live"), repo:Some("a/r") }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_suite_checks_both_sources_before_the_node_and_returns_the_same_page() {
+    let t = policy::Target { number:42, repo:"a/r", head:"live", base:"dev", recorded:"pr", protected:false, auto:true };
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let read = |k:&str,c:&str| -> (r:Result<u64,String>)
+        requires k@ == "node"@, c@ == "c1"@,
+        ensures r == Ok(7u64), { Ok(7) };
+    let ok = policy::read_suite(&t,200,"node","c1",(&7,&23),read,suite_projection,equal);
+    assert(ok == Ok(7u64));
+    let run = policy::read_suite(&t,200,"node","c1",(&7,&24),read,suite_projection,equal);
+    assert(run matches Err(e) && e@ == "check suite origin changed"@);
+    let changed = |_:&str,_:&str| -> (r:Result<u64,String>) ensures r == Ok(8u64), { Ok(8) };
+    let app = policy::read_suite(&t,200,"node","c1",(&7,&23),changed,suite_projection,equal);
+    assert(app matches Err(e) && e@ == "check suite origin changed"@);
+    let node = policy::read_suite(&t,200,"node","c1",(&8,&23),changed,suite_projection,equal);
+    assert(node matches Err(e) && e@ == "invalid remote field /id"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn repeated_suites_keep_the_first_members_and_each_check_owner() {
+    use std::collections::{BTreeMap,BTreeSet};
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let mut origins = BTreeMap::new();
+    let a = policy::register_origin(&mut origins,200,(&7u64,&23u64),equal);
+    let b = policy::register_origin(&mut origins,201,(&9u64,&24u64),equal);
+    let c = policy::register_origin(&mut origins,200,(&7u64,&23u64),equal);
+    let d = policy::register_origin(&mut origins,200,(&8u64,&23u64),equal);
+    assert(a.is_ok() && b.is_ok() && c.is_ok() && d == Err("inconsistent check suite origin"));
+    let mut ids = BTreeSet::new();
+    let first = policy::add_member(&mut ids,Some(100));
+    let second = policy::add_member(&mut ids,Some(101));
+    let repeated = policy::add_member(&mut ids,Some(100));
+    let zero = policy::add_member(&mut ids,Some(0));
+    assert(first.is_ok() && second.is_ok() && repeated == Err("duplicate latest check ID"));
+    assert(zero == Err("invalid latest check ID") && ids@.contains(100u64) && ids@.contains(101u64));
+    let mut owners = BTreeMap::new();
+    let mut suites = BTreeMap::new();
+    let mut latest = Vec::new();
+    latest.push(101u64);
+    let bind = policy::bind_members(&mut owners,&mut suites,100,200,Some("first"),latest);
+    let old = policy::fresh_check(&owners,Some(100));
+    let fresh = policy::fresh_check(&owners,Some(101));
+    assert(bind.is_ok() && old == Err("duplicate check ID") && fresh == Ok(101u64));
+    let empty = Vec::<u64>::new();
+    assert(suites@.contains_key(200u64) && suites@[200u64].1@.len() == 1 && empty@.len() == 0);
+    assert(suites@[200u64].1@ != empty@);
+    let conflict = policy::bind_members(&mut owners,&mut suites,101,200,None,empty);
+    assert(conflict == Err("inconsistent latest check set"));
+    assert(suites@[200u64].0 == Some("first") && suites@[200u64].1@[0] == 101u64);
+    assert(owners@[100u64] == 200 && owners@[101u64] == 200);
+}
+
+#[cfg(verus_keep_ghost)]
+fn source_filtering_precedes_validation_and_only_pr_events_request_a_listing() {
+    use std::collections::BTreeSet;
+    proof { reveal_strlit("pull_request"); reveal_strlit("push"); }
+    let mut rows = Vec::new();
+    let mut workflows = BTreeSet::new();
+    let source = |event:&'static str,attempt:u64| -> (s:policy::CheckSource<'static>)
+        ensures s.app == Some(15368u64), !s.status, s.has_run, s.event == Some(event), s.workflow == Some(7u64),
+            s.suite == Some(200u64), s.run == Some(500u64), s.attempt == Some(attempt), s.check == Some(100u64),
+    {
+        policy::CheckSource { app:Some(15368), status:false, has_run:true, event:Some(event), workflow:Some(7),
+            suite:Some(200), run:Some(500), attempt:Some(attempt), check:Some(100) }
+    };
+    let other = policy::select_source(&mut rows,&mut workflows,Some(17),true,source("push",0),1,"a","ok",false);
+    let invalid = policy::select_source(&mut rows,&mut workflows,None,true,source("push",0),1,"a","ok",false);
+    let ambiguous = policy::select_source(&mut rows,&mut workflows,None,true,source("push",1),1,"a","ok",false);
+    assert(other.is_ok() && invalid == Err("inconsistent Actions identity") && ambiguous == Err("ambiguous Actions event"));
+    assert(rows@.len() == 0 && workflows@.is_empty());
+    let commit = policy::select_source(&mut rows,&mut workflows,None,false,source("push",1),1,"a","ok",false);
+    assert(commit.is_ok() && rows@.len() == 1 && rows@[0].origin == policy::Origin::Commit && workflows@.is_empty());
+    let pr = policy::select_source(&mut rows,&mut workflows,None,true,source("pull_request",2),3,"b","pending",true);
+    assert(pr.is_ok() && rows@.len() == 2 && workflows@.contains(7u64));
+    assert(rows@[1].origin == policy::Origin::PullRequest && rows@[1].slot == 3 && rows@[1].empty);
+    assert(rows@[1].workflow == Some(7u64) && rows@[1].run == Some(500u64) && rows@[1].attempt == Some(2u64));
+    assert(rows@[1].suite == Some(200u64) && rows@[1].check == Some(100u64));
+}
+
+#[cfg(verus_keep_ghost)]
 fn suite_identity_survives_changes_in_pagination() {
     proof { reveal_strlit("A"); reveal_strlit("B"); }
     let first = policy::suite_page_key(None, Some("A"), Some(true), None);
