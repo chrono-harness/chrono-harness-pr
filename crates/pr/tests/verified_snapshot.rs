@@ -3478,6 +3478,212 @@ fn a_superseded_check_still_binds_its_suite_and_the_sorted_members_from_the_read
 }
 
 #[cfg(verus_keep_ghost)]
+fn the_second_binding_filters_both_kinds_and_only_accepts_its_own_actions_row() {
+    use policy::{CheckSource, Origin, deliver_context};
+    let read = |r: &(&str, i64)| -> (row: (String, bool, Option<i64>))
+        ensures row.0@ == r.0@, !row.1, row.2 == Some(r.1),
+        { (r.0.to_string(), false, Some(r.1)) };
+    let bindings = [("x",-1i64),("gate",15368i64)];
+    let result = policy::app_bindings(&bindings,read);
+    proof {
+        reveal_strlit("x"); reveal_strlit("gate"); reveal_strlit("pull_request");
+        reveal_with_fuel(policy::binding_rows, 3);
+        assert(result matches Ok(m) && m.deep_view().contains_key("gate"@)
+            && m.deep_view()["gate"@] == Some(15368u64));
+    }
+    let apps = result.unwrap();
+    let names = ["x".to_string(),"gate".to_string(),"gate".to_string()];
+    let mut rows = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let legacy = CheckSource { app:None, status:true, has_run:false, event:None,
+        workflow:None, suite:None, run:None, attempt:None, check:None };
+    let status = deliver_context(&mut rows,&mut ids,&names,&apps,true,legacy,Ok(Some(("gate","SUCCESS",false))));
+    assert(status.is_ok() && rows@.len() == 0 && ids@.is_empty());
+    let wrong = CheckSource { app:Some(17), status:false, has_run:true, event:None,
+        workflow:Some(4), suite:None, run:None, attempt:None, check:None };
+    let ignored = deliver_context(&mut rows,&mut ids,&names,&apps,true,wrong,Ok(Some(("gate","FAILURE",false))));
+    assert(ignored.is_ok() && rows@.len() == 0 && ids@.is_empty());
+    let right = CheckSource { app:Some(15368), status:false, has_run:true, event:Some("pull_request"),
+        workflow:Some(9), suite:Some(7), run:Some(71), attempt:Some(2), check:Some(22) };
+    let accepted = deliver_context(&mut rows,&mut ids,&names,&apps,true,right,Ok(Some(("gate","SUCCESS",false))));
+    assert(accepted.is_ok() && rows@.len() == 1 && ids@ == set![9u64]);
+    assert(rows@[0].slot == 1 && !rows@[0].empty && rows@[0].name@ == "gate"@ && rows@[0].state@ == "SUCCESS"@);
+    assert(rows@[0].origin == Origin::PullRequest && rows@[0].workflow == Some(9u64)
+        && rows@[0].suite == Some(7u64) && rows@[0].run == Some(71u64)
+        && rows@[0].attempt == Some(2u64) && rows@[0].check == Some(22u64));
+}
+
+#[cfg(verus_keep_ghost)]
+fn an_unmatched_name_needs_an_empty_suite_and_a_valid_source_to_hold() {
+    use policy::{AppBindings, CheckSource, deliver_context};
+    let apps = AppBindings::new();
+    proof {
+        reveal(vstd::std_specs::hash::hash_map_deep_view_impl);
+        assert(apps.deep_view() =~= Map::empty());
+        reveal_strlit("gate"); reveal_strlit("extra"); reveal_strlit("");
+    }
+    let names = ["gate".to_string()];
+    let mut rows = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let missing = || -> (c:CheckSource<'static>) ensures !c.status, c.app.is_none(),
+        { CheckSource { app:None, status:false, has_run:false, event:None, workflow:None,
+            suite:None, run:None, attempt:None, check:None } };
+    let bad = deliver_context(&mut rows,&mut ids,&names,&apps,false,missing(),Ok(Some(("","OK",false))));
+    assert(bad matches Err(e) && e@ == "empty or ambiguous check name"@);
+    let skip = deliver_context(&mut rows,&mut ids,&names,&apps,false,missing(),Ok(Some(("extra","OK",false))));
+    assert(skip.is_ok());
+    let rejected = deliver_context(&mut rows,&mut ids,&names,&apps,false,missing(),Ok(Some(("extra","OK",true))));
+    assert(rejected matches Err(e) && e@ == "missing required check App"@);
+    assert(rows@.len() == 0 && ids@.is_empty());
+    let origin = CheckSource { app:Some(8), status:false, has_run:false, event:None, workflow:None,
+        suite:Some(7), run:None, attempt:None, check:Some(9) };
+    let hold = deliver_context(&mut rows,&mut ids,&names,&apps,false,origin,Ok(Some(("extra","OK",true))));
+    assert(hold.is_ok() && rows@.len() == 1 && rows@[0].slot == 1 && rows@[0].empty && ids@.is_empty());
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_status_error_stops_the_page_before_the_next_run(stale:bool) {
+    use policy::{AppBindings, ContextInput, ContextState, MemberPage, RunInput, StatusInput};
+    let apps = AppBindings::new();
+    proof {
+        reveal(vstd::std_specs::hash::hash_map_deep_view_impl);
+        assert(apps.deep_view() =~= Map::empty());
+        reveal_strlit("head"); reveal_strlit("other"); reveal_strlit("gate"); reveal_strlit("broken");
+        reveal_strlit("SUCCESS"); reveal_strlit("FAILURE"); reveal_strlit("ERROR"); reveal_strlit("PENDING");
+        reveal_strlit("EXPECTED"); reveal_strlit("CheckRun"); reveal_strlit("StatusContext");
+    }
+    let mut names = Vec::new();
+    names.push("gate".to_string());
+    let mut nodes = Vec::new();
+    nodes.push(11u64); nodes.push(12u64); nodes.push(13u64);
+    let project = |n:&u64| -> (c:ContextInput<u64>)
+        ensures c.kind == if *n == 13 { Some("CheckRun") } else { Some("StatusContext") },
+            c.status.commit == if *n == 12 && stale { Some("other") } else { Some("head") },
+            c.status.state == if *n == 11 { Some("SUCCESS") } else { Some("broken") },
+            c.status.context == if *n == 11 { Some("gate") } else { None },
+            c.legacy, !c.has_run, c.app.is_none(),
+        { ContextInput {
+            kind:if *n == 13 { Some("CheckRun") } else { Some("StatusContext") },
+            status:StatusInput { commit:if *n == 12 && stale { Some("other") } else { Some("head") },
+                state:if *n == 11 { Some("SUCCESS") } else { Some("broken") },
+                context:if *n == 11 { Some("gate") } else { None } },
+            run:RunInput { check:Some(*n), name:Some("gate"), status:Some("QUEUED"), conclusion:None,
+                explicit_null:true, commit:Some("head"), suite:Some(200) },
+            page:MemberPage { key:Some("suite"), origin:(&9u64,&11u64), first:&21u64, more:Some(true),
+                rows:None, count:None, null_cursor:false },
+            app:None, legacy:true, has_run:false, event:None, workflow:None, run_id:None, attempt:None,
+        } };
+    let read = |_:u8,_:u64,_:&str,_:(&u64,&u64),_:&u64| -> (r:(u8,Result<Vec<u64>,String>))
+        ensures r.0 == 99, { (99,Err("unexpected read".to_string())) };
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let id = |v:&u64| -> (r:Option<u64>) ensures r == Some(*v), { Some(*v) };
+    let start = policy::start_contexts(5u8);
+    let out = policy::collect_contexts(nodes.as_slice(),"head",true,"OPEN",names.as_slice(),&apps,true,start,project,read,equal,id);
+    proof {
+        let (states,last) = choose|states:Seq<ContextState<u64,u8>>,last:ContextState<u64,u8>|
+            #[trigger] policy::context_scan(nodes@,"head",true,"OPEN",names@,&apps,true,start,project,read,id,
+                states,last,out);
+        assert(states.len() > 1);
+        assert(policy::projected_step(&nodes@[0],"head",true,"OPEN",names@,&apps,true,
+            &states[0],&states[1],project,read,id,Ok(())));
+        let first = choose|c:ContextInput<u64>| #[trigger] project.ensures((&nodes@[0],),c)
+            && c.step("head",true,"OPEN",names@,&apps,true,&states[0],&states[1],read,id,Ok(()));
+        assert(first.status.checked("head") == Ok::<_,&str>(("gate","SUCCESS",false)));
+        assert(first.legacy && !first.has_run && first.app.is_none());
+        let row = choose|row:policy::CheckDelivery| #[trigger] first.dispatched("head",true,"OPEN",
+            &states[0],&states[1],read,id,row) && policy::delivered(states[0].rows@,states[0].workflows@,
+                states[1].rows@,states[1].workflows@,names@,&apps,true,first.identity(),row,Ok(()));
+        assert(row == Ok::<_,String>(Some(("gate","SUCCESS",false))));
+        assert(states[0].rows@.len() == 0);
+        assert(policy::effective_app(apps.deep_view(),"gate"@).is_none());
+        assert(first.identity().decision(None,true) == Ok::<_,&str>(policy::Origin::Commit));
+        assert forall|slot:Option<usize>| #[trigger] policy::slot_result(names@,"gate",false,slot)
+            implies slot == Some(0usize) by { assert(names@[0]@ == "gate"@); }
+        assert(states[1].rows@.len() == 1 && states[1].rows@[0].state@ == "SUCCESS"@);
+        if states.len() > 2 {
+            assert(policy::projected_step(&nodes@[1],"head",true,"OPEN",names@,&apps,true,
+                &states[1],&states[2],project,read,id,Ok(())));
+            assert(false);
+        }
+        assert(states.len() == 2 && last.source == 5 && last.rows@ == states[1].rows@);
+    }
+    assert(out matches Err(e) && e@ == if stale { "status commit mismatch"@ } else { "unknown commit status"@ });
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_current_single_page_run_binds_the_same_check_and_workflow_without_a_read() {
+    use policy::{AppBindings, ContextInput, MemberPage, RunInput, StatusInput};
+    let apps = AppBindings::new();
+    let names = ["gate".to_string()];
+    let equal = |a:&u64,b:&u64| -> (v:bool) ensures v == (*a == *b), { *a == *b };
+    let id = |v:&u64| -> (r:Option<u64>) ensures r == Some(*v), { Some(*v) };
+    let read = |_:u8,_:u64,_:&str,_:(&u64,&u64),_:&u64| -> (r:(u8,Result<Vec<u64>,String>))
+        ensures r.0 == 99, { (99,Err("unexpected read".to_string())) };
+    let rows = [37u64];
+    let input = ContextInput {
+        kind:Some("CheckRun"),
+        status:StatusInput { commit:None, state:None, context:None },
+        run:RunInput { check:Some(37), name:Some("gate"), status:Some("COMPLETED"), conclusion:Some("SUCCESS"),
+            explicit_null:false, commit:Some("head"), suite:Some(200) },
+        page:MemberPage { key:Some("suite"), origin:(&9u64,&11u64), first:&21u64, more:Some(false),
+            rows:Some(&rows), count:Some(Some(1)), null_cursor:true },
+        app:Some(15368), legacy:false, has_run:true, event:Some("pull_request"),
+        workflow:Some(7), run_id:Some(500), attempt:Some(2),
+    };
+    proof {
+        reveal(vstd::std_specs::hash::hash_map_deep_view_impl);
+        assert(apps.deep_view() =~= Map::empty());
+        reveal_strlit("gate"); reveal_strlit("pull_request");
+        reveal_with_fuel(policy::member_scan, 3);
+        let members = rows@;
+        assert forall|r:Result<Vec<u64>,String>| #[trigger] policy::members_from(members,id,r) implies
+            r matches Ok(ids) && ids@ == seq![37u64] by {
+            match r {
+                Err(e) => {
+                    let reason = choose|reason:&'static str|
+                        #[trigger] policy::member_scan(members,id,Set::empty(),Err(reason)) && e@ == reason@;
+                    assert(false);
+                },
+                Ok(ids) => {
+                    assert(ids@.to_set() == Set::<u64>::empty().insert(37u64));
+                    assert(ids@.to_set().contains(ids@[0]));
+                    assert(ids@ =~= seq![37u64]);
+                },
+            }
+        }
+    }
+    let start = policy::start_contexts(5u8);
+    let (next,out) = policy::context_step(input,"head",true,"OPEN",&names,&apps,true,start,read,equal,id);
+    assert(next.source == 5 && next.cache@.is_empty());
+    assert(next.owners@[37u64] == 200 && next.suites@[200u64].1@ == seq![37u64]);
+    proof {
+        let row = choose|row:policy::CheckDelivery| #[trigger] input.dispatched("head",true,"OPEN",
+            &start,&next,read,id,row) && policy::delivered(start.rows@,start.workflows@,next.rows@,
+                next.workflows@,names@,&apps,true,input.identity(),row,out);
+        assert(input.run.header(start.owners@,"head") == Ok::<_,&str>((37u64,"gate","SUCCESS",200u64)));
+        assert(input.page.key_result(200,&start.suites,&start.cache) == Ok::<_,&str>(None));
+        assert(input.page.rows.unwrap()@ == rows@);
+        assert(rows@[0] == 37);
+        assert(policy::latest_result(rows@,37,true,"OPEN",Some(1u64),true) == Ok::<_,&str>(policy::LatestCheck::Current));
+        let loaded = choose|r:(u8,Result<Vec<u64>,String>)| #[trigger] input.page.loaded(200,
+            &start.suites,&start.cache,&next.cache,start.source,read,id,r)
+            && r.1.is_ok() && input.page.recorded(&start.owners,&start.suites,&next.owners,&next.suites,
+                (37u64,"gate","SUCCESS",200u64),true,"OPEN",r.1.unwrap(),row);
+        assert(policy::members_from(rows@,id,loaded.1));
+        assert(loaded.1.unwrap()@ == rows@);
+        assert(loaded.1.unwrap()@[0] == 37);
+        assert(row == Ok::<_,String>(Some(("gate","SUCCESS",false))));
+        assert(input.identity().decision(None,true) == Ok::<_,&str>(policy::Origin::PullRequest));
+        assert forall|slot:Option<usize>| #[trigger] policy::slot_result(names@,"gate",false,slot)
+            implies slot == Some(0usize) by { assert(names@[0]@ == "gate"@); }
+    }
+    assert(out.is_ok() && next.rows@.len() == 1 && next.workflows@ == set![7u64]);
+    assert(next.rows@[0].slot == 0 && next.rows@[0].check == Some(37u64)
+        && next.rows@[0].suite == Some(200u64) && next.rows@[0].run == Some(500u64)
+        && next.rows@[0].attempt == Some(2u64) && next.rows@[0].state@ == "SUCCESS"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn suite_identity_survives_changes_in_pagination() {
     proof { reveal_strlit("A"); reveal_strlit("B"); }
     let first = policy::suite_page_key(None, Some("A"), Some(true), None);

@@ -1,5 +1,5 @@
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_snapshot::{self, CheckContext, Events};
+use crate::verified_snapshot::{self, Events};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -457,7 +457,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1cb921c28e13ab68276b7cf72e00f4c129585194dcbbbdf48dbb0ac99a248a89 Project GitHub fields and readers into association, continuation, check input validation, suite caching and required run decisions. Encode rows and diagnostics.
+// verus-boundary 83d0a5da3c56635f5b65e36bdefa6bb5b94a4c77a84295807d382dba3e29dcf1 Project GitHub fields and readers into association, continuation, ordered context and required run decisions. Encode rows and diagnostics.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -494,8 +494,6 @@ pub(crate) fn evaluate_checks<'a, 'b>(
     let rollup = commit
         .get("statusCheckRollup")
         .ok_or("missing check rollup field")?;
-    let mut suites_by_check = BTreeMap::new();
-    let mut suites: BTreeMap<u64, (Option<&str>, Vec<u64>)> = BTreeMap::new();
     let pr = &value["data"]["repository"]["pullRequest"];
     let base = field(pr, "/baseRefName")?;
     let target = verified_snapshot::Target {
@@ -531,12 +529,11 @@ pub(crate) fn evaluate_checks<'a, 'b>(
         association(first.branch_prs),
         association(first.commit_prs),
     );
-    let mut selected = Vec::new();
-    let mut workflows = BTreeSet::new();
-    let nodes;
-    if !rollup.is_null() {
+    let nodes = if rollup.is_null() {
+        Vec::new()
+    } else {
         let contexts = &rollup["contexts"];
-        nodes = read_pages(contexts, |cursor| {
+        read_pages(contexts, |cursor| {
             let mut raw = verified_snapshot::read_context(
                 &target,
                 &first,
@@ -581,121 +578,87 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 },
             )?;
             Ok(raw["data"]["repository"]["object"]["statusCheckRollup"]["contexts"].take())
-        })?;
-        let mut origins = BTreeMap::new();
-        let mut suite_pages: BTreeMap<u64, (&Value, Vec<Value>)> = BTreeMap::new();
-        for node in &nodes {
-            let (name, state, empty_suite) =
-                match verified_snapshot::check_context(field(node, "/__typename")?) {
-                    CheckContext::Run => {
-                        let suite = &node["checkSuite"];
-                        let (_, run) = verified_snapshot::evaluate_run(
-                            verified_snapshot::RunInput {
-                                check: node["databaseId"].as_u64(),
-                                name: text_at(node, "/name"),
-                                status: text_at(node, "/status"),
-                                conclusion: text_at(node, "/conclusion"),
-                                explicit_null: node.get("conclusion").is_some_and(Value::is_null),
-                                commit: text_at(node, "/checkSuite/commit/oid"),
-                                suite: suite["databaseId"].as_u64(),
-                            },
-                            member_page(suite),
-                            head,
-                            protected,
-                            state,
-                            &mut suites_by_check,
-                            &mut suites,
-                            &mut origins,
-                            &mut suite_pages,
-                            &mut *fetch,
-                            |fetch, suite_id, key, origin, latest| {
-                                let loaded = read_pages(latest, |cursor| {
-                                    let mut reply = verified_snapshot::read_suite(
-                                        &target,
-                                        suite_id,
-                                        key,
-                                        cursor,
-                                        origin,
-                                        |key, cursor| {
-                                            fetch(Query::Graphql(
-                                                SUITE_QUERY,
-                                                vec![
-                                                    ("suite", key.into()),
-                                                    ("cursor", cursor.into()),
-                                                ],
-                                            ))
-                                        },
-                                        |raw| {
-                                            let page = &raw["data"]["node"];
-                                            verified_snapshot::SuitePage {
-                                                app: &page["app"],
-                                                run: &page["workflowRun"],
-                                                node: text_at(page, "/id"),
-                                                id: page["databaseId"].as_u64(),
-                                                commit: text_at(page, "/commit/oid"),
-                                                repo: text_at(
-                                                    page,
-                                                    "/commit/repository/nameWithOwner",
-                                                ),
-                                            }
-                                        },
-                                        |a, b| a == b,
-                                    )?;
-                                    Ok(reply["data"]["node"]["checkRuns"].take())
-                                });
-                                (fetch, loaded)
-                            },
-                            |a, b| a == b,
-                            |row| row["databaseId"].as_u64(),
-                        );
-                        let Some(row) = run? else {
-                            continue;
-                        };
-                        row
-                    }
-                    CheckContext::Status => {
-                        if !verified_snapshot::same_text(field(node, "/commit/oid")?, head) {
-                            return Err("status commit mismatch".into());
-                        }
-                        let state = field(node, "/state")?;
-                        if !verified_snapshot::supported_commit_status(state) {
-                            return Err("unknown commit status".into());
-                        }
-                        (field(node, "/context")?, state, false)
-                    }
-                    CheckContext::Unknown => return Err("unknown check context type".into()),
-                };
-            if !verified_snapshot::nonempty_check_name(name) {
-                return Err("empty or ambiguous check name".into());
-            }
-            let Some(slot) = verified_snapshot::required_slot(required, name, empty_suite) else {
-                continue;
-            };
+        })?
+    };
+    let verified_snapshot::ContextState {
+        source,
+        suites,
+        owners: suites_by_check,
+        workflows,
+        rows: selected,
+        ..
+    } = verified_snapshot::collect_contexts(
+        &nodes,
+        head,
+        protected,
+        state,
+        required,
+        apps,
+        shared,
+        verified_snapshot::start_contexts(&mut *fetch),
+        |node| {
             let suite = &node["checkSuite"];
             let run = &suite["workflowRun"];
-            verified_snapshot::select_source(
-                &mut selected,
-                &mut workflows,
-                apps.get(name).copied().flatten(),
-                shared,
-                verified_snapshot::CheckSource {
-                    app: suite["app"]["databaseId"].as_u64(),
-                    status: suite.is_null(),
-                    has_run: !run.is_null(),
-                    event: text_at(run, "/event"),
-                    workflow: run["workflow"]["databaseId"].as_u64(),
-                    suite: suite["databaseId"].as_u64(),
-                    run: run["databaseId"].as_u64(),
-                    attempt: run["runAttempt"].as_u64(),
-                    check: node["databaseId"].as_u64(),
+            verified_snapshot::ContextInput {
+                kind: text_at(node, "/__typename"),
+                status: verified_snapshot::StatusInput {
+                    commit: text_at(node, "/commit/oid"),
+                    state: text_at(node, "/state"),
+                    context: text_at(node, "/context"),
                 },
-                slot,
-                name,
-                state,
-                empty_suite,
-            )?;
-        }
-    }
+                run: verified_snapshot::RunInput {
+                    check: node["databaseId"].as_u64(),
+                    name: text_at(node, "/name"),
+                    status: text_at(node, "/status"),
+                    conclusion: text_at(node, "/conclusion"),
+                    explicit_null: node.get("conclusion").is_some_and(Value::is_null),
+                    commit: text_at(node, "/checkSuite/commit/oid"),
+                    suite: suite["databaseId"].as_u64(),
+                },
+                page: member_page(suite),
+                app: suite["app"]["databaseId"].as_u64(),
+                legacy: suite.is_null(),
+                has_run: !run.is_null(),
+                event: text_at(run, "/event"),
+                workflow: run["workflow"]["databaseId"].as_u64(),
+                run_id: run["databaseId"].as_u64(),
+                attempt: run["runAttempt"].as_u64(),
+            }
+        },
+        |fetch, suite_id, key, origin, latest| {
+            let loaded = read_pages(latest, |cursor| {
+                let mut reply = verified_snapshot::read_suite(
+                    &target,
+                    suite_id,
+                    key,
+                    cursor,
+                    origin,
+                    |key, cursor| {
+                        fetch(Query::Graphql(
+                            SUITE_QUERY,
+                            vec![("suite", key.into()), ("cursor", cursor.into())],
+                        ))
+                    },
+                    |raw| {
+                        let page = &raw["data"]["node"];
+                        verified_snapshot::SuitePage {
+                            app: &page["app"],
+                            run: &page["workflowRun"],
+                            node: text_at(page, "/id"),
+                            id: page["databaseId"].as_u64(),
+                            commit: text_at(page, "/commit/oid"),
+                            repo: text_at(page, "/commit/repository/nameWithOwner"),
+                        }
+                    },
+                    |a, b| a == b,
+                )?;
+                Ok(reply["data"]["node"]["checkRuns"].take())
+            });
+            (fetch, loaded)
+        },
+        |a, b| a == b,
+        |row| row["databaseId"].as_u64(),
+    )?;
     let revision = verified_snapshot::RunRevision {
         pr_head: &result.pr_head_oid,
         live: &result.head,
@@ -711,7 +674,7 @@ pub(crate) fn evaluate_checks<'a, 'b>(
         &suites_by_check,
         &workflows,
         &revision,
-        &mut *fetch,
+        source,
         read,
         |keys, rows| action_events(pr, result, repo, shared, keys, rows),
     );
