@@ -4962,6 +4962,115 @@ mod pr_event {
         }
     }
 
+    fn check_workflow_reference(delayed: bool) {
+        let mut raw = observation(delayed);
+        let mut selected = run(42, if delayed { 857 } else { 500 });
+        selected["pull_requests"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        if delayed {
+            raw["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+            selected["workflow_id"] = json!(8);
+        }
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let check = |references: Value, expected: Option<&str>| {
+            let mut row = selected.clone();
+            row["referenced_workflows"] = references.clone();
+            let mut replies = vec![api(raw.clone()), runs(vec![row])];
+            if delayed {
+                let mut view = push_run();
+                view["workflowDatabaseId"] = json!(8);
+                view["event"] = json!("pull_request");
+                view["headBranch"] = json!("integration/change");
+                view["headSha"] = json!(HEAD);
+                view["status"] = json!("completed");
+                view["conclusion"] = json!("success");
+                view["attempt"] = json!(1);
+                replies.extend([
+                    run_view(&view),
+                    api(observation(true)),
+                    runs(vec![run(42, 500)]),
+                ]);
+            }
+            let host = Host::new(replies);
+            let (exit, result) = if delayed {
+                host.watch(&args, b"")
+            } else {
+                host.status()
+            };
+            let calls = host.calls();
+            if let Some(reason) = expected {
+                assert_eq!(result["error"], reason, "{references} -> {result}");
+                assert_eq!((exit, result["outcome"].as_str()), (2, Some("unknown")));
+                assert_eq!(result["checks"], json!([]));
+                assert_eq!(calls.len(), 2);
+            } else {
+                assert_eq!(
+                    (exit, result["outcome"].as_str()),
+                    (0, Some("passed")),
+                    "{result}"
+                );
+                assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+                assert_eq!(calls.len(), if delayed { 5 } else { 2 });
+                if delayed {
+                    assert_eq!(calls[2]["args"][2], "857");
+                }
+            }
+            assert_eq!(result["receipts"].as_array().unwrap().len(), calls.len());
+            assert_eq!(calls[1]["stdin"], "");
+            if delayed {
+                assert!(host.waits().is_empty());
+            }
+        };
+
+        // Repair only the first bad field. A valid link cannot rescue broken metadata.
+        let invalid = Some("invalid Actions workflow reference");
+        let mut dep = json!({"ref":7});
+        check(json!([dep]), Some("invalid remote field /sha"));
+        dep["sha"] = json!(OTHER);
+        check(json!([dep]), Some("invalid remote field /path"));
+        dep["path"] = dependency(OTHER)["path"].clone();
+        check(json!([dep]), invalid);
+        dep["ref"] = Value::Null;
+        check(json!([dep]), invalid);
+
+        // A prior local match does not allow a malformed later dependency.
+        let mut local = selected["referenced_workflows"][0].clone();
+        let mut external = dependency(OTHER);
+        for file in ["dir/test.yml", "test.YML", "test.yml.bak"] {
+            external["path"] = json!(format!("other/repo/.github/workflows/{file}@{OTHER}"));
+            check(json!([local, external]), invalid);
+        }
+        for name in ["a..b", "a\u{2003}b"] {
+            let mut bad = dependency(name);
+            bad["ref"] = json!(format!("refs/heads/{name}"));
+            check(json!([local, bad]), invalid);
+        }
+        for suffix in ["42/head", "0/merge", "2147483648/merge"] {
+            local["ref"] = json!(format!("refs/pull/{suffix}"));
+            check(json!([local]), Some("invalid Actions merge reference"));
+        }
+        local["ref"] = json!("refs/pull/042/merge");
+        check(json!([local]), Some("ambiguous Actions merge reference"));
+
+        local["ref"] = json!("refs/pull/42/merge");
+        local["path"] = json!(format!("example/host/.github/workflows/验证.yaml@{MERGE}"));
+        let mut named = dependency("refs/heads/topic/验证");
+        named["ref"] = json!("refs/heads/topic/验证");
+        check(json!([dependency(OTHER), local, named]), None);
+    }
+
+    #[test]
+    fn required_listing_decodes_workflow_references_in_order() {
+        check_workflow_reference(false);
+    }
+
+    #[test]
+    fn deferred_listing_decodes_workflow_references_in_order() {
+        check_workflow_reference(true);
+    }
+
     #[test]
     fn merge_references_keep_the_first_error_across_dependencies_and_a_valid_link() {
         let mut row = run(42, 500);

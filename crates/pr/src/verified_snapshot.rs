@@ -5173,6 +5173,193 @@ pub enum WorkflowRef<'a> {
     Merge { number: u64, oid: &'a str, owner: &'a str, version: &'a str, canonical: bool },
 }
 
+/// Borrowed pieces of the first workflow directory and version separators.
+pub struct WorkflowPath<'a> {
+    pub owner: &'a str,
+    pub file: &'a str,
+    pub version: &'a str,
+    pub valid_owner: bool,
+}
+
+pub open spec fn file_suffix(bytes: Seq<u8>, suffix: Seq<u8>) -> bool {
+    prefix_at(bytes, bytes.len() - suffix.len(), suffix)
+}
+
+fn ends_in(bytes: &[u8], suffix: &[u8]) -> (yes: bool)
+    ensures yes == file_suffix(bytes@, suffix@),
+{
+    bytes.len() >= suffix.len() && has_prefix_at(bytes, bytes.len() - suffix.len(), suffix)
+}
+
+pub open spec fn workflow_file(file: Seq<u8>) -> bool {
+    (file_suffix(file, ".yml".spec_bytes()) || file_suffix(file, ".yaml".spec_bytes()))
+        && forall|i:int| 0 <= i < file.len() ==> #[trigger] file[i] != b'/'
+}
+
+fn single_workflow_file(file: &[u8]) -> (valid: bool)
+    ensures valid == workflow_file(file@),
+{
+    if !ends_in(file, ".yml".as_bytes()) && !ends_in(file, ".yaml".as_bytes()) { return false; }
+    let mut i = 0;
+    while i < file.len()
+        invariant i <= file.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] file@[j] != b'/',
+        decreases file.len() - i,
+    {
+        if file[i] == b'/' { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub open spec fn pull_digits(bytes: Seq<u8>) -> Seq<u8> {
+    bytes.take(bytes.len() - "/merge".spec_bytes().len()).skip("refs/pull/".spec_bytes().len() as int)
+}
+
+pub open spec fn pull_number(bytes: Seq<u8>) -> Option<(u64, bool)> {
+    let first = "refs/pull/".spec_bytes().len() as int;
+    let last = bytes.len() - "/merge".spec_bytes().len();
+    if first < last && file_suffix(bytes, "/merge".spec_bytes())
+        && 1 <= pr_decimal(pull_digits(bytes)) <= MAX_PR_NUMBER {
+        Some((pr_decimal(pull_digits(bytes)), bytes[first] != b'0'))
+    } else { None }
+}
+
+/// Parse the part after the known pull prefix. A leading zero on a positive
+/// number is noncanonical evidence, distinct from an invalid number or suffix.
+fn workflow_pull(bytes: &[u8]) -> (out: Option<(u64, bool)>)
+    ensures out == pull_number(bytes@),
+{
+    let start = "refs/pull/".as_bytes().len();
+    let suffix = "/merge".as_bytes();
+    if !ends_in(bytes, suffix) { return None; }
+    let end = bytes.len() - suffix.len();
+    if start >= end { return None; }
+    let prefix = &bytes[..end];
+    assert(prefix@ =~= bytes@.take(end as int));
+    match parse_pr_number(prefix, start) {
+        Some(number) => Some((number, bytes[start] != b'0')),
+        None => None,
+    }
+}
+
+type WorkflowResult<'a> = Result<WorkflowRef<'a>, &'static str>;
+type NameCheck<'a> = Option<(&'a str, bool)>;
+
+#[verifier::prophetic]
+pub open spec fn workflow_decision<'a, N:FnOnce(&'a str,usize) -> NameCheck<'a>>(
+    oid:&'a str, path:WorkflowPath<'a>, raw:Option<Option<&'a str>>, named:N, out:WorkflowResult<'a>,
+) -> bool {
+    let invalid = Err::<WorkflowRef,&str>("invalid Actions workflow reference");
+    match raw {
+        None => out == Ok::<_,&str>(WorkflowRef::Dependency { oid, version:path.version, named:None }),
+        Some(None) => out == invalid,
+        Some(Some(text)) => {
+            let bytes = text.spec_bytes();
+            if prefix_at(bytes,0,"refs/pull/".spec_bytes()) {
+                out == match pull_number(bytes) {
+                    None => Err("invalid Actions merge reference"),
+                    Some((number,canonical)) => Ok(WorkflowRef::Merge {
+                        number, oid, owner:path.owner, version:path.version, canonical }),
+                }
+            } else {
+                let tag = "refs/tags/".spec_bytes();
+                let head = "refs/heads/".spec_bytes();
+                if !prefix_at(bytes,0,tag) && !prefix_at(bytes,0,head) { out == invalid }
+                else { exists|i:usize,part:NameCheck<'a>| #[trigger] named.ensures((text,i),part)
+                    && i == (if prefix_at(bytes,0,tag) { tag.len() } else { head.len() })
+                    && out == match part {
+                        Some((name,true)) => Ok(WorkflowRef::Dependency {
+                            oid, version:path.version, named:Some((text,name)) }),
+                        _ => invalid,
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn workflow_kind<'a, N:FnOnce(&'a str,usize) -> NameCheck<'a>>(
+    oid:&'a str, path:WorkflowPath<'a>, raw:Option<Option<&'a str>>, named:N,
+) -> (out:WorkflowResult<'a>)
+    requires forall|s:&'a str, i:usize| named.requires((s,i)),
+    ensures workflow_decision(oid,path,raw,named,out),
+{
+    let invalid = "invalid Actions workflow reference";
+    let Some(value) = raw else {
+        return Ok(WorkflowRef::Dependency { oid, version:path.version, named:None });
+    };
+    let Some(text) = value else { return Err(invalid); };
+    let bytes = text.as_bytes();
+    if has_prefix_at(bytes, 0, "refs/pull/".as_bytes()) {
+        let Some((number,canonical)) = workflow_pull(bytes) else {
+            return Err("invalid Actions merge reference");
+        };
+        return Ok(WorkflowRef::Merge { number, oid, owner:path.owner, version:path.version, canonical });
+    }
+    let tag = "refs/tags/".as_bytes();
+    let head = "refs/heads/".as_bytes();
+    let start = if has_prefix_at(bytes, 0, tag) { tag.len() }
+        else if has_prefix_at(bytes, 0, head) { head.len() }
+        else { return Err(invalid); };
+    let part = named(text,start);
+    assert(named.ensures((text,start),part));
+    match part {
+        Some((name,true)) => Ok(WorkflowRef::Dependency { oid, version:path.version, named:Some((text,name)) }),
+        _ => Err(invalid),
+    }
+}
+
+/// The outer option denotes presence and the inner one denotes a string.
+/// The ref reader is needed only after a complete, admissible path.
+pub(crate) fn decode_workflow<'a,F,P,N>(field:F, split:P, named:N) -> (out:WorkflowResult<'a>)
+    where F:Fn(&'static str) -> Option<Option<&'a str>>,
+          P:FnOnce(&'a str,&'static str,&'static str) -> Option<WorkflowPath<'a>>,
+          N:FnOnce(&'a str,usize) -> NameCheck<'a>,
+    requires
+        field.requires(("sha",)),
+        forall|oid:&'a str| #[trigger] field.ensures(("sha",),Some(Some(oid)))
+            ==> field.requires(("path",)),
+        forall|path:&'a str| split.requires((path,"/.github/workflows/","@")),
+        forall|oid:&'a str, path:&'a str, p:WorkflowPath<'a>|
+            #[trigger] field.ensures(("sha",),Some(Some(oid))) &&
+            #[trigger] field.ensures(("path",),Some(Some(path))) &&
+            #[trigger] split.ensures((path,"/.github/workflows/","@"),Some(p)) &&
+            p.valid_owner && workflow_file(p.file.spec_bytes()) ==> field.requires(("ref",)),
+        forall|text:&'a str,i:usize| named.requires((text,i)),
+    ensures exists|sha:Option<Option<&'a str>>| #[trigger] field.ensures(("sha",),sha) &&
+        match sha {
+            Some(Some(oid)) => exists|path:Option<Option<&'a str>>| #[trigger] field.ensures(("path",),path) &&
+                match path {
+                    Some(Some(text)) => exists|parts:Option<WorkflowPath<'a>>|
+                        #[trigger] split.ensures((text,"/.github/workflows/","@"),parts) &&
+                        match parts {
+                            Some(p) if p.valid_owner && workflow_file(p.file.spec_bytes()) =>
+                                exists|raw:Option<Option<&'a str>>| #[trigger] field.ensures(("ref",),raw)
+                                    && workflow_decision(oid,p,raw,named,out),
+                            _ => out == Err::<WorkflowRef,&str>("invalid Actions workflow reference"),
+                        },
+                    _ => out == Err::<WorkflowRef,&str>("invalid remote field /path"),
+                },
+            _ => out == Err::<WorkflowRef,&str>("invalid remote field /sha"),
+        },
+{
+    let sha = field("sha");
+    assert(field.ensures(("sha",),sha));
+    let Some(Some(oid)) = sha else { return Err("invalid remote field /sha"); };
+    let path = field("path");
+    assert(field.ensures(("path",),path));
+    let Some(Some(text)) = path else { return Err("invalid remote field /path"); };
+    let parts = split(text,"/.github/workflows/","@");
+    assert(split.ensures((text,"/.github/workflows/","@"),parts));
+    let invalid = "invalid Actions workflow reference";
+    let Some(p) = parts else { return Err(invalid); };
+    if !p.valid_owner || !single_workflow_file(p.file.as_bytes()) { return Err(invalid); }
+    let raw = field("ref");
+    assert(field.ensures(("ref",),raw));
+    workflow_kind(oid,p,raw,named)
+}
+
 type Evidence<'a> = Option<(u64, &'a str)>;
 type EvidenceResult<'a> = Result<Evidence<'a>, String>;
 

@@ -2787,6 +2787,134 @@ fn reusable_pins_check_the_revision_and_named_version(sha: &str, other: &str) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn workflow_fields_stop_before_the_next_read(sha:bool, path:bool, owner:bool, absent:bool) {
+    use policy::{WorkflowPath, WorkflowRef};
+    proof {
+        reveal_strlit("sha"); reveal_strlit("path"); reveal_strlit("ref");
+        reveal_strlit("w.yml"); reveal_strlit(".yml");
+        vstd::string::is_ascii_spec_bytes("w.yml");
+        vstd::string::is_ascii_spec_bytes(".yml");
+        assert("w.yml".spec_bytes().subrange(1,5) =~= ".yml".spec_bytes());
+        assert(policy::workflow_file("w.yml".spec_bytes()));
+    }
+    let field = |key:&'static str| -> (v:Option<Option<&'static str>>)
+        requires key@ == "sha"@ || (sha && key@ == "path"@)
+            || (sha && path && owner && key@ == "ref"@),
+        ensures v == if key@ == "sha"@ { if sha { Some(Some("oid")) } else { None } }
+            else if key@ == "path"@ { if path { Some(Some("file")) } else { Some(None) } }
+            else if absent { None } else { Some(None) },
+    {
+        if policy::same_text(key,"sha") { if sha { Some(Some("oid")) } else { None } }
+        else if policy::same_text(key,"path") { if path { Some(Some("file")) } else { Some(None) } }
+        else if absent { None } else { Some(None) }
+    };
+    let split = |_:&'static str, dir:&'static str, sep:&'static str| -> (p:Option<WorkflowPath<'static>>)
+        requires dir@ == "/.github/workflows/"@, sep@ == "@"@,
+        ensures p == Some(WorkflowPath {owner:"x/y",file:"w.yml",version:"v",valid_owner:owner}),
+        { Some(WorkflowPath {owner:"x/y",file:"w.yml",version:"v",valid_owner:owner}) };
+    let out = policy::decode_workflow(field,split,|_:&'static str,_:usize| None);
+    proof {
+        if !sha { assert(out == Err::<WorkflowRef,&str>("invalid remote field /sha")); }
+        else if !path { assert(out == Err::<WorkflowRef,&str>("invalid remote field /path")); }
+        else if !owner || !absent {
+            assert(out == Err::<WorkflowRef,&str>("invalid Actions workflow reference"));
+        } else {
+            assert(out == Ok::<_,&str>(WorkflowRef::Dependency {oid:"oid",version:"v",named:None}));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn workflow_merge_keeps_noncanonical_evidence(padded:bool) {
+    use policy::{WorkflowPath, WorkflowRef};
+    proof {
+        reveal_strlit("sha"); reveal_strlit("path"); reveal_strlit("ref");
+        reveal_strlit("w.yaml"); reveal_strlit(".yaml");
+        vstd::string::is_ascii_spec_bytes("w.yaml");
+        vstd::string::is_ascii_spec_bytes(".yaml");
+        assert("w.yaml".spec_bytes().subrange(1,6) =~= ".yaml".spec_bytes());
+        assert(policy::workflow_file("w.yaml".spec_bytes()));
+        reveal_strlit("refs/pull/42/merge"); reveal_strlit("refs/pull/042/merge");
+        vstd::string::is_ascii_spec_bytes("refs/pull/42/merge");
+        vstd::string::is_ascii_spec_bytes("refs/pull/042/merge");
+        reveal_strlit("refs/pull/"); reveal_strlit("/merge");
+        vstd::string::is_ascii_spec_bytes("refs/pull/");
+        vstd::string::is_ascii_spec_bytes("/merge");
+        let digits = "refs/pull/42/merge".spec_bytes();
+        let zeros = "refs/pull/042/merge".spec_bytes();
+        assert(digits.subrange(0,10) =~= "refs/pull/".spec_bytes());
+        assert(zeros.subrange(0,10) =~= "refs/pull/".spec_bytes());
+        assert(digits.subrange(12,18) =~= "/merge".spec_bytes());
+        assert(zeros.subrange(13,19) =~= "/merge".spec_bytes());
+        assert(policy::pull_digits(digits) =~= seq![52u8,50u8]);
+        assert(policy::pull_digits(zeros) =~= seq![48u8,52u8,50u8]);
+        reveal_with_fuel(policy::pr_decimal,4);
+        assert(policy::pull_number(digits) == Some((42u64,true)));
+        assert(policy::pull_number(zeros) == Some((42u64,false)));
+    }
+    let reference = if padded { "refs/pull/042/merge" } else { "refs/pull/42/merge" };
+    let field = |key:&'static str| -> (v:Option<Option<&'static str>>)
+        ensures v == Some(Some(if key@ == "ref"@ { reference } else { "oid" })),
+        { Some(Some(if policy::same_text(key,"ref") { reference } else { "oid" })) };
+    let split = |_:&'static str,_:&'static str,_:&'static str| -> (p:Option<WorkflowPath<'static>>)
+        ensures p == Some(WorkflowPath {owner:"x/y",file:"w.yaml",version:"v",valid_owner:true}),
+        { Some(WorkflowPath {owner:"x/y",file:"w.yaml",version:"v",valid_owner:true}) };
+    let out = policy::decode_workflow(field,split,|_:&'static str,_:usize| None);
+    assert(out == Ok::<_,&str>(WorkflowRef::Merge {
+        number:42, oid:"oid", owner:"x/y", version:"v", canonical:!padded }));
+}
+
+#[cfg(verus_keep_ghost)]
+fn named_workflows_deliver_the_raw_ref_and_suffix(tag:bool, valid:bool, nested:bool) {
+    use policy::{WorkflowPath, WorkflowRef};
+    let raw = if tag { "refs/tags/v1" } else { "refs/heads/v1" };
+    let file = if nested { "a/b.yml" } else { "b.yml" };
+    proof {
+        reveal_strlit("sha"); reveal_strlit("path"); reveal_strlit("ref");
+        reveal_strlit("a/b.yml"); reveal_strlit("b.yml"); reveal_strlit(".yml");
+        vstd::string::is_ascii_spec_bytes("a/b.yml");
+        vstd::string::is_ascii_spec_bytes("b.yml");
+        vstd::string::is_ascii_spec_bytes(".yml");
+        reveal_strlit("refs/tags/v1"); reveal_strlit("refs/heads/v1");
+        vstd::string::is_ascii_spec_bytes("refs/tags/v1");
+        vstd::string::is_ascii_spec_bytes("refs/heads/v1");
+        reveal_strlit("refs/tags/"); reveal_strlit("refs/heads/"); reveal_strlit("refs/pull/");
+        vstd::string::is_ascii_spec_bytes("refs/tags/");
+        vstd::string::is_ascii_spec_bytes("refs/heads/");
+        vstd::string::is_ascii_spec_bytes("refs/pull/");
+        assert("a/b.yml".spec_bytes()[1] == b'/');
+        assert(!policy::workflow_file("a/b.yml".spec_bytes()));
+        assert("b.yml".spec_bytes().subrange(1,5) =~= ".yml".spec_bytes());
+        assert(policy::workflow_file("b.yml".spec_bytes()));
+        assert(raw.spec_bytes().subrange(0,10)[5] != "refs/pull/".spec_bytes()[5]);
+        assert(!policy::prefix_at(raw.spec_bytes(),0,"refs/pull/".spec_bytes()));
+        if tag { assert(raw.spec_bytes().subrange(0,10) =~= "refs/tags/".spec_bytes()); }
+        else {
+            assert(raw.spec_bytes().subrange(0,10)[5] != "refs/tags/".spec_bytes()[5]);
+            assert(!policy::prefix_at(raw.spec_bytes(),0,"refs/tags/".spec_bytes()));
+            assert(raw.spec_bytes().subrange(0,11) =~= "refs/heads/".spec_bytes());
+        }
+    }
+    let field = |key:&'static str| -> (v:Option<Option<&'static str>>)
+        requires !nested || key@ != "ref"@,
+        ensures v == Some(Some(if key@ == "ref"@ { raw } else { "sha" })),
+        { Some(Some(if key == "ref" { raw } else { "sha" })) };
+    let split = |_:&'static str,_:&'static str,_:&'static str| -> (p:Option<WorkflowPath<'static>>)
+        ensures p == Some(WorkflowPath {owner:"x/y",file,version:"v1",valid_owner:true}),
+        { Some(WorkflowPath {owner:"x/y",file,version:"v1",valid_owner:true}) };
+    let name = |r:&'static str,i:usize| -> (n:Option<(&'static str,bool)>)
+        ensures n == if r@ == raw@ && i == (if tag { 10usize } else { 11usize }) {
+            Some(("v1",valid)) } else { None },
+        { if r == raw && i == (if tag { 10 } else { 11 }) { Some(("v1",valid)) } else { None } };
+    let out = policy::decode_workflow(field,split,name);
+    if nested || !valid { assert(out == Err::<WorkflowRef,&str>("invalid Actions workflow reference")); }
+    else {
+        assert(out == Ok::<_,&str>(WorkflowRef::Dependency {
+            oid:"sha", version:"v1", named:Some((raw,"v1")) }));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_dependency_preserves_the_first_local_revision_and_the_first_failure<'a>(
     a:&'a str, b:&'a str, bad_before:bool, malformed:bool,
 )
