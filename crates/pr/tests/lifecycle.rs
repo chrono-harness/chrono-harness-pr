@@ -1295,6 +1295,121 @@ fn protected_timeout_distinguishes_missing_from_running_in_the_union() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn legacy_red_skips_a_nonfailing_prefix_but_reports_the_original_failed_row() {
+    let name = "chrono / collection";
+    for raw in ["NEUTRAL", "SKIPPED"] {
+        let mut reply = snapshot();
+        let rows = reply
+            .pointer_mut(CONTEXT_NODES)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        rows[0]["conclusion"] = json!(raw);
+        rows.push(json!({
+            "__typename":"StatusContext","context":"deploy","state":"ERROR","commit":{"oid":HEAD}
+        }));
+        let pair = receipt_case(
+            "--legacy-receipt",
+            vec![branch_protection(&["deploy", name]), api(reply)],
+            HEAD,
+            "10",
+        );
+        assert_eq!(
+            pair,
+            (
+                1,
+                format!(
+                    "PR_WATCH_RESULT pr=42 outcome=red check=deploy state=ERROR head_sha={HEAD}\n"
+                )
+            )
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn protected_red_uses_the_first_failed_requirement_not_the_first_reply() {
+    let name = "chrono / collection";
+    let mut reply = snapshot();
+    let rows = reply
+        .pointer_mut(CONTEXT_NODES)
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    rows[0]["conclusion"] = json!("CANCELLED");
+    rows.push(json!({
+        "__typename":"StatusContext","context":"build","state":"FAILURE","commit":{"oid":HEAD}
+    }));
+    let pair = receipt_case(
+        "--protected-receipt",
+        vec![branch_protection(&[name, "build"]), api(reply)],
+        HEAD,
+        "10",
+    );
+    assert_eq!(
+        pair,
+        (
+            1,
+            format!(
+                "PR_WATCH_RESULT pr=42 outcome=red check=build state=FAILURE head_sha={HEAD}\n"
+            )
+        )
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn confirmed_green_preserves_the_pinned_merge_error_without_replay() {
+    let name = "chrono / collection";
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(snapshot()),
+        branch_protection(&[name]),
+        api(snapshot()),
+        branch_protection(&[name]),
+        json!({"prefix":["pr","merge"],"stdin":"","exit":23,"stderr":"private detail"}),
+    ]);
+    let mut args = open_args();
+    args.extend(["--watch-receipt", "--auto-merge"]);
+    let output = host.wait_output(&args, b"");
+    assert_eq!(output.status.code(), Some(69));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "42\nPR_WATCH_RESULT pr=42 outcome=query-unavailable step=auto-merge attempts=1 head_sha={HEAD}\n"
+        )
+    );
+    let calls = host.calls();
+    assert_eq!(calls.len(), 7);
+    assert_eq!(calls[3], calls[5]);
+    assert_eq!(calls.iter().filter(|c| is_auto_merge_call(c)).count(), 1);
+    assert_eq!(calls[6]["stdin"], "");
+    assert_eq!(
+        calls[6]["args"],
+        json!([
+            "pr",
+            "merge",
+            "42",
+            "--repo",
+            "example/host",
+            "--auto",
+            "--merge",
+            "--match-head-commit",
+            HEAD
+        ])
+    );
+    let error = String::from_utf8(output.stderr).unwrap();
+    let reason = error
+        .strip_prefix("watch unavailable: ")
+        .or_else(|| error.strip_prefix("无法等待检查："))
+        .unwrap_or(&error);
+    assert_eq!(reason, "GitHub command exited 23; see original receipt\n");
+    assert!(!error.contains("private detail"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn failed_confirmation_or_merge_never_publishes_green() {
     let name = "chrono / collection";
     let mut args = open_args();

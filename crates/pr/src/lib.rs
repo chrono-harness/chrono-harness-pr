@@ -1467,7 +1467,7 @@ impl<'a> Client<'a> {
         Ok((names.into_iter().collect(), apps))
     }
 
-    // verus-boundary b4ecd7a3120e0695ae4fb24b304525df16ed86f81d66838815b2c68fa3c2da29 Supply the initial and fresh policy to protected_observation and same_requirements. Project CLI receipts and elapsed time.
+    // verus-boundary 054a62da8f3f6a2008d3986727bdc77dc75ecfeff911823855cbdc9387565da3 Project live requirements, observed rows and merge flags. Render verified fields and issue the pinned merge via finish_watch.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
         let required = self.protected_checks();
         let (_, mut step, observation) = verified_snapshot::protected_observation(
@@ -1499,7 +1499,7 @@ impl<'a> Client<'a> {
                 (client, confirmation)
             },
         );
-        let verdict: Result<(&str, String), String> = (|| {
+        let verdict: Result<_, String> = (|| {
             let outcome = observation?;
             let rows = self.result["checks"]
                 .as_array()
@@ -1516,56 +1516,40 @@ impl<'a> Client<'a> {
                 .as_str()
                 .ok_or("missing observed head")?;
             let expected = args.get("--head-sha")?;
-            let complete = verified_snapshot::complete_rows(
-                &observed_names,
-                states.len(),
-                &self.config.required_checks,
-            );
-            let policy_states: Vec<_> = states
-                .iter()
-                .map(|state| verified_snapshot::receipt_state(state, args.legacy_receipt))
-                .collect();
-            use verified_snapshot::ReceiptDetail;
-            let detail = verified_snapshot::receipt_detail(
-                &outcome,
-                expected,
-                head,
-                complete,
-                &policy_states,
-                self.result["watch_deadline_reached"] == true,
-                args.legacy_receipt,
-            )?;
-            let label = verified_snapshot::receipt_label(&detail);
-            let message = match detail {
-                ReceiptDetail::Green => {
-                    if verified_snapshot::request_after_green(
-                        args.auto_merge,
-                        self.result["pr_state"] == "OPEN",
-                        self.result["draft"] == false,
-                        self.result["auto_merge_requested"] == true,
-                    ) {
-                        step = "auto-merge";
-                        self.request_auto_merge(args.number()?, expected)?;
-                    }
-                    String::new()
-                }
-                ReceiptDetail::LegacyDeadline | ReceiptDetail::Stale => {
-                    format!(" observed_head={head}")
-                }
-                ReceiptDetail::Closed => String::new(),
-                ReceiptDetail::Conflict => " check=mergeability state=CONFLICTING".into(),
-                ReceiptDetail::Failure => {
-                    let i = verified_snapshot::first_failed_check(&policy_states)
-                        .ok_or("no failed context")?;
-                    format!(" check={} state={}", observed_names[i], states[i])
-                }
-                ReceiptDetail::Timeout => {
-                    let (pending, missing) = verified_snapshot::timeout_counts(&states)?;
+            use verified_snapshot::{WatchFields, WatchInput};
+            let input = WatchInput {
+                outcome: &outcome,
+                names: &observed_names,
+                states: &states,
+                required: &self.config.required_checks,
+                observed: head,
+                deadline: self.result["watch_deadline_reached"] == true,
+                legacy: args.legacy_receipt,
+                requested: args.auto_merge,
+                open: self.result["pr_state"] == "OPEN",
+                ready: self.result["draft"] == false,
+                queued: self.result["auto_merge_requested"] == true,
+            };
+            Ok(input.verdict(expected, |fields| match fields {
+                WatchFields::Plain => String::new(),
+                WatchFields::Observed(head) => format!(" observed_head={head}"),
+                WatchFields::Conflict => " check=mergeability state=CONFLICTING".into(),
+                WatchFields::Failed(name, state) => format!(" check={name} state={state}"),
+                WatchFields::TimedOut(pending, missing) => {
                     format!(" pending={pending} missing={missing}")
                 }
-            };
-            Ok((label, message))
+            })?)
         })();
+        let (_, verdict) = verified_snapshot::finish_watch(
+            self,
+            &mut step,
+            verdict,
+            || args.number(),
+            |client, number, pin| {
+                let result = client.request_auto_merge(number, pin);
+                (client, result)
+            },
+        );
         match verdict {
             Ok((outcome, detail)) => protected_receipt(args, outcome, &detail),
             Err(error) => {

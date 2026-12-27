@@ -4715,6 +4715,151 @@ fn command_limits_distinguish_api_watch_and_helper_expiration() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn receipt_requires_matching_order_and_merges_only_once(open: bool, ready: bool, queued: bool, request: bool) {
+    use policy::{WatchInput, WatchFields, WatchVerdict};
+    proof {
+        reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("SUCCESS");
+        assert("a"@ != "b"@);
+    }
+    let required = ["a".to_string(),"b".to_string()];
+    let names = ["a","b"];
+    let states = ["SUCCESS","SUCCESS"];
+    let mut input = WatchInput { outcome:"passed", names:&names, states:&states, required:&required,
+        observed:"pin", deadline:false, legacy:false, requested:request, open, ready, queued };
+    let render = |f:WatchFields| -> (s:String)
+        ensures f == WatchFields::Plain ==> s@.len() == 0,
+    { String::new() };
+    let r = input.verdict("pin",render);
+    if request && open && ready && !queued {
+        assert(r == Ok::<WatchVerdict,&str>(WatchVerdict::Merge("pin")));
+    } else {
+        assert(r matches Ok(WatchVerdict::Reply(l,b)) && l@ == "green"@ && b@.len() == 0);
+    }
+    let wrong = ["b","a"];
+    input.names = &wrong;
+    let blocked = input.verdict("pin",render);
+    assert(blocked == Err::<WatchVerdict,&str>("incomplete terminal evidence"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_failure_names_the_first_effective_red_and_its_raw_state() {
+    use policy::{WatchInput, WatchFields, WatchVerdict};
+    proof {
+        reveal_strlit("failed"); reveal_strlit("passed"); reveal_strlit("closed");
+        reveal_strlit("conflict"); reveal_strlit("NEUTRAL"); reveal_strlit("SUCCESS");
+        reveal_strlit("SKIPPED"); reveal_strlit("ERROR"); reveal_strlit("FAILURE");
+        assert("failed"@ != "passed"@ && "failed"@ != "closed"@);
+        assert("ERROR"@ != "NEUTRAL"@ && "ERROR"@ != "SKIPPED"@);
+    }
+    let names = ["a","b","c"];
+    let required = ["a".to_string(),"b".to_string(),"c".to_string()];
+    let states = ["NEUTRAL","ERROR","FAILURE"];
+    let input = WatchInput { outcome:"failed", names:&names, states:&states, required:&required,
+        observed:"pin", deadline:false, legacy:true, requested:true, open:true, ready:true, queued:false };
+    proof {
+        reveal_strlit("MISSING"); reveal_strlit("QUEUED"); reveal_strlit("IN_PROGRESS");
+        reveal_strlit("WAITING"); reveal_strlit("REQUESTED"); reveal_strlit("PENDING");
+        reveal_strlit("EXPECTED");
+        assert(!input.failed(0) && input.failed(1));
+        assert forall|i:int| 0 <= i < 3 && (#[trigger] input.failed(i))
+            && (forall|j:int| 0 <= j < i ==> !(#[trigger] input.failed(j))) implies i == 1 by {}
+    }
+    let r = input.verdict("pin", |f:WatchFields| -> (s:String)
+        ensures f == WatchFields::Failed("b","ERROR") ==> s@ == "second"@,
+    { "second".to_string() });
+    assert(r matches Ok(WatchVerdict::Reply(l,b)) && l@ == "red"@ && b@ == "second"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn receipt_deadlines_distinguish_the_observed_head_from_row_counts() {
+    use policy::{WatchInput, WatchFields, WatchVerdict};
+    proof {
+        reveal_strlit("pin"); reveal_strlit("new"); reveal_strlit("timeout");
+        reveal_strlit("passed"); reveal_strlit("closed"); reveal_strlit("conflict");
+        reveal_strlit("failed"); reveal_strlit("SUCCESS"); reveal_strlit("MISSING");
+        reveal_strlit("QUEUED"); reveal_strlit("PENDING");
+        assert("pin"@ != "new"@ && "MISSING"@ != "SUCCESS"@);
+        reveal_with_fuel(policy::pending_prefix,4);
+    }
+    let names = ["a","b","c"];
+    let required = ["a".to_string(),"b".to_string(),"c".to_string()];
+    let states = ["MISSING","QUEUED","MISSING"];
+    let mut input = WatchInput { outcome:"timeout", names:&names, states:&states, required:&required,
+        observed:"pin", deadline:true, legacy:false, requested:true, open:true, ready:true, queued:false };
+    let counts = input.verdict("pin", |f:WatchFields| -> (s:String)
+        ensures f == WatchFields::TimedOut(1,2) ==> s@ == "counts"@,
+    { "counts".to_string() });
+    assert(counts matches Ok(WatchVerdict::Reply(l,b)) && l@ == "timeout"@ && b@ == "counts"@);
+    input.observed = "new";
+    input.legacy = true;
+    let expiry = input.verdict("pin", |f:WatchFields| -> (s:String)
+        ensures f == WatchFields::Observed("new") ==> s@ == "changed"@,
+    { "changed".to_string() });
+    assert(expiry matches Ok(WatchVerdict::Reply(l,b)) && l@ == "timeout"@ && b@ == "changed"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn protected_delivery_binds_the_number_pin_and_first_error(fail: bool) {
+    use policy::{WatchVerdict, finish_watch};
+    let number = || -> (r:Result<u64,String>) ensures r == Ok(42u64), { Ok(42) };
+    let send = |s:u8,n:u64,pin:&str| -> (r:(u8,Result<(),String>))
+        ensures s == 3 && n == 42 && pin@ == "head"@ ==> r.0 == 4
+            && if fail { r.1 matches Err(e) && e@ == "exit 23"@ } else { r.1 == Ok(()) },
+    {
+        if fail { (4,Err("exit 23".to_string())) } else { (4,Ok(())) }
+    };
+    let mut step = "required-set";
+    let (s,r) = finish_watch(3u8,&mut step,Ok(WatchVerdict::Merge("head")),number,send);
+    assert(s == 4 && step@ == "auto-merge"@);
+    if fail { assert(r matches Err(e) && e@ == "exit 23"@); }
+    else { assert(r matches Ok((label,body)) && label@ == "green"@ && body@.len() == 0); }
+    step = "snapshot";
+    let (s,r) = finish_watch(3u8,&mut step,Err("first".to_string()),number,send);
+    assert(s == 3 && step@ == "snapshot"@ && (r matches Err(e) && e@ == "first"@));
+    let (s,r) = finish_watch(3u8,&mut step,Ok(WatchVerdict::Reply("red","line".to_string())),number,send);
+    assert(s == 3 && step@ == "snapshot"@ && (r matches Ok((l,b)) && l@ == "red"@ && b@ == "line"@));
+    let invalid = || -> (r:Result<u64,String>) ensures r matches Err(e) && e@ == "bad id"@,
+        { Err("bad id".to_string()) };
+    let (s,r) = finish_watch(3u8,&mut step,Ok(WatchVerdict::Merge("head")),invalid,send);
+    assert(s == 3 && step@ == "auto-merge"@ && (r matches Err(e) && e@ == "bad id"@));
+}
+
+#[cfg(verus_keep_ghost)]
+fn terminal_receipts_do_not_merge_even_when_requested() {
+    use policy::{WatchInput, WatchFields, WatchVerdict};
+    proof {
+        reveal_strlit("passed"); reveal_strlit("closed"); reveal_strlit("conflict");
+        reveal_strlit("pin"); reveal_strlit("live"); reveal_strlit("stale");
+        assert("closed"@ != "passed"@ && "live"@ != "pin"@);
+    }
+    let mut input = WatchInput { outcome:"closed", names:&[], states:&[], required:&[],
+        observed:"pin", deadline:false, legacy:false, requested:true, open:true, ready:true, queued:false };
+    let render = |f:WatchFields| -> (s:String)
+        ensures f == WatchFields::Plain ==> s@.len() == 0,
+            f == WatchFields::Conflict ==> s@ == "conflicting"@,
+            f == WatchFields::Observed("live") ==> s@ == "live"@,
+    {
+        match f {
+            WatchFields::Conflict => "conflicting".to_string(),
+            WatchFields::Observed(head) => head.to_string(),
+            _ => String::new(),
+        }
+    };
+    let closed = input.verdict("pin",render);
+    assert(closed matches Ok(WatchVerdict::Reply(l,b)) && l@ == "closed"@ && b@.len() == 0);
+    input.outcome = "conflict";
+    let conflict = input.verdict("pin",render);
+    assert(conflict matches Ok(WatchVerdict::Reply(l,b)) && l@ == "red"@ && b@ == "conflicting"@);
+    input.observed = "live";
+    input.outcome = "stale";
+    let stale = input.verdict("pin",render);
+    assert(stale matches Ok(WatchVerdict::Reply(l,b)) && l@ == "stale"@ && b@ == "live"@);
+    input.outcome = "passed";
+    let wrong = input.verdict("pin",render);
+    assert(wrong == Err::<WatchVerdict,&str>("head mismatch"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn protected_wait_and_first_failed_context() {
     use policy::{Readback, after_readback, first_failed_check};
     let protected = after_readback(false, true, true, "stale", true, true, "A", "B");
