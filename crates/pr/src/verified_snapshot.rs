@@ -4148,6 +4148,58 @@ pub(crate) fn required_app(apps: &AppBindings, name: &str) -> (out: Option<u64>)
     match found { Some(id) => *id, None => None }
 }
 
+/// Only an actual empty array can supply zero rows. Missing or unreadable
+/// metadata must not turn a partial connection into a unique association.
+pub(crate) fn project_association<'a,T:'a,R,P,U,B,F>(
+    page:&'a T, rows:R, field:P, number:U, flag:B, text:F,
+) -> (out:Association<'a>)
+    where R:FnOnce(&'a T,&'static str) -> Option<&'a [T]>,
+        P:Fn(&'a T,&'static str) -> Option<&'a T> + Copy,
+        U:FnOnce(&'a T) -> Option<u64> + Copy, B:FnOnce(&'a T) -> Option<bool>,
+        F:Fn(&'a T,&'static str) -> Option<&'a str>,
+    requires rows.requires((page,"nodes")),
+        forall|v:&'a T,k:&'static str| field.requires((v,k)),
+        forall|v:&'a T| number.requires((v,)),
+        forall|v:&'a T| flag.requires((v,)),
+        forall|v:&'a T,k:&'static str| text.requires((v,k)),
+    ensures
+        exists|total:Option<Option<u64>>| #[trigger] page_metadata(page,field,number,flag,total,out.more)
+            && out.count == match total { Some(n) => n, None => None },
+        exists|items:Option<&'a [T]>| #[trigger] rows.ensures((page,"nodes"),items)
+            && out.rows == match items {
+                Some(slice) => Some(slice.len()), None => None,
+            }
+            && if items.is_some() && items.unwrap().len() > 0 {
+                let row = &items.unwrap()[0];
+                &&& exists|v:Option<&'a T>| #[trigger] field.ensures((row,"/number"),v)
+                    && match v { Some(raw) => number.ensures((raw,),out.number), None => out.number.is_none() }
+                &&& text.ensures((row,"/repository/nameWithOwner"),out.repo)
+                &&& text.ensures((row,"/headRefOid"),out.head)
+                &&& text.ensures((row,"/baseRefName"),out.base)
+            } else {
+                out.number.is_none() && out.repo.is_none() && out.head.is_none() && out.base.is_none()
+            },
+{
+    let (total,more) = read_page_metadata(page,field,number,flag);
+    let count = match total { Some(n) => n, None => None };
+    let items = rows(page,"nodes");
+    let size = match items { Some(slice) => Some(slice.len()), None => None };
+    if let Some(slice) = items {
+        if !slice.is_empty() {
+            let row = &slice[0];
+            let id = field(row,"/number");
+            return Association {
+                count, more, rows:size,
+                number:match id { Some(raw) => number(raw), None => None },
+                repo:text(row,"/repository/nameWithOwner"),
+                head:text(row,"/headRefOid"),
+                base:text(row,"/baseRefName"),
+            };
+        }
+    }
+    Association { count, more, rows:size, number:None, repo:None, head:None, base:None }
+}
+
 /// Association alone never identifies the triggering run. A fork can
 /// have an empty commit connection even when its source ref identifies the PR.
 pub(crate) fn unique_association(

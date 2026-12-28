@@ -2970,6 +2970,84 @@ fn both_associations_must_identify_one_pr_before_trusting_a_push() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn a_fork_push_allows_only_an_explicitly_empty_commit_connection() {
+    let name = "chrono / collection";
+    let mut raw = required_push_checks(&[(200, name, "SUCCESS")]);
+    raw["data"]["repository"]["pullRequest"]["headRepository"]["nameWithOwner"] =
+        json!("contributor/host");
+    let branch = "/data/repository/pullRequest/headRef/associatedPullRequests";
+    let commit = "/data/repository/object/associatedPullRequests";
+    let empty = json!({"totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]});
+    let check = |page: Value, error: Option<&str>| {
+        let host = Host::new(vec![api(page)]);
+        let (code, result) = host.status();
+        if let Some(reason) = error {
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{result}"
+            );
+            assert_eq!(result["error"], reason, "{result}");
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (0, Some("passed")),
+                "{result}"
+            );
+            assert_eq!(
+                result["checks"],
+                json!([{"name": name, "state": "SUCCESS"}])
+            );
+        }
+        let calls = host.calls();
+        assert_eq!(
+            (calls.len(), result["receipts"].as_array().unwrap().len()),
+            (1, 1)
+        );
+        assert_eq!(calls[0]["stdin"], "");
+        assert!(calls[0]["args"].as_array().unwrap().ends_with(&[
+            json!("-F"),
+            json!("number=42"),
+            json!("-f"),
+            json!(format!("head={HEAD}")),
+        ]));
+    };
+
+    let ambiguous = Some("ambiguous Actions event");
+    let mut text_number = raw.clone();
+    text_number.pointer_mut(commit).unwrap()["nodes"][0]["number"] = json!("42");
+    check(text_number, ambiguous);
+    let mut reversed = raw.clone();
+    *reversed.pointer_mut(branch).unwrap() = empty.clone();
+    check(reversed, ambiguous);
+    *raw.pointer_mut(commit).unwrap() = empty;
+    check(raw.clone(), None);
+    for (path, value) in [
+        ("/nodes", Value::Null),
+        ("/totalCount", json!("0")),
+        ("/pageInfo/hasNextPage", json!("false")),
+    ] {
+        let mut changed = raw.clone();
+        *changed
+            .pointer_mut(commit)
+            .unwrap()
+            .pointer_mut(path)
+            .unwrap() = value;
+        check(changed, ambiguous);
+    }
+    // Changing the page flag's type must not turn an unreadable page into
+    // a complete one. An invalid run is rejected before that ambiguity.
+    let mut unreadable = raw.clone();
+    unreadable.pointer_mut(branch).unwrap()["pageInfo"]["hasNextPage"] = json!("false");
+    check(unreadable.clone(), ambiguous);
+    unreadable.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+        json!(0);
+    check(unreadable, Some("inconsistent Actions identity"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn context_page_drift_precedes_malformed_identity_and_stops_before_more_reads() {
     let (mut first, mut second) = context_pages();
     for value in [&mut first, &mut second] {
