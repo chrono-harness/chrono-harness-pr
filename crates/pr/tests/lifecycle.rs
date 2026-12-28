@@ -9882,6 +9882,90 @@ fn pending_readbacks_share_one_deadline_and_do_not_drop_the_last_check() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn unlisted_workflow_readback(pr: bool) {
+    let mut first = push_run();
+    first["headSha"] = json!(HEAD);
+    first["workflowDatabaseId"] = json!(89);
+    if pr {
+        first["event"] = json!("pull_request");
+        first["headBranch"] = json!("integration/change");
+    }
+    let watch = ["pr-watch", "--pr", "42", "--head-sha", HEAD, "--run", "857"];
+    let standalone = ["run-watch", "--run", "857"];
+    for (workflow, event) in [
+        (89, None),
+        (90, None),
+        (90, Some(if pr { "push" } else { "workflow_run" })),
+    ] {
+        let mut last = first.clone();
+        last["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/1");
+        last["workflowDatabaseId"] = json!(workflow);
+        last["status"] = json!("completed");
+        last["conclusion"] = json!("success");
+        last["jobs"][0]["status"] = json!("completed");
+        last["jobs"][0]["conclusion"] = json!("success");
+        if let Some(event) = event {
+            last["event"] = json!(event);
+        }
+        let mut steps = Vec::new();
+        if pr {
+            steps.push(api(pending()));
+        }
+        steps.extend([
+            run_view(&first),
+            json!({"prefix":["run","watch"]}),
+            run_view(&last),
+        ]);
+        if pr {
+            steps.push(api(snapshot()));
+        }
+        let host = Host::new(steps);
+        let (exit, result) = if pr {
+            host.watch(&watch, b"")
+        } else {
+            host.run(&standalone)
+        };
+        let calls = host.calls();
+        let expected = if pr { 4 } else { 3 };
+        assert_eq!(result["run_id"], 857);
+        assert_eq!(result["expected_head"], HEAD);
+        assert_eq!(result["observed_head"], HEAD);
+        assert!(
+            calls[expected - 1]["args"]
+                .as_array()
+                .unwrap()
+                .ends_with(&[json!("--attempt"), json!("1")])
+        );
+        if workflow == 89 {
+            assert_eq!(exit, 0, "{result}");
+            assert_eq!(result["run"], last);
+            assert_eq!(result["outcome"], "passed");
+            assert_eq!(calls.len(), if pr { 5 } else { 3 });
+        } else {
+            assert_eq!((exit, calls.len()), (2, expected), "{result}");
+            assert_eq!(
+                result["error"],
+                "selected Actions workflow or attempt changed"
+            );
+            assert_eq!(result["run"], first);
+            assert_eq!(result["outcome"], "unknown");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn standalone_readback_cannot_switch_workflows_on_the_same_attempt() {
+    unlisted_workflow_readback(false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn pr_readback_without_a_listed_pin_cannot_switch_workflows() {
+    unlisted_workflow_readback(true);
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn pr_wait_uses_one_run_then_rechecks_the_original_pr() {

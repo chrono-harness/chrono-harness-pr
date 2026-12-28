@@ -209,25 +209,30 @@ pub(crate) struct Publication<'a> {
     pub result: Result<&'static str, &'static str>,
 }
 
+pub(crate) open spec fn publication(
+    pin: Option<(u64,u64)>, run: &Run, head: &str, pr: Option<&str>, out: Publication,
+) -> bool {
+    if pin.is_some() && pin != Some((run.workflow_database_id,run.attempt)) {
+        &&& out.run.is_none() && out.observed.is_none() && out.outcome.is_none()
+        &&& out.result matches Err(e) && e@ == "selected Actions workflow or attempt changed"@
+    } else {
+        &&& out.run == Some(run)
+        &&& if pr.is_none() { out.observed matches Some(h) && h@ == run.head_sha@ } else { out.observed.is_none() }
+        &&& out.outcome == match (pr,out.result) { (None,Ok(label)) => Some(label), _ => None }
+        &&& if pr matches Some(branch) && (run.event@ != "pull_request"@ ||
+                run.head_branch@ != branch@ || run.head_sha@ != head@) {
+            out.result matches Err(e) && e@ == "Actions run does not match the pull request event, branch and head"@
+        } else {
+            exists|status:&str, conclusion:&str, sha:&str|
+                #[trigger] workflow_result(status, conclusion, sha, head, out.result)
+                && status@ == run.status@ && conclusion@ == run.conclusion@ && sha@ == run.head_sha@
+        }
+    }
+}
+
 pub(crate) fn record<'a>(pin: Option<(u64,u64)>, run: &'a Run,
     head: &str, pr: Option<&str>) -> (out: Publication<'a>)
-    ensures
-        if pin.is_some() && pin != Some((run.workflow_database_id,run.attempt)) {
-            &&& out.run.is_none() && out.observed.is_none() && out.outcome.is_none()
-            &&& out.result matches Err(e) && e@ == "selected Actions workflow or attempt changed"@
-        } else {
-            &&& out.run == Some(run)
-            &&& if pr.is_none() { out.observed matches Some(h) && h@ == run.head_sha@ } else { out.observed.is_none() }
-            &&& out.outcome == match (pr,out.result) { (None,Ok(label)) => Some(label), _ => None }
-            &&& if pr matches Some(branch) && (run.event@ != "pull_request"@ ||
-                    run.head_branch@ != branch@ || run.head_sha@ != head@) {
-                out.result matches Err(e) && e@ == "Actions run does not match the pull request event, branch and head"@
-            } else {
-                exists|status:&str, conclusion:&str, sha:&str|
-                    #[trigger] workflow_result(status, conclusion, sha, head, out.result)
-                    && status@ == run.status@ && conclusion@ == run.conclusion@ && sha@ == run.head_sha@
-            }
-        },
+    ensures publication(pin,run,head,pr,out),
 {
     if !matches_attempt(pin, run.workflow_database_id, run.attempt) {
         return Publication { run: None, observed: None, outcome: None,
@@ -248,77 +253,118 @@ pub(crate) fn record<'a>(pin: Option<(u64,u64)>, run: &'a Run,
     }
 }
 
-
-spec fn pinned_head<'a>(expected: Option<&'a str>, observed: &'a str) -> &'a str {
-    match expected { Some(h) => h, None => observed }
+/// Only the admitted observation may change the receipt. Keep the state from
+/// the read (including its diagnostics) when a pin rejects the replacement.
+#[verifier::prophetic]
+pub(crate) open spec fn delivered<S,P>(
+    state:S, pin:Option<(u64,u64)>, run:&Run, head:&str, pr:Option<&str>, publish:P,
+    out:(S,Result<&'static str,&'static str>),
+) -> bool
+    where P: Fn(S, &str, &Run, Option<&str>, Option<&'static str>) -> S,
+{
+    exists|r:Publication| #[trigger] publication(pin,run,head,pr,r)
+        && out.1 == r.result && match r.run {
+            None => out.0 == state,
+            Some(admitted) => publish.ensures((state,head,admitted,r.observed,r.outcome),out.0),
+        }
 }
 
-/// The wait only wakes the reader. On success consume a second observation
-/// of the first attempt, with the same run ID and expected commit.
-#[verifier::prophetic]
-spec fn after_first<'a, S, W, F>(state: S, run: u64, attempt: u64, head: &'a str,
-    initial: Result<&'static str, String>, wait: W, read: F, out: (S, Result<(), String>)) -> bool
-    where W: FnOnce(S, u64) -> (S, Result<(), String>),
-          F: FnOnce(S, u64, Option<u64>, &'a str) -> (S, Result<&'static str, String>),
+fn deliver<S,P>(state:S, pin:Option<(u64,u64)>, run:&Run, head:&str, pr:Option<&str>, publish:P)
+    -> (out:(S,Result<&'static str,&'static str>))
+    where P: Fn(S, &str, &Run, Option<&str>, Option<&'static str>) -> S,
+    requires forall|r:&Run, h:Option<&str>, o:Option<&'static str>| publish.requires((state,head,r,h,o)),
+    ensures delivered(state,pin,run,head,pr,publish,out),
 {
-    match initial {
-        Err(error) => out == (state, Err::<(), String>(error)),
-        Ok(label) => if label@ != "pending"@ { out == (state, Ok::<(), String>(())) }
+    let receipt = record(pin,run,head,pr);
+    let next = match receipt.run {
+        None => state,
+        Some(r) => publish(state,head,r,receipt.observed,receipt.outcome),
+    };
+    (next,receipt.result)
+}
+
+/// Waiting is only a wake-up. Always pin the workflow of the first admitted
+/// run, including when no PR check supplied a workflow before the first read.
+#[verifier::prophetic]
+pub(crate) open spec fn after_first<S,P,W,F>(
+    first:(S,Result<&'static str,&'static str>), initial:&Run, head:&str, pr:Option<&str>,
+    publish:P, wait:W, read:F, out:(S,Result<(),String>),
+) -> bool
+    where P: Fn(S, &str, &Run, Option<&str>, Option<&'static str>) -> S,
+          W: FnOnce(S,u64) -> (S,Result<(),String>),
+          F: FnOnce(S,u64,Option<u64>) -> (S,Result<Run,String>),
+{
+    let id = initial.database_id;
+    let pin = Some((initial.workflow_database_id,initial.attempt));
+    match first.1 {
+        Err(e) => out.0 == first.0 && (out.1 matches Err(error) && error@ == e@),
+        Ok(label) => if label@ != "pending"@ { out == (first.0,Ok::<(),String>(())) }
         else {
-            exists|step: (S, Result<(), String>)| #[trigger] wait.ensures((state, run), step) &&
+            exists|step:(S,Result<(),String>)| #[trigger] wait.ensures((first.0,id),step) &&
                 match step.1 {
-                    Err(error) => out == (step.0, Err::<(), String>(error)),
-                    Ok(()) => exists|last: Result<&'static str, String>|
-                        #[trigger] read.ensures((step.0, run, Some(attempt), head), (out.0, last)) &&
-                        match last {
-                            Err(error) => out.1 == Err::<(), String>(error),
-                            Ok(value) => if value@ == "pending"@ {
-                                out.1 matches Err(e) &&
-                                    e@ == "gh run watch ended before GitHub confirmed completion"@
-                            } else { out.1.is_ok() },
+                    Err(e) => out == (step.0,Err::<(),String>(e)),
+                    Ok(()) => exists|reply:(S,Result<Run,String>)|
+                        #[trigger] read.ensures((step.0,id,Some(initial.attempt)),reply) &&
+                        match reply.1 {
+                            Err(e) => out == (reply.0,Err::<(),String>(e)),
+                            Ok(run) => exists|last:Result<&'static str,&'static str>|
+                                #[trigger] delivered(reply.0,pin,&run,head,pr,publish,(out.0,last))
+                                && match last {
+                                    Err(e) => out.1 matches Err(error) && error@ == e@,
+                                    Ok(value) => if value@ == "pending"@ {
+                                        out.1 matches Err(e) &&
+                                            e@ == "gh run watch ended before GitHub confirmed completion"@
+                                    } else { out.1.is_ok() },
+                                },
                         },
                 }
         },
     }
 }
 
-fn observe_attempt<'a, S, C, W, F>(state: S, run: u64, attempt: u64, observed: &'a str,
-    expected: Option<&'a str>, record: C, wait: W, read: F) -> (out: (S, Result<(), String>))
-    where C: FnOnce(S, &'a str) -> (S, Result<&'static str, String>),
-          W: FnOnce(S, u64) -> (S, Result<(), String>),
-          F: FnOnce(S, u64, Option<u64>, &'a str) -> (S, Result<&'static str, String>),
-    requires forall|h: &'a str| record.requires((state, h)),
-        forall|s: S| wait.requires((s, run)),
-        forall|s: S, h: &'a str| read.requires((s, run, Some(attempt), h)),
-    ensures ({
-        let head = pinned_head(expected, observed);
-        exists|first: (S, Result<&'static str, String>)|
-            #[trigger] record.ensures((state, head), first) &&
-            after_first(first.0, run, attempt, head, first.1, wait, read, out)
-    }),
+pub(crate) fn observe_attempt<S,P,W,F>(
+    state:S, initial:&Run, selected:(Option<&str>,Option<&str>,Option<(u64,u64)>),
+    publish:P, wait:W, read:F,
+) -> (out:(S,Result<(),String>))
+    where P: Fn(S, &str, &Run, Option<&str>, Option<&'static str>) -> S + Copy,
+          W: FnOnce(S,u64) -> (S,Result<(),String>),
+          F: FnOnce(S,u64,Option<u64>) -> (S,Result<Run,String>),
+    requires forall|s:S, h:&str, r:&Run, v:Option<&str>, o:Option<&'static str>|
+                publish.requires((s,h,r,v,o)),
+        forall|s:S| wait.requires((s,initial.database_id)),
+        forall|s:S| read.requires((s,initial.database_id,Some(initial.attempt))),
+    ensures exists|head:&str, first:(S,Result<&'static str,&'static str>)|
+        #[trigger] delivered(state,selected.2,initial,head,selected.1,publish,first)
+        && head@ == (match selected.0 { Some(h) => h@, None => initial.head_sha@ })
+        && after_first(first,initial,head,selected.1,publish,wait,read,out),
 {
-    let head = match expected { Some(h) => h, None => observed };
-    assert(head == pinned_head(expected, observed));
-    let ghost start = state;
-    let (state, result) = record(state, head);
-    assert(record.ensures((start, head), (state, result)));
+    let (expected,pr,pin) = selected;
+    let head = match expected { Some(h) => h, None => initial.head_sha.as_str() };
+    let (state,result) = deliver(state,pin,initial,head,pr,publish);
     let label = match result {
-        Err(e) => return (state, Err(e)),
+        Err(e) => return (state,Err(e.to_owned())),
         Ok(label) => label,
     };
-    if !same_text(label, "pending") { return (state, Ok(())); }
+    if !same_text(label,"pending") { return (state,Ok(())); }
+    let id = initial.database_id;
     let ghost first = state;
-    let (state, wake) = wait(state, run);
-    assert(wait.ensures((first, run), (state, wake)));
-    if let Err(e) = wake { return (state, Err(e)); }
+    let (state,wake) = wait(state,id);
+    assert(wait.ensures((first,id),(state,wake)));
+    if let Err(e) = wake { return (state,Err(e)); }
     let ghost next = state;
-    let (state, last) = read(state, run, Some(attempt), head);
-    assert(read.ensures((next, run, Some(attempt), head), (state, last)));
-    match last {
-        Err(e) => (state, Err(e)),
-        Ok(value) => if same_text(value, "pending") {
-            (state, Err("gh run watch ended before GitHub confirmed completion".to_owned()))
-        } else { (state, Ok(())) },
+    let (state,reply) = read(state,id,Some(initial.attempt));
+    assert(read.ensures((next,id,Some(initial.attempt)),(state,reply)));
+    let last = match reply {
+        Err(e) => return (state,Err(e)),
+        Ok(run) => run,
+    };
+    let original = Some((initial.workflow_database_id,initial.attempt));
+    let (state,result) = deliver(state,original,&last,head,pr,publish);
+    match result {
+        Err(e) => (state,Err(e.to_owned())),
+        Ok(value) => if same_text(value,"pending") {
+            (state,Err("gh run watch ended before GitHub confirmed completion".to_owned()))
+        } else { (state,Ok(())) },
     }
 }
 }
@@ -367,7 +413,7 @@ fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eab0955bae8a4f2ee56154ca7c921122e9bc9a7dc5e2bce0edc76675d2e0c3f9 Supply gh to observe_attempt and serialize only the fields admitted by record on each read.
+// verus-boundary 54c373bb1df99a12f89ae2bf8fc34c4427da78361408a4cc457b86432b15f22f Supply the initial gh read, blocking wait, attempt reader and JSON sink to observe_attempt.
 pub(crate) fn watch(
     client: &mut Client,
     id: u64,
@@ -375,30 +421,20 @@ pub(crate) fn watch(
 ) -> Result<(), String> {
     client.result["run_id"] = json!(id);
     let initial = read(client, id, None)?;
-    let (expected, pr_branch, pin) = binding(target);
-    let publish = |client: &mut Client, run: &Run, head: &str| {
-        let receipt = record(pin, run, head, pr_branch);
-        if let Some(admitted) = receipt.run {
-            client.result["expected_head"] = json!(head);
-            client.result["run"] = json!(admitted);
-        }
-        if let Some(observed) = receipt.observed {
-            client.result["observed_head"] = json!(observed);
-        }
-        if let Some(label) = receipt.outcome {
-            client.result["outcome"] = json!(label);
-        }
-        receipt.result.map_err(str::to_owned)
-    };
     observe_attempt(
         client,
-        id,
-        initial.attempt,
-        &initial.head_sha,
-        expected,
-        |client, head| {
-            let result = publish(client, &initial, head);
-            (client, result)
+        &initial,
+        binding(target),
+        |client, head, run, observed, outcome| {
+            client.result["expected_head"] = json!(head);
+            client.result["run"] = json!(run);
+            if let Some(observed) = observed {
+                client.result["observed_head"] = json!(observed);
+            }
+            if let Some(label) = outcome {
+                client.result["outcome"] = json!(label);
+            }
+            client
         },
         |client, run| {
             let result = client
@@ -422,9 +458,8 @@ pub(crate) fn watch(
                 .map(|_| ());
             (client, result)
         },
-        |client, run, attempt, head| {
-            let result =
-                read(client, run, attempt).and_then(|finished| publish(client, &finished, head));
+        |client, run, attempt| {
+            let result = read(client, run, attempt);
             (client, result)
         },
     )
