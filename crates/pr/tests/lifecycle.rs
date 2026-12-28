@@ -1931,6 +1931,126 @@ fn rejects_incomplete_or_ambiguous_remote_facts() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn check_snapshot_decoding(command: &str) {
+    let check = |raw: Value, reason: Option<&str>| {
+        let mut steps = match command {
+            "pr-open" => vec![resolve(), list(json!([{"number":42}]))],
+            _ => Vec::new(),
+        };
+        steps.push(api(raw));
+        let count = steps.len();
+        let host = Host::new(steps);
+        let (code, result) = match command {
+            "pr-open" => host.run(&open_args()),
+            "pr-watch" => host.watch(&WATCH, b""),
+            _ => host.status(),
+        };
+        if let Some(error) = reason {
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{result}"
+            );
+            assert_eq!(result["error"], error, "{result}");
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            let success = if command == "pr-open" {
+                "existing"
+            } else {
+                "passed"
+            };
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (0, Some(success)),
+                "{result}"
+            );
+            assert_eq!(result["observed_head"], HEAD);
+        }
+        let calls = host.calls();
+        assert_eq!(
+            (calls.len(), result["receipts"].as_array().unwrap().len()),
+            (count, count)
+        );
+        assert!(calls.iter().all(|c| c["stdin"] == ""));
+        assert!(calls[count - 1]["args"].as_array().unwrap().ends_with(&[
+            json!("-F"),
+            json!("number=42"),
+            json!("-f"),
+            json!(format!("head={HEAD}")),
+        ]));
+        if command == "pr-watch" {
+            assert!(host.waits().is_empty());
+        }
+    };
+
+    let rejected = "GitHub returned errors or a different repository";
+    for errors in [Value::Null, json!([]), json!(false)] {
+        let mut raw = snapshot();
+        raw["errors"] = errors.clone();
+        check(raw, errors.is_boolean().then_some(rejected));
+    }
+    let mut raw = snapshot();
+    let repo = &mut raw["data"]["repository"];
+    repo["nameWithOwner"] = json!("example/other");
+    check(raw.clone(), Some(rejected));
+    raw["data"]["repository"]["nameWithOwner"] = json!(false);
+    check(
+        raw.clone(),
+        Some("invalid remote field /data/repository/nameWithOwner"),
+    );
+    raw["errors"] = json!([{}]);
+    check(raw, Some(rejected));
+
+    // Each earlier error must win even when later fields are also malformed.
+    let mut raw = snapshot();
+    for (key, value, reason) in [
+        ("isDraft", json!("false"), "invalid draft state"),
+        (
+            "headRefName",
+            Value::Null,
+            "invalid remote field /headRefName",
+        ),
+        (
+            "autoMergeRequest",
+            json!({"enabledAt":"  "}),
+            "invalid auto-merge request state",
+        ),
+        (
+            "mergeCommit",
+            json!({"oid":HEAD}),
+            "unmerged PR has a merge commit",
+        ),
+        (
+            "url",
+            json!("https://github.com/example/host/pull/43"),
+            "PR URL mismatch (only github.com is supported)",
+        ),
+        ("url", Value::Null, "invalid remote field /url"),
+    ] {
+        raw["data"]["repository"]["pullRequest"][key] = value;
+        check(raw.clone(), Some(reason));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn status_checks_the_envelope_and_snapshot_error_order() {
+    check_snapshot_decoding("pr-status");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn watch_rejects_invalid_snapshots_before_waiting() {
+    check_snapshot_decoding("pr-watch");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn open_rejects_invalid_snapshots_on_reuse() {
+    check_snapshot_decoding("pr-open");
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn context_pages() -> (Value, Value) {
     let path = "/data/repository/object/statusCheckRollup/contexts";
     let mut first = snapshot();

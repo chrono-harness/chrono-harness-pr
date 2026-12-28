@@ -1210,7 +1210,7 @@ impl<'a> Client<'a> {
         })
     }
 
-    // verus-boundary 96ca885df05928e42d6980300263b064075c52689b39dcff8109dac617bb7ec3 Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Supply live covers_checks and the pinned queue operation to queue_on_open.
+    // verus-boundary 44e53e7561e07f694e887701a956938d11ee4af81f5ff5dd95803224044405e8 Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Supply live covers_checks and the pinned queue operation to queue_on_open.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1220,7 +1220,8 @@ impl<'a> Client<'a> {
         let (title, body) = self.open_message(args)?;
         let raw=self.graphql_in(&head_repository, "query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$ref){target{... on Commit{oid}}}}}",vec![("ref",format!("refs/heads/{branch}"))])?;
         snapshot::repository(&raw, &head_repository)?;
-        let observed = snapshot::field(&raw, "/data/repository/ref/target/oid")?;
+        let observed =
+            verified_snapshot::field(&raw, "/data/repository/ref/target/oid", snapshot::text_at)?;
         if !snapshot::sha(observed) {
             return Err("invalid remote branch SHA".into());
         }
@@ -1260,8 +1261,13 @@ impl<'a> Client<'a> {
         let mut only_number = None;
         for item in list.as_array().ok_or("invalid PR list")? {
             if let Some(requested_owner) = owner {
-                let actual_owner = snapshot::field(item, "/headRepositoryOwner/login")?;
-                let actual_branch = snapshot::field(item, "/headRefName")?;
+                let actual_owner = verified_snapshot::field(
+                    item,
+                    "/headRepositoryOwner/login",
+                    snapshot::text_at,
+                )?;
+                let actual_branch =
+                    verified_snapshot::field(item, "/headRefName", snapshot::text_at)?;
                 if !verified_snapshot::matching_head(
                     actual_owner,
                     requested_owner,
@@ -1376,7 +1382,7 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary b0bc20295b79c835e2eba1c50c59d32f7de8b2b138970478e1fa507112e8d8f0 Send the queue_target mutation and supply identity and nonblank enablement to queue_receipt.
+    // verus-boundary 8f25d2996b8cbd473a4e181d8b94f7069af006e593e25f359243a68485d5cb5b Send the queue_target mutation and supply identity and nonblank enablement to queue_receipt.
     fn queue_auto_merge(&mut self, parsed: &snapshot::Snapshot, head: &str) -> Result<(), String> {
         let Some(id) =
             verified_snapshot::queue_target(parsed.auto_merge_enabled, parsed.node_id.as_deref())?
@@ -1402,7 +1408,7 @@ impl<'a> Client<'a> {
         let same_head = pr["headRefOid"].as_str() == Some(head);
         let enabled = same_pr
             && same_head
-            && !snapshot::field(pr, "/autoMergeRequest/enabledAt")?
+            && !verified_snapshot::field(pr, "/autoMergeRequest/enabledAt", snapshot::text_at)?
                 .trim()
                 .is_empty();
         if !verified_snapshot::queue_receipt(same_pr, same_head, enabled) {
@@ -1472,7 +1478,7 @@ impl<'a> Client<'a> {
         Ok((names.into_iter().collect(), apps))
     }
 
-    // verus-boundary 054a62da8f3f6a2008d3986727bdc77dc75ecfeff911823855cbdc9387565da3 Project live requirements, observed rows and merge flags. Render verified fields and issue the pinned merge via finish_watch.
+    // verus-boundary 6fca2b5ab59b47b08f1afd1f83b0beeffa18b0df1b2df4b81d9c0ce854ffd524 Project live requirements, observed rows and merge flags. Render verified fields and issue the pinned merge via finish_watch.
     fn protected_watch(&mut self, args: &Args) -> CliOutput {
         let required = self.protected_checks();
         let (_, mut step, observation) = verified_snapshot::protected_observation(
@@ -1511,11 +1517,11 @@ impl<'a> Client<'a> {
                 .ok_or("missing check observations")?;
             let observed_names = rows
                 .iter()
-                .map(|row| snapshot::field(row, "/name"))
+                .map(|row| verified_snapshot::field(row, "/name", snapshot::text_at))
                 .collect::<Result<Vec<_>, _>>()?;
             let states = rows
                 .iter()
-                .map(|row| snapshot::field(row, "/state"))
+                .map(|row| verified_snapshot::field(row, "/state", snapshot::text_at))
                 .collect::<Result<Vec<_>, _>>()?;
             let head = self.result["observed_head"]
                 .as_str()
@@ -1573,7 +1579,7 @@ impl<'a> Client<'a> {
         }
     }
 
-    // verus-boundary 10352b864cdf9ed6f969819b6a7d3548f126ed7da8f9328faec7d1866d42e84d Decode worktree settings, URL observations and receipts for sync_remote, sync_program, sync_command, git_output and sync_report.
+    // verus-boundary 9613d4b1606706d15edde7a7751c1b119a35ec4817a7bb3b85aa9c736d823aa9 Decode worktree settings, URL observations and receipts for sync_remote, sync_program, sync_command, git_output and sync_report.
     fn sync_default_branch(&mut self) -> Result<Option<Value>, String> {
         let path = self.root.join(".chrono-harness/worktree.json");
         if !path.try_exists().map_err(|e| e.to_string())? {
@@ -1589,7 +1595,7 @@ impl<'a> Client<'a> {
         else {
             return Ok(None);
         };
-        let git = snapshot::field(&config, "/git/program")?;
+        let git = verified_snapshot::field(&config, "/git/program", snapshot::text_at)?;
         let timeout = self.config.api_timeout_seconds;
         let urls = git_query(&self.root, git, timeout, GitQuery::Remote(remote))?;
         let mut lines = urls.lines();
@@ -1649,7 +1655,7 @@ impl<'a> Client<'a> {
         )
     }
 
-    // verus-boundary edcf657a382353e9a4fbe38a62c5ab101d556be51519d19be343cf35921a239a Decode REST fields for merge_head, merge_result and merge_action and report local sync separately.
+    // verus-boundary 719175fddf780748cd8285130fdf822ee1b63271eb94f6b9063609c2d3a248c6 Decode REST fields for merge_head, merge_result and merge_action and report local sync separately.
     fn read_merge(&mut self, number: u64, expected: Option<&str>) -> Result<bool, String> {
         let repository = self.config.repository.clone();
         let endpoint = format!("repos/{repository}/pulls/{number}");
@@ -1661,8 +1667,8 @@ impl<'a> Client<'a> {
             pr["base"]["repo"]["full_name"].as_str(),
             pr["head"]["sha"].as_str(),
         )?;
-        let base = snapshot::field(&pr, "/base/ref")?;
-        let state = snapshot::field(&pr, "/state")?;
+        let base = verified_snapshot::field(&pr, "/base/ref", snapshot::text_at)?;
+        let state = verified_snapshot::field(&pr, "/state", snapshot::text_at)?;
         let (reported, commit) = verified_snapshot::merge_result(
             state,
             pr["merged"].as_bool(),

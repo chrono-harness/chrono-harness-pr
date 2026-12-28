@@ -3580,6 +3580,100 @@ fn a_fork_can_omit_only_the_commit_association() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_required_string_uses_its_own_pointer(path: &'static str, value: Option<&'static str>) {
+    let read = |r: &u8, k: &'static str| -> (v: Option<&'static str>)
+        requires *r == 7, k == path,
+        ensures v == value,
+    { value };
+    let out = policy::field(&7u8, path, read);
+    match value {
+        Some(text) => assert(out == Ok::<_, String>(text)),
+        None => assert(out matches Err(e) && e@ == "invalid remote field "@ + path@),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn graphql_failures_never_consult_an_untrusted_repository() {
+    let forbidden = |r: &u8, k: &'static str| -> Option<&'static str>
+        requires *r == 9,
+    { None };
+    let not_object = policy::repository_response(&7u8, "a/r", false, None, forbidden);
+    let malformed = policy::repository_response(&7u8, "a/r", true, Some((false, None)), forbidden);
+    let partial = policy::repository_response(&7u8, "a/r", true, Some((false, Some(&[1u8]))), forbidden);
+    assert(not_object matches Err(e) && e@ == "GitHub returned errors or a different repository"@);
+    assert(malformed matches Err(e) && e@ == "GitHub returned errors or a different repository"@);
+    assert(partial matches Err(e) && e@ == "GitHub returned errors or a different repository"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn the_repository_name_is_required_only_on_a_clean_envelope() {
+    proof { reveal_strlit("a/r"); reveal_strlit("b/r"); }
+    let read = |r: &u8, k: &'static str| -> (v: Option<&'static str>)
+        requires *r == 7, k == "/data/repository/nameWithOwner",
+        ensures v == Some("a/r"),
+    { Some("a/r") };
+    let absent = policy::repository_response(&7u8, "a/r", true, None, read);
+    let null = policy::repository_response(&7u8, "a/r", true, Some((true, None)), read);
+    let empty = policy::repository_response(&7u8, "a/r", true, Some((false, Some(&[]))), read);
+    assert(absent.is_ok() && null.is_ok() && empty.is_ok());
+    let wrong = policy::repository_response(&7u8, "b/r", true, None, read);
+    assert(wrong matches Err(e) && e@ == "GitHub returned errors or a different repository"@);
+    let no_name = policy::repository_response(&7u8, "a/r", true, None,
+        |_: &u8, _: &'static str| -> (v: Option<&'static str>) ensures v.is_none(), { None });
+    assert(no_name matches Err(e) && e@ == "invalid remote field "@ + "/data/repository/nameWithOwner"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_bad_url_precedes_merge_queue_branch_and_draft_errors() {
+    use policy::{check_details, PrDetails, CheckedDetails};
+    proof { reveal_strlit("OPEN"); reveal_strlit("MERGED"); reveal_strlit("ok"); reveal_strlit("bad"); }
+    let broken = |url: Option<&'static str>, merged: bool, queued: bool| -> (v: PrDetails<'static>)
+        ensures v.url == url, v.merge_null == !merged, v.queue_null == !queued,
+            v.merge_oid.is_none(), v.enabled_at.is_none(), v.branch.is_none(), v.draft.is_none(),
+    {
+        PrDetails { url, merge_null: !merged, merge_oid: None, queue_null: !queued,
+            enabled_at: None, branch: None, draft: None }
+    };
+    let missing = check_details(broken(None, true, true), "ok", "OPEN");
+    assert(missing == Err::<CheckedDetails, _>("invalid remote field /url"));
+    let wrong = check_details(broken(Some("bad"), true, true), "ok", "OPEN");
+    assert(wrong == Err::<CheckedDetails, _>("PR URL mismatch (only github.com is supported)"));
+    let merge = check_details(broken(Some("ok"), true, true), "ok", "OPEN");
+    assert(merge == Err::<CheckedDetails, _>("unmerged PR has a merge commit"));
+    let queue = check_details(broken(Some("ok"), false, true), "ok", "OPEN");
+    assert(queue == Err::<CheckedDetails, _>("invalid auto-merge request state"));
+    let both = check_details(broken(Some("ok"), false, false), "ok", "OPEN");
+    assert(both == Err::<CheckedDetails, _>("invalid remote field /headRefName"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn checked_details_keep_the_supplied_branch_and_draft(branch: &str, draft: Option<bool>) {
+    proof { reveal_strlit("OPEN"); reveal_strlit("MERGED"); reveal_strlit("now"); }
+    let input = policy::PrDetails {
+        url: Some("url"), merge_null: true, merge_oid: None,
+        queue_null: false, enabled_at: Some("now"), branch: Some(branch), draft,
+    };
+    let observed = policy::check_details(input, "url", "OPEN");
+    match draft {
+        None => assert(observed == Err::<policy::CheckedDetails, _>("invalid draft state")),
+        Some(flag) => assert(observed matches Ok(x) && x.url == "url" && x.branch == branch
+            && x.draft == flag && x.auto_merge_enabled && x.merge_commit.is_none()),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_merged_snapshot_keeps_its_commit(oid: &str)
+    requires policy::sha_format(oid.spec_bytes()),
+{
+    let input = policy::PrDetails {
+        url: Some("url"), merge_null: false, merge_oid: Some(oid), queue_null: true,
+        enabled_at: None, branch: Some("source"), draft: Some(false),
+    };
+    let observed = policy::check_details(input, "url", "MERGED");
+    assert(observed matches Ok(x) && x.merge_commit == Some(oid) && !x.auto_merge_enabled);
+}
+
+#[cfg(verus_keep_ghost)]
 fn context_fields_bind_the_pr_branch_and_commit_separately<'a>(
     id:Option<u64>, oid:Option<&'a str>, recorded:Option<&'a str>, base:Option<&'a str>,
 ) {
