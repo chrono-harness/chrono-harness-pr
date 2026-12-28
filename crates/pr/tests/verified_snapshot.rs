@@ -6828,6 +6828,94 @@ fn only_the_standalone_run_replaces_the_top_level_outcome(
 }
 
 #[cfg(verus_keep_ghost)]
+fn an_unlisted_readback_keeps_the_original_workflow(
+    initial:&policy::client::run_watch::Run, last:policy::client::run_watch::Run, pr:bool,
+)
+    requires initial.database_id == 857, initial.workflow_database_id == 89, initial.attempt == 7,
+        initial.status@ == "queued"@, initial.conclusion@ == ""@, initial.head_sha@ == "sha"@,
+        initial.event@ == "pull_request"@, initial.head_branch@ == "topic"@,
+        last.database_id == 857, last.attempt == 7, last.workflow_database_id == 90,
+{
+    use policy::client::run_watch::{Run,observe_attempt};
+    let publish = |s:u8,h:&str,r:&Run,v:Option<&str>,o:Option<&'static str>| -> (n:u8)
+        ensures s == 0 && h@ == "sha"@ && r == initial &&
+            (if pr { v.is_none() && o.is_none() } else {
+                (v matches Some(t) && t@ == "sha"@) && (o matches Some(t) && t@ == "pending"@)
+            }) ==> n == 1,
+    { 1 };
+    let wait = |s:u8,id:u64| -> (r:(u8,Result<(),String>))
+        ensures s == 1 && id == 857 ==> r.0 == 2 && r.1.is_ok(),
+    { (2,Ok(())) };
+    let read = |s:u8,id:u64,n:Option<u64>| -> (r:(u8,Result<Run,String>))
+        ensures s == 2 && id == 857 && n == Some(7u64) ==> r.0 == 3 && r.1 == Ok::<Run,String>(last),
+    { (3,Ok(last)) };
+    let target = if pr { (Some("sha"),Some("topic"),None) } else { (None,None,None) };
+    let (s,r) = observe_attempt(0u8,initial,target,publish,wait,read);
+    proof { reveal_strlit("queued"); reveal_strlit("completed"); }
+    assert(s == 3);
+    assert(r matches Err(e) && e@ == "selected Actions workflow or attempt changed"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn first_pin_and_wait_errors_stop_before_readback(
+    initial:&policy::client::run_watch::Run, different:bool,
+)
+    requires initial.workflow_database_id == 89, initial.attempt == 7,
+        initial.status@ == "queued"@, initial.conclusion@ == ""@, initial.head_sha@ == "sha"@,
+        initial.event@ == "pull_request"@, initial.head_branch@ == "topic"@,
+{
+    use policy::client::run_watch::{Run,observe_attempt};
+    let publish = |_:u8,_:&str,_:&Run,_:Option<&str>,_:Option<&'static str>| -> (n:u8)
+        ensures n == 1,
+    { 1 };
+    let wait = |s:u8,_:u64| -> (r:(u8,Result<(),String>))
+        ensures s == 1 ==> r.0 == 2 && (r.1 matches Err(e) && e@ == "wake failed"@),
+    { (2,Err("wake failed".to_owned())) };
+    let read = |_:u8,_:u64,_:Option<u64>| -> (r:(u8,Result<Run,String>))
+        ensures r.0 == 3,
+    { (3,Err("unexpected read".to_owned())) };
+    let pin = if different { Some((90,7)) } else { Some((89,7)) };
+    let (s,r) = observe_attempt(0u8,initial,(Some("sha"),Some("topic"),pin),publish,wait,read);
+    proof { reveal_strlit("queued"); reveal_strlit("completed"); }
+    if different {
+        assert(s == 0 && (r matches Err(e) && e@ == "selected Actions workflow or attempt changed"@));
+    } else {
+        assert(s == 2 && (r matches Err(e) && e@ == "wake failed"@));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn matching_readback_publishes_terminal_jobs_only_after_the_wake(
+    first:&policy::client::run_watch::Run, last:policy::client::run_watch::Run,
+)
+    requires first.status@ == "in_progress"@, first.conclusion@ == ""@,
+        first.workflow_database_id == 89, first.attempt == 7, first.database_id == 857,
+        last.workflow_database_id == 89, last.attempt == 7, last.database_id == 857,
+        last.status@ == "completed"@, last.conclusion@ == "failure"@, last.head_sha == first.head_sha,
+{
+    use policy::client::run_watch::{Run,observe_attempt};
+    let jobs: Ghost<Seq<policy::client::run_watch::Job>> = Ghost(last.jobs@);
+    let publish = |s:u8,h:&str,r:&Run,v:Option<&str>,o:Option<&'static str>| -> (n:u8)
+        ensures s == 0 ==> n == 1,
+            s == 3 && r.jobs@ == jobs@ && r.conclusion@ == "failure"@ && h@ == first.head_sha@
+                && (v matches Some(x) && x@ == first.head_sha@)
+                && (o matches Some(x) && x@ == "failed"@) ==> n == 4,
+    { if s == 0 { 1 } else { 4 } };
+    let wait = |s:u8,id:u64| -> (r:(u8,Result<(),String>))
+        ensures s == 1 && id == 857 ==> r.0 == 2 && r.1.is_ok(),
+    { (2,Ok(())) };
+    let read = |s:u8,id:u64,n:Option<u64>| -> (r:(u8,Result<Run,String>))
+        ensures s == 2 && id == 857 && n == Some(7u64) ==> r.0 == 3 && r.1 == Ok::<Run,String>(last),
+    { (3,Ok(last)) };
+    let (s,r) = observe_attempt(0u8,first,(None,None,None),publish,wait,read);
+    proof {
+        reveal_strlit("in_progress"); reveal_strlit("completed"); reveal_strlit("pending");
+        reveal_strlit("success"); reveal_strlit("failure"); reveal_strlit("failed");
+    }
+    assert(s == 4 && r.is_ok());
+}
+
+#[cfg(verus_keep_ghost)]
 fn run_ids_disallow_a_sign_even_when_rust_decodes_the_value() {
     use policy::client::run_watch::run_number;
     let plus = run_number(&[b'+', b'7'], Some(7));
