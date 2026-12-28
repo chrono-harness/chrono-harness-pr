@@ -6745,6 +6745,89 @@ fn protected_receipts_distinguish_drift_from_expiry() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn checked_run_keeps_the_trigger_attempt_and_every_complete_job(
+    raw: policy::client::run_watch::Run, id: u64, url: &str, n: u64,
+)
+    requires raw.attempt == n, raw.database_id == id, raw.url@ == url@,
+{
+    use policy::client::run_watch::checked_jobs;
+    let result = checked_jobs(id,Some(n),url,true,raw);
+    if let Ok(run) = result {
+        assert(run.attempt == n && run.database_id == id && run.workflow_database_id != 0);
+        assert(run.event == raw.event && run.head_sha == raw.head_sha && run.head_branch == raw.head_branch);
+        assert(run.jobs.len() == raw.jobs.len());
+        proof {
+            raw.jobs@.to_multiset_ensures();
+            run.jobs@.to_multiset_ensures();
+            assert forall|i:int| 0 <= i < raw.jobs.len() implies
+                run.jobs@.to_multiset().count(#[trigger] raw.jobs@[i]) ==
+                    raw.jobs@.to_multiset().count(raw.jobs@[i]) > 0 by {
+                assert(raw.jobs@.contains(raw.jobs@[i]));
+            }
+        }
+        assert forall|i:int| 0 < i < run.jobs.len() implies
+            run.jobs@[i-1].id() < (#[trigger] run.jobs@[i]).id() by {
+            assert(policy::client::run_watch::ordered_at(run.jobs@,i));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_different_attempt_precedes_any_job_error(
+    raw: policy::client::run_watch::Run, id: u64, url: &str,
+)
+    requires raw.attempt == 8,
+{
+    let result = policy::client::run_watch::checked_jobs(id,Some(7),url,true,raw);
+    assert(result matches Err(e) && e@ == "GitHub returned a different or invalid workflow run"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn both_watch_modes_bind_the_selected_snapshot<'a>(head: &'a str, pr: &'a policy::PrSnapshot<u8>) {
+    use policy::client::run_watch::{Target, binding};
+    let one = binding(Target::PullRequest(head,pr));
+    let two = binding(Target::<u8>::Standalone(Some(head)));
+    let three = binding(Target::<u8>::Standalone(None));
+    assert(one.0 == Some(head) && one.1.unwrap()@ == pr.branch@ && one.2 == pr.run_pin);
+    assert(two == (Some(head),None::<&str>,None::<(u64,u64)>));
+    assert(three == (None::<&str>,None::<&str>,None::<(u64,u64)>));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_rejected_pin_has_no_receipt_and_precedes_an_unrelated_event(
+    run: &policy::client::run_watch::Run, head: &str, branch: &str,
+)
+    requires run.workflow_database_id == 9, run.attempt == 3, run.event@ == "push"@,
+{
+    use policy::client::run_watch::record;
+    let bad = record(Some((8,3)),run,head,Some(branch));
+    assert(bad.run.is_none() && bad.observed.is_none() && bad.outcome.is_none());
+    assert(bad.result matches Err(e) && e@ == "selected Actions workflow or attempt changed"@);
+    let attempt = record(Some((9,2)),run,head,None);
+    assert(attempt.run.is_none() && attempt.result.is_err());
+    let trigger = record(Some((9,3)),run,head,Some(branch));
+    proof { reveal_strlit("pull_request"); reveal_strlit("push"); }
+    assert(trigger.run == Some(run) && trigger.observed.is_none() && trigger.outcome.is_none());
+    assert(trigger.result matches Err(e) && e@ == "Actions run does not match the pull request event, branch and head"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_the_standalone_run_replaces_the_top_level_outcome(
+    run: &policy::client::run_watch::Run, head: &str, branch: &str,
+)
+    requires run.event@ == "pull_request"@, run.head_branch@ == branch@, run.head_sha@ == head@,
+        run.status@ == "completed"@, run.conclusion@ == "failure"@,
+{
+    use policy::client::run_watch::record;
+    let own = record(None,run,head,None);
+    let pr = record(None,run,head,Some(branch));
+    proof { reveal_strlit("failure"); reveal_strlit("success"); }
+    assert(own.run == Some(run) && own.observed.unwrap()@ == head@ && own.outcome.unwrap()@ == "failed"@);
+    assert(pr.run == Some(run) && pr.observed.is_none() && pr.outcome.is_none());
+    assert(pr.result matches Ok(s) && s@ == "failed"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn run_ids_disallow_a_sign_even_when_rust_decodes_the_value() {
     use policy::client::run_watch::run_number;
     let plus = run_number(&[b'+', b'7'], Some(7));

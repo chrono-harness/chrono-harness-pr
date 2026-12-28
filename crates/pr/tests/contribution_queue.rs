@@ -152,6 +152,70 @@ fn blocked_review_preserves_reasons_and_never_becomes_a_candidate() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn refresh_distinguishes_the_two_repositories_on_the_same_pull<'a>(author:String) {
+    use policy::client::contribution_queue::pr_identity;
+    proof { reveal_strlit("/head/repo/id"); reveal_strlit("/base/repo/id"); reveal_strlit("/number"); }
+    let field = |pr:&'a u64, k:&'static str| -> (r:&'a u64)
+        ensures *r == if *pr != 7 { 0u64 } else if k@ == "/head/repo/id"@ { 2u64 }
+            else if k@ == "/base/repo/id"@ { 1u64 } else if k@ == "/number"@ { 7u64 } else { 0u64 },
+    {
+        if *pr != 7 { &0u64 } else if policy::same_text(k,"/head/repo/id") { &2u64 }
+        else if policy::same_text(k,"/base/repo/id") { &1u64 }
+        else if policy::same_text(k,"/number") { pr } else { &0u64 }
+    };
+    let number = |v:&'a u64| -> (r:Option<u64>) ensures r == Some(*v), { Some(*v) };
+    let (fork,row) = pr_identity(&7u64,author,field,number);
+    assert(fork == Some(2u64) && *row.base_repo == 1 && *row.number == 7 && row.author == author);
+}
+
+#[cfg(verus_keep_ghost)]
+fn fresh_buckets_keep_the_prior_rows_and_explain_only_the_rejected_one() {
+    use policy::client::contribution_queue::{QueueRow, place_refreshed};
+    let mut ready = Vec::new();
+    let mut waiting = Vec::new();
+    let explain = |v:u64,p:bool,c:bool,s:bool| -> (code:u64)
+        ensures code == if v == 7 && !p && !c && s { 17u64 }
+            else if v == 8 && p && !c && s { 28u64 }
+            else if v == 9 && !p && c && !s { 39u64 } else { 0u64 },
+    {
+        if v == 7 && !p && !c && s { 17 } else if v == 8 && p && !c && s { 28 }
+        else if v == 9 && !p && c && !s { 39 } else { 0 }
+    };
+    place_refreshed(true, true, Some(2), Some(2), true, 0,
+        QueueRow {number:5, fields:6u64}, &mut ready, &mut waiting, explain);
+    place_refreshed(true, true, Some(2), Some(3), true, 0,
+        QueueRow {number:7, fields:7u64}, &mut ready, &mut waiting, explain);
+    place_refreshed(false, false, Some(2), Some(2), true, 1,
+        QueueRow {number:19, fields:8u64}, &mut ready, &mut waiting, explain);
+    place_refreshed(true, false, Some(2), Some(2), true, 0,
+        QueueRow {number:20, fields:9u64}, &mut ready, &mut waiting, explain);
+    assert(ready.len() == 1 && ready@[0].number == 5 && ready@[0].fields == 6);
+    assert(waiting.len() == 3 && waiting@[0].number == 7 && waiting@[0].fields == 17);
+    assert(waiting@[1].number == 19 && waiting@[1].fields == 28);
+    assert(waiting@[2].number == 20 && waiting@[2].fields == 39);
+}
+
+#[cfg(verus_keep_ghost)]
+fn queue_receipts_keep_the_number_with_its_payload() {
+    use policy::client::contribution_queue::{QueueRow, ordered_rows};
+    let mut rows = Vec::new();
+    rows.push(QueueRow {number:20, fields:4u64});
+    rows.push(QueueRow {number:7, fields:9u64});
+    let sorted = ordered_rows(rows);
+    assert(sorted.len() == 2 && sorted@[0].number <= sorted@[1].number);
+    proof {
+        let x = QueueRow {number:20u64, fields:4u64};
+        let y = QueueRow {number:7u64, fields:9u64};
+        rows@.to_multiset_ensures(); sorted@.to_multiset_ensures();
+        assert(rows@[0] == x && rows@[1] == y);
+        assert(rows@.contains(x) && rows@.contains(y));
+        assert(sorted@.to_multiset().count(x)>0 && sorted@.to_multiset().count(y)>0);
+        assert(sorted@.contains(x) && sorted@.contains(y));
+        assert(sorted@[0] == y && sorted@[1] == x);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn inline_values_and_failed_receipts_are_bound_to_the_current_request() {
     use policy::client::contribution_queue::{queue_argument, queue_option, queue_receipt, scan_target};
     let inline = queue_argument(Some("--repo"), Some(""), || -> Option<&str> { Some("--pr") });
@@ -415,6 +479,104 @@ fn queue_never_consumes_valid_json_from_a_failed_command() {
         assert_eq!(result["prs"], json!({"ready":[],"waiting":[]}));
         assert_eq!(result["issues"]["triage"], json!([]));
     }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn a_different_positive_fork_id_alone_revokes_readiness() {
+    let (exit, report, calls) = run(
+        |path, seen, pr| {
+            if path.ends_with("/pulls/7") && seen == 1 {
+                assert_eq!(pr["head"]["repo"]["id"], 2);
+                pr["head"]["repo"]["id"] = json!(3);
+            }
+        },
+        true,
+    );
+    assert_eq!(exit, 0, "{report}");
+    assert_eq!(report["snapshot"]["focused_pr"], 7);
+    assert_eq!(report["snapshot"]["issues_scanned"], false);
+    assert!(!calls.iter().any(|path| path.ends_with("/issues")));
+    assert_eq!(report["prs"]["ready"], json!([]));
+    let waiting = report["prs"]["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0]["number"], 7);
+    assert_eq!(waiting[0]["reasons"], json!([{"code":"snapshot_changed"}]));
+    assert!(waiting[0]["validated_at"].is_string());
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn queue_sorts_whole_rows_in_each_bucket_and_reuses_branch_policy() {
+    let mut data = fixture();
+    let list = format!("{ROOT}/pulls");
+    let detail = format!("{list}/7");
+    let mut pulls = vec![];
+    for (id, title) in [(20, "x"), (17, "y"), (7, "seven"), (12, "twelve")] {
+        let mut pr = data[&detail].clone();
+        pr["number"] = json!(id);
+        pr["title"] = json!(title);
+        pr["draft"] = json!(id == 17);
+        pr["mergeable"] = json!(id != 12);
+        data[format!("{list}/{id}")] = pr.clone();
+        pulls.push(pr);
+    }
+    data[&list] = json!(pulls);
+    let issues = format!("{ROOT}/issues");
+    data[&issues].as_array_mut().unwrap().insert(
+        0,
+        json!({"number":19,"title":"z","state":"open","user":{"login":"other"}}),
+    );
+    let owner = [
+        "/user",
+        "/user/memberships/orgs/the-omega-institute",
+        "/orgs/the-omega-institute/members",
+    ];
+    let policy = format!("{ROOT}/branches/dev/protection");
+    let rules = format!("{ROOT}/rules/branches/dev");
+    let runs = format!("{ROOT}/commits/{}/check-runs", "a".repeat(40));
+    let status = format!("{ROOT}/commits/{}/status", "a".repeat(40));
+    let twenty = format!("{list}/20");
+    let seventeen = format!("{list}/17");
+    let twelve = format!("{list}/12");
+    let mut paths = owner.to_vec();
+    paths.extend([
+        ROOT, &list, &twenty, &policy, &rules, &runs, &status, &runs, &seventeen, &detail, &runs,
+        &status, &runs, &twelve, &issues, &policy, &rules, &runs, &status, &runs, &twenty, &runs,
+        &status, &runs, &detail,
+    ]);
+    paths.extend(owner);
+    let steps = paths
+        .iter()
+        .map(|path| json!({"prefix":["api","--hostname"],"stdout":data[*path].to_string()}))
+        .collect();
+    let (exit, report, _) = replay(&paths, steps, false);
+    assert_eq!(exit, 0, "{report}");
+    let rows = |bucket: &Value| {
+        bucket
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!([row["number"], row["title"], row["reasons"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        json!(rows(&report["prs"]["ready"])),
+        json!([[7, "seven", []], [20, "x", []]])
+    );
+    assert_eq!(
+        json!(rows(&report["prs"]["waiting"])),
+        json!([
+            [12,"twelve",[{"code":"conflict"}]],[17,"y",[{"code":"draft"}]]
+        ])
+    );
+    assert_eq!(
+        json!(rows(&report["issues"]["triage"])),
+        json!([
+            [11,"A question",[{"code":"needs_triage"}]],[19,"z",[{"code":"needs_triage"}]]
+        ])
+    );
+    assert_eq!(report["excluded_owners"], json!({"prs":0,"issues":1}));
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]

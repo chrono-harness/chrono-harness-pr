@@ -4891,6 +4891,46 @@ mod pr_event {
     }
 
     #[test]
+    fn a_foreign_workflow_cannot_replace_the_first_run_or_mask_the_pin_error() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let mut selected = run(42, 857);
+        selected["workflow_id"] = json!(8);
+        selected["run_attempt"] = json!(3);
+        selected["status"] = json!("in_progress");
+        selected["conclusion"] = Value::Null;
+        let mut first = push_run();
+        first["workflowDatabaseId"] = json!(8);
+        first["event"] = json!("pull_request");
+        first["headBranch"] = json!("integration/change");
+        first["headSha"] = json!(HEAD);
+        first["attempt"] = json!(3);
+        let mut last = first.clone();
+        last["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/3");
+        last["status"] = json!("completed");
+        last["conclusion"] = json!("success");
+        last["workflowDatabaseId"] = json!(9);
+        last["event"] = json!("push");
+        let host = Host::new(vec![
+            api(observation(true)),
+            runs(vec![selected, run(43, 500)]),
+            run_view(&first),
+            json!({"prefix":["run","watch"]}),
+            run_view(&last),
+        ]);
+        let (exit, report) = host.watch(&args, b"");
+        assert_eq!(exit, 2, "{report}");
+        assert_eq!(
+            report["error"],
+            "selected Actions workflow or attempt changed"
+        );
+        assert_eq!(report["run"], first);
+        assert_eq!(report["observed_head"], HEAD);
+        assert_eq!(report["outcome"], "unknown");
+        assert_eq!(host.calls().len(), 5);
+        assert!(host.waits().is_empty());
+    }
+
+    #[test]
     fn a_third_attempt_must_match_before_wait_and_at_readback() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         let mut selected = run(42, 857);
@@ -10187,6 +10227,65 @@ fn run_checks_terminal_outcomes_and_commit() {
         invalid[key] = wrong;
         let host = Host::new(vec![run_view(&invalid)]);
         assert_eq!(host.run(&["run-watch", "--run", "857"]).0, 2);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn run_receipt_keeps_each_job_and_its_steps_on_both_reads() {
+    let mut first = push_run();
+    first["attempt"] = json!(7);
+    let mut last = first.clone();
+    last["url"] = json!("https://github.com/example/host/actions/runs/857/attempts/7");
+    last["status"] = json!("completed");
+    last["conclusion"] = json!("failure");
+    let build = json!({"databaseId":912,"name":"build","status":"completed","conclusion":"success",
+        "steps":[{"number":1,"name":"compile","status":"completed","conclusion":"success"}]});
+    let test = json!({"databaseId":41,"name":"test","status":"completed","conclusion":"failure",
+        "steps":[{"number":2,"name":"assert","status":"completed","conclusion":"failure"}]});
+    let mut pending_job = test.clone();
+    pending_job["status"] = json!("queued");
+    pending_job["conclusion"] = json!("");
+    pending_job["steps"] = json!([]);
+    first["jobs"] = json!([build, pending_job]);
+    last["jobs"] = json!([build, test]);
+    for interrupted in [false, true] {
+        let mut steps = vec![
+            run_view(&first),
+            json!({"prefix":["run","watch"],"exit":if interrupted {1} else {0}}),
+        ];
+        if !interrupted {
+            steps.push(run_view(&last));
+        }
+        let host = Host::new(steps);
+        let (exit, report) = host.run(&["run-watch", "--run", "857"]);
+        let mut expected = if interrupted {
+            first.clone()
+        } else {
+            last.clone()
+        };
+        expected["jobs"] = if interrupted {
+            json!([pending_job, build])
+        } else {
+            json!([test, build])
+        };
+        assert_eq!(report["run"], expected);
+        assert_eq!(report["observed_head"], first["headSha"]);
+        assert_eq!(report["expected_head"], first["headSha"]);
+        let calls = host.calls();
+        if interrupted {
+            assert_eq!((exit, calls.len()), (2, 2));
+            assert_eq!(report["outcome"], "unknown");
+        } else {
+            assert_eq!((exit, calls.len()), (1, 3));
+            assert_eq!(report["outcome"], "failed");
+            assert!(
+                calls[2]["args"]
+                    .as_array()
+                    .unwrap()
+                    .ends_with(&[json!("--attempt"), json!("7")])
+            );
+        }
     }
 }
 
