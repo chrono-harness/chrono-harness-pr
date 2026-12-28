@@ -3580,6 +3580,82 @@ fn a_fork_can_omit_only_the_commit_association() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn context_fields_bind_the_pr_branch_and_commit_separately<'a>(
+    id:Option<u64>, oid:Option<&'a str>, recorded:Option<&'a str>, base:Option<&'a str>,
+) {
+    proof {
+        reveal_strlit("data"); reveal_strlit("repository"); reveal_strlit("pullRequest");
+        reveal_strlit("object"); reveal_strlit("headRef"); reveal_strlit("number");
+        reveal_strlit("createdAt"); reveal_strlit("potentialMergeCommit");
+        reveal_strlit("associatedPullRequests"); reveal_strlit("/oid");
+        reveal_strlit("/headRefOid"); reveal_strlit("/baseRefName");
+    }
+    let child = |v:&'a u64,k:&'static str| -> (r:&'a u64)
+        ensures *r == if *v == 1 && k@ == "data"@ { 2u64 }
+            else if *v == 2 && k@ == "repository"@ { 3 }
+            else if *v == 3 && k@ == "pullRequest"@ { 4 }
+            else if *v == 3 && k@ == "object"@ { 5 }
+            else if *v == 4 && k@ == "headRef"@ { 6 }
+            else if *v == 4 && k@ == "number"@ { 7 }
+            else if *v == 4 && k@ == "createdAt"@ { 8 }
+            else if *v == 4 && k@ == "potentialMergeCommit"@ { 9 }
+            else if *v == 6 && k@ == "associatedPullRequests"@ { 10 }
+            else if *v == 5 && k@ == "associatedPullRequests"@ { 11 } else { 0 },
+    {
+        if *v == 1 && policy::same_text(k,"data") { &2u64 }
+        else if *v == 2 && policy::same_text(k,"repository") { &3u64 }
+        else if *v == 3 && policy::same_text(k,"pullRequest") { &4u64 }
+        else if *v == 3 && policy::same_text(k,"object") { &5u64 }
+        else if *v == 4 && policy::same_text(k,"headRef") { &6u64 }
+        else if *v == 4 && policy::same_text(k,"number") { &7u64 }
+        else if *v == 4 && policy::same_text(k,"createdAt") { &8u64 }
+        else if *v == 4 && policy::same_text(k,"potentialMergeCommit") { &9u64 }
+        else if *v == 6 && policy::same_text(k,"associatedPullRequests") { &10u64 }
+        else if *v == 5 && policy::same_text(k,"associatedPullRequests") { &11u64 } else { &0u64 }
+    };
+    let text = |v:&'a u64,k:&'static str| -> (r:Option<&'a str>)
+        ensures r == if *v == 5 && k@ == "/oid"@ { oid }
+            else if *v == 4 && k@ == "/headRefOid"@ { recorded }
+            else if *v == 4 && k@ == "/baseRefName"@ { base } else { None },
+    {
+        if *v == 5 && policy::same_text(k,"/oid") { oid }
+        else if *v == 4 && policy::same_text(k,"/headRefOid") { recorded }
+        else if *v == 4 && policy::same_text(k,"/baseRefName") { base } else { None }
+    };
+    let number = |v:&'a u64| -> (r:Option<u64>)
+        ensures r == if *v == 7 { id } else { None },
+        { if *v == 7 { id } else { None } };
+    let p = policy::project_context_page(&1u64,child,text,number);
+    assert(*p.identity.created == 8 && *p.identity.merge == 9);
+    assert(*p.identity.branch_prs == 10 && *p.identity.commit_prs == 11);
+    assert(p.number == id && p.commit == oid && p.recorded == recorded && p.base == base);
+}
+
+#[cfg(verus_keep_ghost)]
+fn the_live_revision_and_original_pr_supply_distinct_expectations(
+    first:&policy::PrSnapshot<u64>, page:policy::PrSnapshot<u64>,
+) {
+    let t = policy::Target { number:42, repo:"a/r", head:"live", base:"dev", recorded:"pr", protected:true, auto:false };
+    let parse = |row:&u64,r:&str,b:&str,n:u64| -> (out:Result<policy::PrSnapshot<u64>,String>)
+        requires *row == 7, r@ == "a/r"@, b@ == "dev"@, n == 42,
+        ensures out == Ok(page),
+        { Ok(page) };
+    let flags = policy::context_eligibility(&7,&t,first,parse);
+    assert(flags matches Ok(f)
+        && f.state == (page.state@ == first.state@)
+        && f.branch == (page.branch@ == first.branch@)
+        && f.repo == (page.head_repository@ == first.head_repository@)
+        && f.head == (page.head@ == "live"@)
+        && f.draft == (page.draft == first.draft)
+        && f.mergeable == (page.mergeable@ == first.mergeable@)
+        && f.queue == (page.auto_merge_enabled == first.auto_merge_enabled));
+    let bad = |_:&u64,_:&str,_:&str,_:u64| -> (out:Result<policy::PrSnapshot<u64>,String>)
+        ensures out matches Err(e) && e@ == "parse"@, { Err("parse".to_string()) };
+    let failed = policy::context_eligibility(&7,&t,first,bad);
+    assert(failed matches Err(e) && e@ == "parse"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn context_projection(row:&u64) -> (p:policy::ContextPage<'_,u64>)
     ensures *p.identity.created == 1, *p.identity.merge == 2, *p.identity.branch_prs == 3,
         *p.identity.commit_prs == *row, p.number == Some(42u64), p.commit == Some("live"),
@@ -3604,19 +3680,29 @@ fn a_context_read_keeps_the_response_and_stops_at_the_first_error() {
     {
         Ok(policy::Eligibility { state:*row == 4, head:true, branch:true, repo:true, draft:true, mergeable:true, queue:true })
     };
-    let good = policy::read_context(&t,&first,"c2",read,context_projection,equal,eligible);
-    assert(good == Ok(4u64));
+    let take = |row:u64,path:&'static str| -> (v:Option<u64>)
+        requires path@ == "/data/repository/object/statusCheckRollup/contexts"@,
+        ensures v == if row == 4 { Some(71u64) } else { None },
+        { if row == 4 { Some(71) } else { None } };
+    let good = policy::read_context(&t,&first,"c2",read,context_projection,equal,eligible,take,0);
+    assert(good == Ok(71u64));
     let parse = |_:&u64,_:&policy::Target| -> (r:Result<policy::Eligibility,String>)
         ensures r matches Err(e) && e@ == "parse"@, { Err("parse".to_string()) };
-    let late = policy::read_context(&t,&first,"c2",read,context_projection,equal,parse);
+    let late = policy::read_context(&t,&first,"c2",read,context_projection,equal,parse,take,0);
     assert(late matches Err(e) && e@ == "parse"@);
     let changed = |_:u64,_:&str,_:&str| -> (r:Result<u64,String>) ensures r == Ok(9u64), { Ok(9) };
-    let mismatch = policy::read_context(&t,&first,"c2",changed,context_projection,equal,parse);
+    let mismatch = policy::read_context(&t,&first,"c2",changed,context_projection,equal,parse,take,0);
     assert(mismatch matches Err(e) && e@ == "check continuation identity mismatch"@);
     let denied = |_:u64,_:&str,_:&str| -> (r:Result<u64,String>)
         ensures r matches Err(e) && e@ == "denied"@, { Err("denied".to_string()) };
-    let bad = policy::read_context(&t,&first,"c2",denied,context_projection,equal,parse);
+    let bad = policy::read_context(&t,&first,"c2",denied,context_projection,equal,parse,take,0);
     assert(bad matches Err(e) && e@ == "denied"@);
+    let ordinary = policy::Target { number:42, repo:"a/r", head:"live", base:"dev", recorded:"pr", protected:false, auto:false };
+    let direct = policy::read_context(&ordinary,&first,"c2",read,context_projection,equal,parse,take,0);
+    assert(direct == Ok(71u64));
+    let missing = |_:u64,_:&'static str| -> (v:Option<u64>) ensures v == None, { None };
+    let empty = policy::read_context(&t,&first,"c2",read,context_projection,equal,eligible,missing,13);
+    assert(empty == Ok(13u64));
 }
 
 #[cfg(verus_keep_ghost)]

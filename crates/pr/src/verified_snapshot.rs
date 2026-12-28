@@ -3959,6 +3959,94 @@ pub(crate) fn open_checks<'a,T,S,L>(
     }
 }
 
+/// Both observations use the PR and commit from one repository envelope.
+/// Associations describe different objects even when their arrays happen to agree.
+pub(crate) fn project_context_page<'a,T:'a,C,F,U>(
+    reply:&'a T, child:C, text:F, number:U,
+) -> (out:ContextPage<'a,T>)
+    where C:Fn(&'a T,&'static str) -> &'a T,
+        F:Fn(&'a T,&'static str) -> Option<&'a str>, U:FnOnce(&'a T) -> Option<u64>,
+    requires forall|v:&'a T,k:&'static str| child.requires((v,k)),
+        forall|v:&'a T,k:&'static str| text.requires((v,k)),
+        forall|v:&'a T| number.requires((v,)),
+    ensures exists|data:&'a T,repo:&'a T,pr:&'a T,commit:&'a T,branch:&'a T,id:&'a T|
+        #[trigger] child.ensures((reply,"data"),data)
+        && #[trigger] child.ensures((data,"repository"),repo)
+        && #[trigger] child.ensures((repo,"pullRequest"),pr)
+        && #[trigger] child.ensures((repo,"object"),commit)
+        && #[trigger] child.ensures((pr,"headRef"),branch)
+        && #[trigger] child.ensures((pr,"number"),id) && number.ensures((id,),out.number)
+        && child.ensures((pr,"createdAt"),out.identity.created)
+        && child.ensures((pr,"potentialMergeCommit"),out.identity.merge)
+        && child.ensures((branch,"associatedPullRequests"),out.identity.branch_prs)
+        && child.ensures((commit,"associatedPullRequests"),out.identity.commit_prs)
+        && text.ensures((commit,"/oid"),out.commit)
+        && text.ensures((pr,"/headRefOid"),out.recorded)
+        && text.ensures((pr,"/baseRefName"),out.base),
+{
+    let data = child(reply,"data");
+    let repo = child(data,"repository");
+    let pr = child(repo,"pullRequest");
+    let commit = child(repo,"object");
+    let branch = child(pr,"headRef");
+    ContextPage {
+        identity:PageIdentity {
+            created:child(pr,"createdAt"),
+            merge:child(pr,"potentialMergeCommit"),
+            branch_prs:child(branch,"associatedPullRequests"),
+            commit_prs:child(commit,"associatedPullRequests"),
+        },
+        commit:text(commit,"/oid"),
+        recorded:text(pr,"/headRefOid"),
+        number:number(child(pr,"number")),
+        base:text(pr,"/baseRefName"),
+    }
+}
+
+/// Parse only when read_context requests a live comparison. The head is the
+/// requested revision, not the recorded PR head or the first live ref.
+pub(crate) fn context_eligibility<T,P>(
+    row:&T, t:&Target, first:&PrSnapshot<T>, parse:P,
+) -> (out:Result<Eligibility,String>)
+    where P:FnOnce(&T,&str,&str,u64) -> Result<PrSnapshot<T>,String>,
+    requires parse.requires((row,t.repo,t.base,t.number)),
+    ensures exists|reply:Result<PrSnapshot<T>,String>|
+        #[trigger] parse.ensures((row,t.repo,t.base,t.number),reply) && match reply {
+            Err(e) => out == Err(e),
+            Ok(p) => out matches Ok(f)
+                && f.state == (p.state@ == first.state@)
+                && f.head == (p.head@ == t.head@)
+                && f.branch == (p.branch@ == first.branch@)
+                && f.repo == (p.head_repository@ == first.head_repository@)
+                && f.draft == (p.draft == first.draft)
+                && f.mergeable == (p.mergeable@ == first.mergeable@)
+                && f.queue == (p.auto_merge_enabled == first.auto_merge_enabled),
+        },
+{
+    let reply = parse(row,t.repo,t.base,t.number);
+    assert(parse.ensures((row,t.repo,t.base,t.number),reply));
+    let page = match reply { Ok(page) => page, Err(e) => return Err(e) };
+    Ok(Eligibility {
+        state:page.state == first.state,
+        head:same_text(page.head.as_str(),t.head),
+        branch:page.branch == first.branch,
+        repo:page.head_repository == first.head_repository,
+        draft:page.draft == first.draft,
+        mergeable:page.mergeable == first.mergeable,
+        queue:page.auto_merge_enabled == first.auto_merge_enabled,
+    })
+}
+
+/// Missing or malformed parents deliver the same absent value as a missing
+/// leaf. The existing continuation check owns the resulting count error.
+#[verifier::prophetic]
+pub open spec fn context_delivery<T,A:FnOnce(T,&'static str) -> Option<T>>(
+    row:T, take:A, absent:T, out:Result<T,String>,
+) -> bool {
+    exists|value:Option<T>| #[trigger] take.ensures((row,"/data/repository/object/statusCheckRollup/contexts"),value)
+        && out == Ok(match value { Some(page) => page, None => absent })
+}
+
 impl<'a,T> ContextPage<'a,T> {
     pub open spec fn decision(&self, first: &PageIdentity<T>, t: &Target) -> Result<bool,&'static str> {
         let mismatch = "check continuation identity mismatch";
@@ -4003,15 +4091,18 @@ impl Eligibility {
 }
 
 /// A failed read wins over any page diagnosis. Only a matching page may require
-/// live PR checks, and the consumer receives the very reply that passed them.
-pub(crate) fn read_context<T,L,P,F,E>(
+/// live PR checks, and the consumer receives contexts from that same reply.
+pub(crate) fn read_context<T,L,P,F,E,A>(
     t: &Target, first: &PageIdentity<T>, cursor: &str, read: L, project: P, equal: F, eligibility: E,
+    take: A, absent: T,
 ) -> (out: Result<T,String>)
     where L: FnOnce(u64,&str,&str) -> Result<T,String>,
         P: FnOnce(&T) -> ContextPage<'_,T>, F: Fn(&T,&T) -> bool,
         E: FnOnce(&T,&Target) -> Result<Eligibility,String>,
+        A: FnOnce(T,&'static str) -> Option<T>,
     requires read.requires((t.number,t.head,cursor)), forall|r:&T| project.requires((r,)),
         forall|r:&T| eligibility.requires((r,t)),
+        forall|r:T| take.requires((r,"/data/repository/object/statusCheckRollup/contexts")),
         forall|a:&T,b:&T| equal.requires((a,b)),
         forall|a:&T,b:&T,v:bool| equal.ensures((a,b),v) ==> v == (*a == *b),
     ensures exists|reply:Result<T,String>| #[trigger] read.ensures((t.number,t.head,cursor),reply)
@@ -4019,13 +4110,13 @@ pub(crate) fn read_context<T,L,P,F,E>(
             Err(e) => out == Err(e),
             Ok(row) => exists|p:ContextPage<T>| #[trigger] project.ensures((&row,),p) && match p.decision(first,t) {
                 Err(reason) => out matches Err(e) && e@ == reason@,
-                Ok(false) => out == Ok(row),
+                Ok(false) => context_delivery(row,take,absent,out),
                 Ok(true) => exists|state:Result<Eligibility,String>|
                     #[trigger] eligibility.ensures((&row,t),state) && match state {
                         Err(e) => out == Err(e),
                         Ok(flags) => match flags.decision() {
                             Err(reason) => out matches Err(e) && e@ == reason@,
-                            Ok(()) => out == Ok(row),
+                            Ok(()) => context_delivery(row,take,absent,out),
                         },
                     },
             },
@@ -4036,18 +4127,21 @@ pub(crate) fn read_context<T,L,P,F,E>(
     let row = match reply { Err(e) => return Err(e), Ok(row) => row };
     let p = project(&row);
     assert(project.ensures((&row,),p));
-    match p.check(first,t,equal) {
+    let live = match p.check(first,t,equal) {
         Err(reason) => return Err(reason.to_string()),
-        Ok(false) => return Ok(row),
-        Ok(true) => (),
+        Ok(live) => live,
+    };
+    if live {
+        let state = eligibility(&row,t);
+        assert(eligibility.ensures((&row,t),state));
+        let f = match state { Err(e) => return Err(e), Ok(f) => f };
+        if let Err(reason) = continuation(f.state, f.head, f.branch, f.repo, f.draft, f.mergeable, f.queue) {
+            return Err(reason.to_string());
+        }
     }
-    let state = eligibility(&row, t);
-    assert(eligibility.ensures((&row,t),state));
-    let f = match state { Err(e) => return Err(e), Ok(f) => f };
-    match continuation(f.state, f.head, f.branch, f.repo, f.draft, f.mergeable, f.queue) {
-        Err(reason) => Err(reason.to_string()),
-        Ok(()) => Ok(row),
-    }
+    let value = take(row,"/data/repository/object/statusCheckRollup/contexts");
+    assert(take.ensures((row,"/data/repository/object/statusCheckRollup/contexts"),value));
+    Ok(match value { Some(page) => page, None => absent })
 }
 
 /// The repository in the GraphQL envelope says nothing about the commit of
@@ -7060,6 +7154,28 @@ pub struct RequiredRow<'a> {
     pub check: Option<u64>,
 }
 
+pub struct PrSnapshot<T> {
+    pub number: u64,
+    pub node_id: Option<String>,
+    pub url: String,
+    pub head: String,
+    pub branch: String,
+    pub head_repository: String,
+    pub base_oid: String,
+    pub mergeable: String,
+    pub pr_base_oid: String,
+    pub pr_head_oid: String,
+    pub state: String,
+    pub draft: bool,
+    pub auto_merge_enabled: bool,
+    pub merge_commit: Option<String>,
+    pub checks: Vec<T>,
+    pub empty_latest: bool,
+    pub defer_queue: bool,
+    pub run_pin: Option<(u64, u64)>,
+    pub outcome: &'static str,
+}
+
 /// The first snapshot supplies both the live and recorded heads. A missing
 /// rollup is a protocol error, while a present null supplies no check rows.
 pub struct RollupInput<'a,T> {
@@ -7228,7 +7344,7 @@ pub struct Delivery<'a, S, R> {
     pub seen: BTreeSet<(usize,u64)>,
 }
 }
-pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, RollupInput, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, CheckPage, StatusInput, ContextInput, ContextState, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
+pub(crate) use self::rollup_inputs::{ActionEvent, Delivery, Events, Target, PrSnapshot, RollupInput, Association, PageIdentity, ContextPage, Eligibility, SuitePage, CheckSource, RunInput, MemberPage, CheckPage, StatusInput, ContextInput, ContextState, RunRevision, Selection, LatestCheck, Origin, RequiredChecks, RequiredRow};
 
 impl<'a> RequiredChecks<'a> {
     pub open spec fn valid(&self) -> bool {

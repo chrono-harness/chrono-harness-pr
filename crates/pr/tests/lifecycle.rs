@@ -1946,6 +1946,139 @@ fn context_pages() -> (Value, Value) {
     (first, last)
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn context_continuation(command: &str) {
+    let (first, last) = context_pages();
+    let check = |page: Value, auto: bool, reason: Option<&str>| {
+        let mut steps = if command == "pr-open" {
+            vec![resolve(), list(json!([{"number":42}]))]
+        } else {
+            Vec::new()
+        };
+        steps.extend([api(first.clone()), api(page)]);
+        let count = steps.len();
+        let host = Host::new(steps);
+        let (code, result) = match command {
+            "pr-open" => {
+                let mut args = open_args();
+                if auto {
+                    args.push("--auto-merge");
+                }
+                host.run(&args)
+            }
+            "pr-watch" => host.watch(&WATCH, b""),
+            _ => host.status(),
+        };
+        if let Some(error) = reason {
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (2, Some("unknown")),
+                "{result}"
+            );
+            assert_eq!(result["error"], error, "{result}");
+            assert_eq!(result["checks"], json!([]));
+        } else {
+            let outcome = if command == "pr-open" {
+                "existing"
+            } else {
+                "passed"
+            };
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (0, Some(outcome)),
+                "{result}"
+            );
+            assert_eq!(
+                result["checks"],
+                json!([{"name":"chrono / collection","state":"SUCCESS"}])
+            );
+        }
+        let calls = host.calls();
+        assert_eq!(
+            (calls.len(), result["receipts"].as_array().unwrap().len()),
+            (count, count)
+        );
+        assert!(calls.iter().all(|c| c["stdin"] == ""));
+        assert!(calls[count - 1]["args"].as_array().unwrap().ends_with(&[
+            json!("-F"),
+            json!("number=42"),
+            json!("-f"),
+            json!(format!("head={HEAD}")),
+            json!("-f"),
+            json!("cursor=c1")
+        ]));
+        if command == "pr-watch" {
+            assert!(host.waits().is_empty());
+        }
+    };
+
+    let mut malformed = last.clone();
+    malformed["data"]["repository"]["object"]["statusCheckRollup"] = json!(false);
+    check(malformed, false, Some("check page count changed"));
+
+    let mismatch = "check continuation identity mismatch";
+    let mut typed = last.clone();
+    typed["data"]["repository"]["pullRequest"]["number"] = json!("42");
+    check(typed, false, Some(mismatch));
+
+    // Only the rollup on the checked commit can supply the continuation.
+    let mut sibling = last.clone();
+    let obj = &mut sibling["data"]["repository"]["object"];
+    obj["contexts"] = obj["statusCheckRollup"]["contexts"].clone();
+    obj["statusCheckRollup"]["contexts"]["nodes"] = Value::Null;
+    check(sibling, false, Some("invalid check page nodes"));
+    let mut valid = last.clone();
+    valid["data"]["repository"]["object"]["contexts"] = json!({"totalCount":0});
+    check(valid, false, None);
+
+    // Ordinary reads do not require a second live PR. Auto-merge does,
+    // and source drift must precede a simultaneous eligibility change.
+    let mut changed = last.clone();
+    changed["data"]["repository"]["pullRequest"]["headRefName"] = json!("integration/other");
+    check(changed.clone(), false, None);
+    if command == "pr-open" {
+        let branch = "check continuation PR branch mismatch";
+        changed["data"]["repository"]["pullRequest"]["isDraft"] = json!(true);
+        check(changed, true, Some(branch));
+        for (field, value) in [
+            ("/state", json!("CLOSED")),
+            ("/headRepository/nameWithOwner", json!("elsewhere/fork")),
+            ("/headRef/target/oid", json!(OTHER)),
+        ] {
+            let mut page = last.clone();
+            *page["data"]["repository"]["pullRequest"]
+                .pointer_mut(field)
+                .unwrap() = value;
+            check(page, true, Some(branch));
+        }
+        let mut broken = last.clone();
+        let pr = &mut broken["data"]["repository"]["pullRequest"];
+        pr["number"] = json!(41);
+        pr["isDraft"] = Value::Null;
+        check(broken.clone(), true, Some(mismatch));
+        broken["data"]["repository"]["pullRequest"]["number"] = json!(42);
+        check(broken, true, Some("invalid draft state"));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn status_uses_the_checked_context_page() {
+    context_continuation("pr-status");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn watch_uses_the_checked_context_page_without_waiting() {
+    context_continuation("pr-watch");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn open_uses_the_checked_context_page_and_rechecks_eligibility() {
+    context_continuation("pr-open");
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn terminal_heads_precede_closed_conflict_and_check_reads() {
