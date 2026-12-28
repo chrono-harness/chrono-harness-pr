@@ -96,29 +96,23 @@ fn read_pages(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 862a07eb38e3d0ae90407a237199c52aa92dda6d123768607386fe90ea7c5741 Borrow text at a JSON pointer.
-fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+// verus-boundary 2b5fb1416ace748c78d5d5acc8c1d1559b448f7c2d8bdb6ea2473414846ae03a Borrow text at a JSON pointer.
+pub(crate) fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 734f87bfec84052d9a6aee6576d4940f2c83c86525f781c661745b4772e73883 Report missing or mistyped GraphQL string fields.
-pub(crate) fn field<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, String> {
-    text_at(value, pointer).ok_or_else(|| format!("invalid remote field {pointer}"))
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary eb20a485a94aa62f4c788023adcfc42fef6b8e657ae574b71cd6000529bbbc7e Decode GraphQL errors and object shape for repository_envelope.
+// verus-boundary 80d41f728750c11a5765af8935c21e266d9ebd995b678bd5eaf5d6ff8b265ded Supply the object shape, null and array observations for errors and borrowed JSON strings to repository_response.
 pub(crate) fn repository(value: &Value, expected: &str) -> Result<(), String> {
-    let errors = value.get("errors").is_some_and(|errors| {
-        verified_snapshot::graphql_errors(errors.is_null(), errors.as_array().map(Vec::len))
-    });
-    if !verified_snapshot::repository_envelope(value.is_object(), errors)
-        || !verified_snapshot::same_text(field(value, "/data/repository/nameWithOwner")?, expected)
-    {
-        return Err("GitHub returned errors or a different repository".into());
-    }
-    Ok(())
+    verified_snapshot::repository_response(
+        value,
+        expected,
+        value.is_object(),
+        value
+            .get("errors")
+            .map(|e| (e.is_null(), e.as_array().map(Vec::as_slice))),
+        text_at,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -131,7 +125,7 @@ pub(crate) fn sha(value: &str) -> bool {
 pub(crate) type Snapshot = verified_snapshot::PrSnapshot<Value>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b4b67b4045159ca6ea90acbdcfda5f896bf8186a62cc85389b2dd1b775070bc9 Decode PR JSON for state, SHA, repository and mergeability validators.
+// verus-boundary 1c1816dc466360ad5543e163690a1f9152105f8343a7fe75151639c7c422b47f Supply JSON observations, the expected URL and trimmed queue time to the identity validators and check_details.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
@@ -141,24 +135,27 @@ pub(crate) fn pull_request(
     repository(value, repo)?;
     let pr = &value["data"]["repository"]["pullRequest"];
     if !verified_snapshot::matches_pr_number(pr["number"].as_u64(), number)
-        || !verified_snapshot::same_text(field(pr, "/baseRefName")?, base)
+        || !verified_snapshot::same_text(
+            verified_snapshot::field(pr, "/baseRefName", text_at)?,
+            base,
+        )
     {
         return Err("PR number, base or head repository mismatch".into());
     }
-    let head_repository = field(pr, "/headRepository/nameWithOwner")?;
+    let head_repository = verified_snapshot::field(pr, "/headRepository/nameWithOwner", text_at)?;
     if !verified_snapshot::head_repository_name(head_repository.as_bytes()) {
         return Err("invalid PR head repository".into());
     }
-    let base_oid = field(pr, "/baseRefOid")?;
-    let mergeable = field(pr, "/mergeable")?;
+    let base_oid = verified_snapshot::field(pr, "/baseRefOid", text_at)?;
+    let mergeable = verified_snapshot::field(pr, "/mergeable", text_at)?;
     if !verified_snapshot::valid_base_and_mergeability(base_oid, mergeable) {
         return Err("invalid PR base SHA or mergeability".into());
     }
-    let observed = field(pr, "/headRefOid")?;
+    let observed = verified_snapshot::field(pr, "/headRefOid", text_at)?;
     if !verified_snapshot::valid_sha_text(observed) {
         return Err("invalid PR head SHA".into());
     }
-    let state = field(pr, "/state")?;
+    let state = verified_snapshot::field(pr, "/state", text_at)?;
     if !verified_snapshot::valid_pr_state(state) {
         return Err("unknown PR state".into());
     }
@@ -169,36 +166,34 @@ pub(crate) fn pull_request(
         text_at(pr, "/baseRef/target/oid"),
         text_at(pr, "/headRef/target/oid"),
     )?;
-    let url = field(pr, "/url")?;
-    let expected_url = format!("https://github.com/{repo}/pull/{number}");
-    if !verified_snapshot::same_text(url, &expected_url) {
-        return Err("PR URL mismatch (only github.com is supported)".into());
-    }
-    let merge_commit = verified_snapshot::recorded_merge(
+    let details = verified_snapshot::check_details(
+        verified_snapshot::PrDetails {
+            url: text_at(pr, "/url"),
+            merge_null: pr.get("mergeCommit").is_some_and(Value::is_null),
+            merge_oid: text_at(pr, "/mergeCommit/oid"),
+            queue_null: pr.get("autoMergeRequest").is_some_and(Value::is_null),
+            enabled_at: text_at(pr, "/autoMergeRequest/enabledAt").map(str::trim),
+            branch: text_at(pr, "/headRefName"),
+            draft: pr["isDraft"].as_bool(),
+        },
+        &format!("https://github.com/{repo}/pull/{number}"),
         state,
-        pr.get("mergeCommit").is_some_and(Value::is_null),
-        text_at(pr, "/mergeCommit/oid"),
-    )?
-    .map(str::to_owned);
-    let auto_merge_enabled = verified_snapshot::auto_merge_request(
-        pr.get("autoMergeRequest").is_some_and(Value::is_null),
-        text_at(pr, "/autoMergeRequest/enabledAt").map(str::trim),
     )?;
     Ok(Snapshot {
         number,
         node_id: pr["id"].as_str().map(str::to_owned),
-        url: url.into(),
+        url: details.url.into(),
         head: selected_head.into(),
         pr_head_oid: observed.into(),
         pr_base_oid: base_oid.into(),
-        branch: field(pr, "/headRefName")?.into(),
+        branch: details.branch.into(),
         head_repository: head_repository.into(),
         base_oid: selected_base.into(),
         mergeable: mergeable.into(),
         state: state.into(),
-        merge_commit,
-        draft: pr["isDraft"].as_bool().ok_or("invalid draft state")?,
-        auto_merge_enabled,
+        merge_commit: details.merge_commit.map(str::to_owned),
+        draft: details.draft,
+        auto_merge_enabled: details.auto_merge_enabled,
         checks: vec![],
         empty_latest: false,
         defer_queue: false,
@@ -247,7 +242,7 @@ fn action_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary afaa599244a6fedb8067dec82055220a7f2d0e7fee547fc6b616d8f99a053717 Project GitHub JSON for run_head_matches, read_run_source and resolve_run_target. Supply the first link, count, explicit null and lazy time fields to source_fallback.
+// verus-boundary 5eb08883531deb41df4acd426427f78cae3ef3aa3c25ff2fe89516b4c9f0343d Project GitHub JSON for run_head_matches, read_run_source and resolve_run_target. Supply the first link, count, explicit null and lazy time fields to source_fallback.
 fn run_target(
     pr: &Value,
     origin: &RunSource<'_>,
@@ -273,7 +268,7 @@ fn run_target(
         workflow_reference,
         repo,
         origin.number,
-        || field(pr, "/potentialMergeCommit/oid"),
+        || verified_snapshot::field(pr, "/potentialMergeCommit/oid", text_at),
         repo_head,
         source,
         event,

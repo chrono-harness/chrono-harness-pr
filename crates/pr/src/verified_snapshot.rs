@@ -745,16 +745,82 @@ pub(crate) fn check_pages<T,S,L>(
     }
 }
 
-pub(crate) fn recorded_merge<'a>(state: &str, null: bool, oid: Option<&'a str>)
-    -> (result: Result<Option<&'a str>, &'static str>)
-    ensures result == if state@ != "MERGED"@ {
+/// Missing and non-string fields both name the requested JSON pointer.
+pub(crate) fn field<'a, T: 'a, F: FnOnce(&'a T, &'static str) -> Option<&'a str>>(
+    raw: &'a T, path: &'static str, text: F,
+) -> (out: Result<&'a str, String>)
+    requires text.requires((raw, path)),
+    ensures exists|seen: Option<&'a str>| #[trigger] text.ensures((raw, path), seen)
+        && match seen {
+            Some(s) => out == Ok::<_, String>(s),
+            None => out matches Err(e) && e@ == "invalid remote field "@ + path@,
+        },
+{
+    match text(raw, path) {
+        Some(s) => Ok(s),
+        None => {
+            let mut error = "invalid remote field ".to_string();
+            error.push_str(path);
+            Err(error)
+        },
+    }
+}
+
+pub open spec fn accepts_envelope<T>(object: bool, errors: Option<(bool, Option<&[T]>)>) -> bool {
+    object && match errors {
+        None => true,
+        Some((null, rows)) => null || (rows.is_some() && rows.unwrap()@.len() == 0),
+    }
+}
+
+/// Only a missing errors field, null or an empty array permits the name read.
+/// A non-array must never be counted as an empty array.
+pub(crate) fn repository_response<'a, T: 'a, F: FnOnce(&'a T, &'static str) -> Option<&'a str>>(
+    raw: &'a T, expected: &str, object: bool, errors: Option<(bool, Option<&[T]>)>, text: F,
+) -> (out: Result<(), String>)
+    requires accepts_envelope(object, errors) ==> text.requires((raw, "/data/repository/nameWithOwner")),
+    ensures if !accepts_envelope(object, errors) {
+        out matches Err(e) && e@ == "GitHub returned errors or a different repository"@
+    } else {
+        exists|seen: Option<&'a str>| #[trigger] text.ensures((raw, "/data/repository/nameWithOwner"), seen)
+            && match seen {
+                None => out matches Err(e) && e@ == "invalid remote field "@ + "/data/repository/nameWithOwner"@,
+                Some(name) => if name@ == expected@ { out == Ok::<(), String>(()) }
+                    else { out matches Err(e) && e@ == "GitHub returned errors or a different repository"@ },
+            }
+    },
+{
+    let rejected = "GitHub returned errors or a different repository";
+    let failed = match errors {
+        None => false,
+        Some((null, rows)) => graphql_errors(null, match rows {
+            Some(entries) => Some(entries.len()),
+            None => None,
+        }),
+    };
+    if !repository_envelope(object, failed) { return Err(rejected.to_string()); }
+    match field(raw, "/data/repository/nameWithOwner", text) {
+        Err(e) => Err(e),
+        Ok(name) => if same_text(name, expected) { Ok(()) } else { Err(rejected.to_string()) },
+    }
+}
+
+pub open spec fn recorded_merge_result<'a>(state: &str, null: bool, oid: Option<&'a str>)
+    -> Result<Option<&'a str>, &'static str>
+{
+    if state@ != "MERGED"@ {
         if null { Ok(None) } else { Err("unmerged PR has a merge commit") }
     } else {
         match oid {
             None => Err("invalid remote field /mergeCommit/oid"),
-            Some(id) => if sha_format(id.spec_bytes()) { Ok(Some(id)) } else { Err("invalid actual merge commit") },
+            Some(id) => if sha_format(id.spec_bytes()) { Ok(Some(id)) } else { Err("invalid actual merge commit") }
         }
-    },
+    }
+}
+
+pub(crate) fn recorded_merge<'a>(state: &str, null: bool, oid: Option<&'a str>)
+    -> (result: Result<Option<&'a str>, &'static str>)
+    ensures result == recorded_merge_result(state, null, oid),
 {
     if !pull_request_merged(state) {
         return if null { Ok(None) } else { Err("unmerged PR has a merge commit") };
@@ -766,17 +832,76 @@ pub(crate) fn recorded_merge<'a>(state: &str, null: bool, oid: Option<&'a str>)
     }
 }
 
+pub open spec fn auto_merge_result(null: bool, trimmed_at: Option<&str>) -> Result<bool, &'static str>
+{
+    if null { Ok(false) }
+    else if trimmed_at.is_some() && trimmed_at.unwrap()@.len() > 0 { Ok(true) }
+    else { Err("invalid auto-merge request state") }
+}
+
 pub(crate) fn auto_merge_request(null: bool, trimmed_at: Option<&str>)
     -> (result: Result<bool, &'static str>)
-    ensures result == if null { Ok(false) }
-        else if trimmed_at.is_some() && trimmed_at.unwrap()@.len() > 0 { Ok(true) }
-        else { Err("invalid auto-merge request state") },
+    ensures result == auto_merge_result(null, trimmed_at),
 {
     if null { return Ok(false); }
     match trimmed_at {
         Some(at) if !at.is_empty() => Ok(true),
         _ => Err("invalid auto-merge request state"),
     }
+}
+
+/// Observations on the same PR after its recorded and live commits have
+/// been checked. Null is distinct from an absent merge or queue field.
+pub(crate) struct PrDetails<'a> {
+    pub url: Option<&'a str>,
+    pub merge_null: bool,
+    pub merge_oid: Option<&'a str>,
+    pub queue_null: bool,
+    pub enabled_at: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub draft: Option<bool>,
+}
+
+pub(crate) struct CheckedDetails<'a> {
+    pub url: &'a str,
+    pub merge_commit: Option<&'a str>,
+    pub auto_merge_enabled: bool,
+    pub branch: &'a str,
+    pub draft: bool,
+}
+
+/// Keep the first failing field. In particular, a missing head name wins
+/// over a malformed draft flag on both the initial and continuation reads.
+pub(crate) fn check_details<'a>(p: PrDetails<'a>, expected: &str, state: &str)
+    -> (out: Result<CheckedDetails<'a>, &'static str>)
+    ensures out == if p.url.is_none() { Err("invalid remote field /url") }
+        else if p.url.unwrap()@ != expected@ { Err("PR URL mismatch (only github.com is supported)") }
+        else { match recorded_merge_result(state, p.merge_null, p.merge_oid) {
+            Err(e) => Err(e),
+            Ok(commit) => match auto_merge_result(p.queue_null, p.enabled_at) {
+                Err(e) => Err(e),
+                Ok(auto) => if p.branch.is_none() { Err("invalid remote field /headRefName") }
+                    else if p.draft.is_none() { Err("invalid draft state") }
+                    else { Ok(CheckedDetails {
+                        url: p.url.unwrap(), merge_commit: commit, auto_merge_enabled: auto,
+                        branch: p.branch.unwrap(), draft: p.draft.unwrap(),
+                    }) },
+            },
+        }},
+{
+    let Some(url) = p.url else { return Err("invalid remote field /url"); };
+    if !same_text(url, expected) { return Err("PR URL mismatch (only github.com is supported)"); }
+    let merge_commit = match recorded_merge(state, p.merge_null, p.merge_oid) {
+        Err(e) => return Err(e),
+        Ok(oid) => oid,
+    };
+    let auto_merge_enabled = match auto_merge_request(p.queue_null, p.enabled_at) {
+        Err(e) => return Err(e),
+        Ok(enabled) => enabled,
+    };
+    let Some(branch) = p.branch else { return Err("invalid remote field /headRefName"); };
+    let Some(draft) = p.draft else { return Err("invalid draft state"); };
+    Ok(CheckedDetails { url, merge_commit, auto_merge_enabled, branch, draft })
 }
 
 pub fn continuation(same_state: bool, same_head: bool, same_branch: bool, same_repo: bool,
