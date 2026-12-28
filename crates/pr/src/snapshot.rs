@@ -125,7 +125,7 @@ pub(crate) fn sha(value: &str) -> bool {
 pub(crate) type Snapshot = verified_snapshot::PrSnapshot<Value>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1c1816dc466360ad5543e163690a1f9152105f8343a7fe75151639c7c422b47f Supply JSON observations, the expected URL and trimmed queue time to the identity validators and check_details.
+// verus-boundary 06085ca7b25409dcfb52ddadb90782b175f355a1e46bc7717324dd57cea8c134 Supply borrowed JSON observations, the expected URL and trimmed queue time to the verified PR readers and constructor.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
@@ -134,38 +134,11 @@ pub(crate) fn pull_request(
 ) -> Result<Snapshot, String> {
     repository(value, repo)?;
     let pr = &value["data"]["repository"]["pullRequest"];
-    if !verified_snapshot::matches_pr_number(pr["number"].as_u64(), number)
-        || !verified_snapshot::same_text(
-            verified_snapshot::field(pr, "/baseRefName", text_at)?,
-            base,
-        )
-    {
-        return Err("PR number, base or head repository mismatch".into());
-    }
-    let head_repository = verified_snapshot::field(pr, "/headRepository/nameWithOwner", text_at)?;
-    if !verified_snapshot::head_repository_name(head_repository.as_bytes()) {
-        return Err("invalid PR head repository".into());
-    }
-    let base_oid = verified_snapshot::field(pr, "/baseRefOid", text_at)?;
-    let mergeable = verified_snapshot::field(pr, "/mergeable", text_at)?;
-    if !verified_snapshot::valid_base_and_mergeability(base_oid, mergeable) {
-        return Err("invalid PR base SHA or mergeability".into());
-    }
-    let observed = verified_snapshot::field(pr, "/headRefOid", text_at)?;
-    if !verified_snapshot::valid_sha_text(observed) {
-        return Err("invalid PR head SHA".into());
-    }
-    let state = verified_snapshot::field(pr, "/state", text_at)?;
-    if !verified_snapshot::valid_pr_state(state) {
-        return Err("unknown PR state".into());
-    }
-    let (selected_base, selected_head) = verified_snapshot::snapshot_branch_oids(
-        state,
-        base_oid,
-        observed,
-        text_at(pr, "/baseRef/target/oid"),
-        text_at(pr, "/headRef/target/oid"),
-    )?;
+    let source = verified_snapshot::read_pr_source(pr["number"].as_u64(), number, base, |path| {
+        text_at(pr, path)
+    })?;
+    let revision =
+        verified_snapshot::check_revision(verified_snapshot::revision_fields(pr, text_at))?;
     let details = verified_snapshot::check_details(
         verified_snapshot::PrDetails {
             url: text_at(pr, "/url"),
@@ -177,29 +150,15 @@ pub(crate) fn pull_request(
             draft: pr["isDraft"].as_bool(),
         },
         &format!("https://github.com/{repo}/pull/{number}"),
-        state,
+        revision.state,
     )?;
-    Ok(Snapshot {
+    Ok(verified_snapshot::new_snapshot(
         number,
-        node_id: pr["id"].as_str().map(str::to_owned),
-        url: details.url.into(),
-        head: selected_head.into(),
-        pr_head_oid: observed.into(),
-        pr_base_oid: base_oid.into(),
-        branch: details.branch.into(),
-        head_repository: head_repository.into(),
-        base_oid: selected_base.into(),
-        mergeable: mergeable.into(),
-        state: state.into(),
-        merge_commit: details.merge_commit.map(str::to_owned),
-        draft: details.draft,
-        auto_merge_enabled: details.auto_merge_enabled,
-        checks: vec![],
-        empty_latest: false,
-        defer_queue: false,
-        run_pin: None,
-        outcome: "pending",
-    })
+        pr["id"].as_str(),
+        source,
+        revision,
+        details,
+    ))
 }
 
 #[cfg(not(verus_keep_ghost))]

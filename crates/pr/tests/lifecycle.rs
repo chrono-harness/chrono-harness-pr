@@ -2001,6 +2001,72 @@ fn check_snapshot_decoding(command: &str) {
     raw["errors"] = json!([{}]);
     check(raw, Some(rejected));
 
+    // The requested number gates the base read. An invalid recorded head
+    // cannot borrow the validity of either the recorded base or the live tip.
+    let mismatch = "PR number, base or head repository mismatch";
+    let mut different = snapshot();
+    let pr = &mut different["data"]["repository"]["pullRequest"];
+    pr["number"] = json!(43);
+    pr["baseRefName"] = Value::Null;
+    check(different, Some(mismatch));
+    let mut bad_head = snapshot();
+    bad_head["data"]["repository"]["pullRequest"]["headRefOid"] = json!("bad");
+    check(bad_head, Some("invalid PR head SHA"));
+
+    // Add failures from last to first, keeping every later failure in place.
+    // Both recorded base fields must be present before their joint validation.
+    let mut mixed = snapshot();
+    for (path, value, reason) in [
+        ("/url", Value::Null, "invalid remote field /url"),
+        (
+            "/baseRef/target/oid",
+            json!("bad"),
+            "invalid live branch SHA",
+        ),
+        ("/state", json!("open"), "unknown PR state"),
+        ("/state", Value::Null, "invalid remote field /state"),
+        ("/headRefOid", json!("bad"), "invalid PR head SHA"),
+        ("/headRefOid", json!(0), "invalid remote field /headRefOid"),
+        (
+            "/mergeable",
+            json!("Y"),
+            "invalid PR base SHA or mergeability",
+        ),
+        (
+            "/baseRefOid",
+            json!("bad"),
+            "invalid PR base SHA or mergeability",
+        ),
+        ("/mergeable", Value::Null, "invalid remote field /mergeable"),
+        (
+            "/baseRefOid",
+            Value::Null,
+            "invalid remote field /baseRefOid",
+        ),
+        (
+            "/headRepository/nameWithOwner",
+            json!("owner/"),
+            "invalid PR head repository",
+        ),
+        (
+            "/headRepository/nameWithOwner",
+            Value::Null,
+            "invalid remote field /headRepository/nameWithOwner",
+        ),
+        ("/baseRefName", json!("main"), mismatch),
+        (
+            "/baseRefName",
+            Value::Null,
+            "invalid remote field /baseRefName",
+        ),
+        ("/number", json!("42"), mismatch),
+    ] {
+        *mixed["data"]["repository"]["pullRequest"]
+            .pointer_mut(path)
+            .unwrap() = value;
+        check(mixed.clone(), Some(reason));
+    }
+
     // Each earlier error must win even when later fields are also malformed.
     let mut raw = snapshot();
     for (key, value, reason) in [
@@ -2178,6 +2244,16 @@ fn context_continuation(command: &str) {
         check(broken.clone(), true, Some(mismatch));
         broken["data"]["repository"]["pullRequest"]["number"] = json!(42);
         check(broken, true, Some("invalid draft state"));
+
+        // The continuation identity is intact. Only auto-merge requires
+        // another live PR decode, before comparing its draft eligibility.
+        let mut page = last.clone();
+        let pr = &mut page["data"]["repository"]["pullRequest"];
+        pr["baseRefOid"] = json!("bad");
+        pr["mergeable"] = Value::Null;
+        pr["isDraft"] = json!(true);
+        check(page.clone(), false, None);
+        check(page, true, Some("invalid remote field /mergeable"));
     }
 }
 
