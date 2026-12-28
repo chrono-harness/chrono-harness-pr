@@ -3580,6 +3580,38 @@ fn a_fork_can_omit_only_the_commit_association() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn the_revision_keeps_the_observed_heads_and_the_merge_from_the_same_page(empty_branch:bool) {
+    proof { reveal_strlit("base/repo"); reveal_strlit("fork/repo"); }
+    let target = policy::Target { number:42, repo:"base/repo", head:"live", base:"dev",
+        recorded:"recorded", protected:false, auto:false };
+    let source = policy::RunSource { number:42, head:"live", branch:"topic",
+        head_repository:"fork/repo", merged:false };
+    let page = policy::PageIdentity { created:&3u64, merge:&4u64,
+        branch_prs:if empty_branch { &0u64 } else { &1u64 },
+        commit_prs:if empty_branch { &1u64 } else { &0u64 } };
+    let project = |p:&u64| -> (a:policy::Association<'static>)
+        requires *p <= 1,
+        ensures a.count == Some(*p), a.rows == Some(*p as usize), a.more == Some(false),
+            *p == 1 ==> a.number == Some(42u64) && a.repo == Some("base/repo")
+                && a.base == Some("dev") && a.head == Some("live"),
+    {
+        if *p == 0 {
+            policy::Association { count:Some(0), rows:Some(0), more:Some(false),
+                number:None, repo:None, base:None, head:None }
+        } else {
+            policy::Association { count:Some(1), rows:Some(1), more:Some(false),
+                number:Some(42), repo:Some("base/repo"), base:Some("dev"), head:Some("live") }
+        }
+    };
+    let text = |p:&u64,k:&'static str| -> (m:Option<&'static str>)
+        requires *p == 4, k@ == "/oid"@,
+        ensures m == Some("merge"), { Some("merge") };
+    let rev = policy::run_revision(&target,&source,&page,project,text);
+    assert(rev.shared == empty_branch);
+    assert(rev.pr_head == "recorded" && rev.live == "live" && rev.merge == Some("merge"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_fork_needs_a_real_empty_array_and_a_boolean_end<'a>(
     nodes:Option<&'a [u64]>, next:Option<bool>, count:Option<u64>,
 )
@@ -4554,7 +4586,7 @@ fn an_indexed_run_reaches_the_waiter_only_for_its_own_pr(current:bool, select:bo
             let choose = || -> (r:Result<u64,String>) ensures r == Ok(id), { Ok(id) };
             let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
                 ensures r.0 == 1, r.1.is_err(), { (1, Err("unexpected listing".to_string())) };
-            let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+            let scan = |_:bool,_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
                 ensures r.is_err(), { Err("unexpected scan".to_string()) };
             let selected = policy::Selection { select, events, listing:None };
             let (n,result) = resolve_pin(selected,prior,choose,&rev,0u8,read,|w:&u64| Some(*w),scan);
@@ -5290,7 +5322,7 @@ fn optional_members_precede_revision_and_no_workflow_skips_the_listing() {
     let rev = policy::RunRevision { pr_head:&head, live:&head, shared:true, merge:None };
     let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.0 == 1, r.1.is_err(), { (1, Err("read".to_string())) };
-    let scan = |_:&BTreeSet<u64>, _:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+    let scan = |_:bool,_:&BTreeSet<u64>, _:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         ensures r.is_err(), { Err("scan".to_string()) };
     let (n, missing) = policy::initial_runs(&suites,&owners,&keys,&rev,0u8,read,scan);
     assert(suites@.contains_key(201u64) && suites@[201u64].1@[1] == 102u64);
@@ -5323,12 +5355,12 @@ fn an_earlier_context_or_inventory_error_cannot_become_a_wake_up_error() {
     let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.1 matches Err(e) && e@ == if s == 1 { "inventory"@ } else { "wrong source"@ },
     { (2, Err(if s == 1 { "inventory" } else { "wrong source" }.to_string())) };
-    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<Events,String>)
+    let scan = |_:bool,_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<Events,String>)
         ensures r.is_err(), { Err("scan".to_string()) };
     let jobs = |_:u8,_:u64,_:u64| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.1.is_err(), { (3,Err("jobs".to_string())) };
     let id = |_:&u64| -> (r:(Option<u64>,Option<u64>,bool)) { (None,None,false) };
-    let finish = |d:Delivery<u8,u64>,_:Events,m:Option<BTreeMap<u64,u64>>|
+    let finish = |d:Delivery<u8,u64>,_:Events,m:Option<BTreeMap<u64,u64>>,_:&policy::RunRevision|
         -> (r:Result<Option<(u64,u64)>,String>)
         ensures r matches Err(e) && e@ == if d.source == 1 && m.is_none() { "late"@ } else { "other"@ },
     {
@@ -5379,7 +5411,7 @@ fn the_listing_reader_reaches_the_job_and_the_same_report(fail:bool) {
         m.insert(857,8);
         (if s == 1 { 2 } else { 0 }, Ok(m))
     };
-    let scan = |keys:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<Events,String>)
+    let scan = |_:bool,keys:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<Events,String>)
         requires btree_set_inv(keys),
         ensures if keys@.contains(7u64) {
             r matches Ok(ev) && ev.valid() && ev.runs@.contains_key(500u64)
@@ -5406,16 +5438,16 @@ fn the_listing_reader_reaches_the_job_and_the_same_report(fail:bool) {
         (next, if fail { Err("denied".to_string()) } else { Ok(BTreeMap::new()) })
     };
     let identity = |_:&u64| -> (r:(Option<u64>,Option<u64>,bool)) { (None,None,false) };
-    let finish = |d:Delivery<u8,u64>, ev:Events, listing:Option<BTreeMap<u64,u64>>|
+    let finish = |d:Delivery<u8,u64>, ev:Events, listing:Option<BTreeMap<u64,u64>>,observed:&policy::RunRevision|
         -> (r:Result<Option<(u64,u64)>,String>)
         requires d.valid(), ev.valid(), listing matches Some(m) ==> btree_map_inv(&m),
-        ensures if d.source == 3 && d.checks.unresolved@.contains(0usize)
+        ensures if !observed.shared && d.source == 3 && d.checks.unresolved@.contains(0usize)
             && d.jobs@.contains_key((0usize,7u64)) && !d.jobs@[(0usize,7u64)]
             && (listing matches Some(m) && m@.contains_key(857u64) && m@[857u64] == 8) {
             policy::pinned(&ev,500,r)
         } else { r.is_err() },
     {
-        if d.source == 3 && d.checks.unresolved.contains(&0)
+        if !observed.shared && d.source == 3 && d.checks.unresolved.contains(&0)
             && d.jobs.get(&(0,7)) == Some(&false) {
             if let Some(m) = listing {
                 if m.get(&857) == Some(&8) {
@@ -5432,7 +5464,7 @@ fn the_listing_reader_reaches_the_job_and_the_same_report(fail:bool) {
     proof {
         let initial = choose|x:(u8,Result<(Events,Option<BTreeMap<u64,u64>>),String>)|
             #[trigger] policy::initial_observation(&c.suites,&c.owners,&c.workflows,&rev,c.source,read,scan,x)
-            && policy::required_delivery(c.rows@,x,jobs,identity,rerun_fields,finish,result);
+            && policy::required_delivery(c.rows@,&rev,x,jobs,identity,rerun_fields,finish,result);
         assert(c.workflows@.contains(7u64));
         assert(initial.0 == 2 && initial.1.is_ok());
         let (events,listing) = initial.1.unwrap();
@@ -5444,7 +5476,7 @@ fn the_listing_reader_reaches_the_job_and_the_same_report(fail:bool) {
             && s.checks.unresolved@.is_empty()
             && match r {
                 Err(e) => result == Err::<Option<(u64,u64)>,String>(e),
-                Ok(d) => d.valid() && finish.ensures((d,events,listing),result),
+                Ok(d) => d.valid() && finish.ensures((d,events,listing,&rev),result),
             };
         assert(policy::run_result(&events,500,Some(7),Some(200),Some(2))
             == Ok::<_,&str>(Some((policy::LatestCheck::Current,7u64,2u64))));
@@ -5491,7 +5523,7 @@ fn the_first_bad_conclusion_preserves_the_report_prefix_and_precedes_pin_errors(
     let choose = || -> (r:Result<u64,String>) ensures r.is_err(), { Err("bad ID".to_string()) };
     let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.1.is_err(), { (s,Err("late".to_string())) };
-    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+    let scan = |_:bool,_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         ensures r.is_err(), { Err("scan".to_string()) };
     let prior:Option<(u64,u64)> = None;
     let workflow = |w:&u64| -> (key:Option<u64>) ensures key == Some(*w), { Some(*w) };
@@ -5553,7 +5585,7 @@ fn a_missing_job_uses_the_original_listing_even_on_an_unshared_head(requested:bo
     let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
     let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.1 matches Err(e) && e@ == "extra read"@, { (s,Err("extra read".to_string())) };
-    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+    let scan = |_:bool,_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         ensures r.is_err(), { Err("unexpected scan".to_string()) };
     let prior = Some((8u64,1u64));
     let workflow = |w:&u64| -> (key:Option<u64>) ensures key == Some(*w), { Some(*w) };
@@ -5615,7 +5647,7 @@ fn only_a_selected_pending_report_can_use_the_job_readers_next_state(pending:boo
     let read = |s:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.1 matches Err(e) && e@ == if s == 3 { "denied"@ } else { "wrong source"@ },
         { (4,Err(if s == 3 { "denied" } else { "wrong source" }.to_string())) };
-    let scan = |_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+    let scan = |_:bool,_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         ensures r.is_err(), { Err("scan".to_string()) };
     let project = |_:&String,raw:&str| -> (s:String) ensures s@ == raw@ { raw.to_string() };
     let prior:Option<(u64,u64)> = None;
@@ -5658,6 +5690,40 @@ fn only_a_selected_pending_report_can_use_the_job_readers_next_state(pending:boo
 }
 
 #[cfg(verus_keep_ghost)]
+fn required_and_selected_scans_observe_one_sharing_decision(shared:bool, cached:bool, merge:&str)
+    requires policy::sha_format(merge.spec_bytes()),
+{
+    use std::collections::{BTreeMap,BTreeSet};
+    use vstd::std_specs::btree::btree_map_inv;
+    let rev = policy::RunRevision { pr_head:"head", live:"head", shared, merge:Some(merge) };
+    let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
+        ensures r.0 == 1, r.1 matches Ok(m) && btree_map_inv(&m) && m@.contains_key(857u64) && m@[857u64] == 8,
+    {
+        let mut rows = BTreeMap::new();
+        rows.insert(857,8);
+        (1,Ok(rows))
+    };
+    let scan = |flag:bool,_:&BTreeSet<u64>,_:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+        ensures r matches Err(e) && e@ == if flag { "shared"@ } else { "unique"@ },
+        { Err(if flag { "shared" } else { "unique" }.to_string()) };
+    let mut keys = BTreeSet::new();
+    keys.insert(7u64);
+    let suites = BTreeMap::<u64,((),Vec<u64>)>::new();
+    let (n, first) = policy::initial_runs(&suites,&BTreeMap::new(),&keys,&rev,0u8,read,scan);
+    assert(n == 1 && (first matches Err(e) && e@ == if shared { "shared"@ } else { "unique"@ }));
+
+    let mut rows = BTreeMap::new();
+    rows.insert(857u64,8u64);
+    let (events,_) = policy::start_actions();
+    let s = policy::Selection { select:true, events, listing:if cached { Some(rows) } else { None } };
+    let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
+    let workflow = |w:&u64| -> (r:Option<u64>) ensures r == Some(*w), { Some(*w) };
+    let (n, pin) = policy::resolve_pin(s,None,choose,&rev,0u8,read,workflow,scan);
+    assert(n == if cached { 0u8 } else { 1u8 });
+    assert(pin matches Err(e) && e@ == if shared { "shared"@ } else { "unique"@ });
+}
+
+#[cfg(verus_keep_ghost)]
 fn initial_listing_delivers_the_scanned_rows_and_keeps_the_first_error() {
     use std::collections::{BTreeMap,BTreeSet};
     use vstd::std_specs::btree::{btree_map_inv,btree_set_inv};
@@ -5679,7 +5745,7 @@ fn initial_listing_delivers_the_scanned_rows_and_keeps_the_first_error() {
         rows.insert(857,8);
         (2,Ok(rows))
     };
-    let scan = |selected:&BTreeSet<u64>, rows:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+    let scan = |_:bool,selected:&BTreeSet<u64>, rows:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         requires btree_set_inv(selected), btree_map_inv(rows),
         ensures if selected@.len() == 1 && selected@.contains(7u64)
             && rows@.len() == 2 && rows@.contains_key(500u64) && rows@[500u64] == 7 {
@@ -5722,7 +5788,7 @@ fn selecting_an_indexed_foreign_run_cannot_fall_back_to_a_second_listing() {
     let choose = || -> (r:Result<u64,String>) ensures r == Ok(857u64), { Ok(857) };
     let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.0 == 1, r.1.is_err(), { (1, Err("late read".to_string())) };
-    let scan = |_:&BTreeSet<u64>, _:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+    let scan = |_:bool,_:&BTreeSet<u64>, _:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         ensures r.is_err(), { Err("late scan".to_string()) };
     let selection = policy::Selection { select:true, events, listing:None };
     let (reads, result) = policy::resolve_pin(selection, None, choose, &rev, 0u8, read, |w:&u64| Some(*w), scan);
@@ -5739,7 +5805,7 @@ fn absent_and_zero_workflows_fail_at_different_stages() {
     let read = |_:u8| -> (r:(u8,Result<BTreeMap<u64,u64>,String>))
         ensures r.0 == 1, r.1 matches Err(e) && e@ == "read"@, { (1, Err("read".to_string())) };
     let workflow = |w:&u64| -> (r:Option<u64>) ensures r == Some(*w), { Some(*w) };
-    let scan = |keys:&BTreeSet<u64>, rows:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
+    let scan = |_:bool,keys:&BTreeSet<u64>, rows:&BTreeMap<u64,u64>| -> (r:Result<policy::Events,String>)
         requires vstd::std_specs::btree::btree_set_inv(keys), vstd::std_specs::btree::btree_map_inv(rows),
         ensures r matches Err(e) && e@ == (if keys@.len() == 1 && keys@.contains(0u64)
             && rows@.contains_key(500u64) && rows@[500u64] == 7 { "zero"@ } else { "wrong scan"@ }),

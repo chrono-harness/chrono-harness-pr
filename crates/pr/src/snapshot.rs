@@ -311,9 +311,9 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 796c9359882c43304769032ee06a7371543112d8743142c86683485f26637ab8 Supply typed JSON readers to project_association and the verified rollup. Bind both page connections, equality, PR parsing, moves, fetch and output callbacks.
-pub(crate) fn evaluate_checks<'a, 'b>(
-    value: &'b Value,
+// verus-boundary 99897cdb324a8db1d85f00576488fcd2b21f998a2b4dc5704ea8255cc2d1fe59 Bind typed JSON readers, moves, equality, fetch and report callbacks. Supply the first page to run_revision and one action_events adapter to both scans.
+pub(crate) fn evaluate_checks<'a>(
+    value: &Value,
     result: &mut Snapshot,
     head: &str,
     policy: CheckPolicy<'_>,
@@ -398,21 +398,21 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 head_repository: &result.head_repository,
                 merged: result.merge_commit.is_some(),
             };
-            let association = |connection: &'b Value| {
-                verified_snapshot::project_association(
-                    connection,
-                    |value, key| value[key].as_array().map(Vec::as_slice),
-                    Value::pointer,
-                    Value::as_u64,
-                    Value::as_bool,
-                    text_at,
-                )
-            };
-            let shared = verified_snapshot::shared_head(
+            let revision = verified_snapshot::run_revision(
                 &target,
-                &result.head_repository,
-                association(first.identity.branch_prs),
-                association(first.identity.commit_prs),
+                &origin,
+                &first.identity,
+                |connection| {
+                    verified_snapshot::project_association(
+                        connection,
+                        |value, key| value[key].as_array().map(Vec::as_slice),
+                        Value::pointer,
+                        Value::as_u64,
+                        Value::as_bool,
+                        text_at,
+                    )
+                },
+                text_at,
             );
             let contexts = verified_snapshot::collect_contexts(
                 &nodes,
@@ -421,7 +421,7 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 state,
                 required,
                 apps,
-                shared,
+                revision.shared,
                 verified_snapshot::start_contexts(&mut *fetch),
                 |node| {
                     verified_snapshot::project_context(
@@ -465,21 +465,18 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 |a, b| a == b,
                 |row| row["databaseId"].as_u64(),
             );
-            let revision = verified_snapshot::RunRevision {
-                pr_head: &result.pr_head_oid,
-                live: &result.head,
-                shared,
-                merge: text_at(pr, "/potentialMergeCommit/oid"),
-            };
             let read = |fetch: &'a mut _| {
                 let rows = action_rows("workflow_runs", Query::Runs, fetch);
                 (fetch, rows)
+            };
+            let scan = |shared, keys: &BTreeSet<u64>, rows: &BTreeMap<u64, Value>| {
+                action_events(pr, &origin, repo, shared, keys, rows)
             };
             verified_snapshot::evaluate_required(
                 contexts,
                 &revision,
                 read,
-                |keys, rows| action_events(pr, &origin, repo, shared, keys, rows),
+                scan,
                 |fetch, run, attempt| {
                     let page = action_rows("jobs", |page| Query::Jobs(run, attempt, page), fetch);
                     (fetch, page)
@@ -498,7 +495,7 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                         job["conclusion"].as_str(),
                     )
                 },
-                |delivered, events, listing| {
+                |delivered, events, listing, revision| {
                     verified_snapshot::report_pin(
                         delivered,
                         events,
@@ -515,10 +512,10 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                         args.values.contains_key("--run"),
                         prior,
                         || args.run_id(),
-                        &revision,
+                        revision,
                         read,
                         |row| row["workflow_id"].as_u64(),
-                        |workflows, rows| action_events(pr, &origin, repo, shared, workflows, rows),
+                        scan,
                     )
                 },
             )
