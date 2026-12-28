@@ -4796,6 +4796,72 @@ mod pr_event {
     }
 
     #[test]
+    fn selected_run_fallback_uses_the_same_head_sharing_decision() {
+        let args = [&WATCH[..], &["--run", "857"]].concat();
+        let mut selected = run(42, 857);
+        selected["workflow_id"] = json!(8);
+        selected["referenced_workflows"] = json!([]);
+        selected["pull_requests"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        let mut view = push_run();
+        view["workflowDatabaseId"] = json!(8);
+        view["event"] = json!("pull_request");
+        view["headBranch"] = json!("integration/change");
+        view["headSha"] = json!(HEAD);
+        view["status"] = json!("completed");
+        view["conclusion"] = json!("success");
+        view["attempt"] = json!(1);
+
+        // Workflow 7 cannot satisfy the PR. Only workflow 8 has a single matching link.
+        for (shared, delayed) in [(true, false), (true, true), (false, false)] {
+            let mut raw = observation(false);
+            if shared {
+                raw["data"]["repository"]["object"]["associatedPullRequests"]["totalCount"] =
+                    json!(2);
+            }
+            if delayed {
+                raw["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+            }
+            let host = Host::new(vec![
+                api(raw),
+                runs(vec![selected.clone(), run(43, 500)]),
+                run_view(&view),
+                api(observation(false)),
+                runs(vec![run(42, 500)]),
+            ]);
+            let (exit, result) = host.watch(&args, b"");
+            let calls = host.calls();
+            if shared {
+                assert_eq!(
+                    (exit, result["outcome"].as_str()),
+                    (2, Some("unknown")),
+                    "{result}"
+                );
+                assert_eq!(
+                    result["error"], "missing Actions merge evidence",
+                    "{result}"
+                );
+                assert_eq!(result["checks"], json!([]));
+                assert_eq!(calls.len(), 2);
+            } else {
+                assert_eq!(
+                    (exit, result["outcome"].as_str()),
+                    (0, Some("passed")),
+                    "{result}"
+                );
+                assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+                assert_eq!(calls.len(), 5);
+                assert_eq!(calls[2]["args"][2], "857");
+                assert_eq!(calls[2]["stdin"], "");
+            }
+            assert_eq!(result["receipts"].as_array().unwrap().len(), calls.len());
+            assert!(host.waits().is_empty());
+        }
+    }
+
+    #[test]
     fn selected_run_scan_failure_survives_both_listing_paths() {
         let args = [&WATCH[..], &["--run", "857"]].concat();
         for delayed in [false, true] {

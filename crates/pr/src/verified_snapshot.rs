@@ -4242,6 +4242,28 @@ pub(crate) fn shared_head(target: &Target, source: &str, branch: Association, co
     !branch.unique(target, false) || !commit.unique(target, !same_text(source, target.repo))
 }
 
+/// Both Actions scans must use the association decision for this page.
+/// Only the merge object supplies the optional revision checked before a read.
+pub(crate) fn run_revision<'a,T:'a,A,F>(
+    target:&Target<'a>, origin:&RunSource<'a>, page:&PageIdentity<'a,T>, project:A, text:F,
+) -> (rev:RunRevision<'a>)
+    where A:Fn(&'a T) -> Association<'a>, F:FnOnce(&'a T,&'static str) -> Option<&'a str>,
+    requires project.requires((page.branch_prs,)), project.requires((page.commit_prs,)),
+        text.requires((page.merge,"/oid")),
+    ensures rev.pr_head == target.recorded, rev.live == origin.head,
+        text.ensures((page.merge,"/oid"),rev.merge),
+        exists|branch:Association<'a>,commit:Association<'a>|
+            #[trigger] project.ensures((page.branch_prs,),branch)
+            && #[trigger] project.ensures((page.commit_prs,),commit)
+            && rev.shared == (!branch.identifies(target,false)
+                || !commit.identifies(target,origin.head_repository@ != target.repo@)),
+{
+    let branch = project(page.branch_prs);
+    let commit = project(page.commit_prs);
+    let shared = shared_head(target,origin.head_repository,branch,commit);
+    RunRevision { pr_head:target.recorded, live:origin.head, shared, merge:text(page.merge,"/oid") }
+}
+
 impl<'a,T> RollupInput<'a,T> {
     pub open spec fn stop(&self) -> Option<&'static str> {
         if self.observed@ != self.head@ { Some("stale") }
@@ -7691,8 +7713,8 @@ pub struct ContextState<'a,T,S> {
 }
 
 pub struct RunRevision<'a> {
-    pub pr_head: &'a String,
-    pub live: &'a String,
+    pub pr_head: &'a str,
+    pub live: &'a str,
     pub shared: bool,
     pub merge: Option<&'a str>,
 }
@@ -8312,10 +8334,10 @@ pub open spec fn pinned(events: &Events, id: u64, result: PinResult) -> bool {
 /// a present zero goes through the normal workflow scan, not the missing-field path.
 #[verifier::prophetic]
 pub open spec fn pin_from_rows<R, W, A>(
-    rows: &BTreeMap<u64,R>, id: u64, workflow: W, scan: A, result: PinResult,
+    rows: &BTreeMap<u64,R>, id: u64, shared: bool, workflow: W, scan: A, result: PinResult,
 ) -> bool
     where W: FnOnce(&R) -> Option<u64>,
-          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
 {
     if !rows@.contains_key(id) {
         result matches Err(e) && e@ == "missing selected Actions workflow"@
@@ -8323,7 +8345,7 @@ pub open spec fn pin_from_rows<R, W, A>(
         None => result matches Err(e) && e@ == "missing selected Actions workflow"@,
         Some(key) => exists|keys:BTreeSet<u64>, index:Result<Events,String>|
             btree_set_inv(&keys) && keys@ == Set::<u64>::empty().insert(key)
-            && #[trigger] scan.ensures((&keys,rows),index)
+            && #[trigger] scan.ensures((shared,&keys,rows),index)
             && match index {
                 Err(e) => result == Err::<Pin,String>(e),
                 Ok(events) => pinned(&events, id, result),
@@ -8341,16 +8363,16 @@ fn checked_pin(events: &Events, id: u64) -> (result: PinResult)
     }
 }
 
-fn listed_pin<R, W, A>(rows: &BTreeMap<u64,R>, id: u64, workflow: W, scan: A)
+fn listed_pin<R, W, A>(rows: &BTreeMap<u64,R>, id: u64, shared: bool, workflow: W, scan: A)
     -> (result: PinResult)
     where W: FnOnce(&R) -> Option<u64>,
-          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
     requires btree_map_inv(rows), forall|row:&R| workflow.requires((row,)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>|
-            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((keys,data)),
+            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((shared,keys,data)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>, events:Events|
-            scan.ensures((keys,data),Ok(events)) ==> events.valid(),
-    ensures pin_from_rows(rows, id, workflow, scan, result),
+            scan.ensures((shared,keys,data),Ok(events)) ==> events.valid(),
+    ensures pin_from_rows(rows, id, shared, workflow, scan, result),
 {
     let w = match rows.get(&id) { Some(row) => workflow(row), None => None };
     assert(rows@.contains_key(id) ==> workflow.ensures((&rows@[id],),w));
@@ -8360,12 +8382,12 @@ fn listed_pin<R, W, A>(rows: &BTreeMap<u64,R>, id: u64, workflow: W, scan: A)
     };
     let mut keys = BTreeSet::new();
     keys.insert(key);
-    let index = scan(&keys, rows);
+    let index = scan(shared, &keys, rows);
     let result = match index {
         Err(e) => Err(e),
         Ok(events) => checked_pin(&events, id),
     };
-    assert(scan.ensures((&keys, rows),index));
+    assert(scan.ensures((shared,&keys, rows),index));
     assert(keys@ == Set::<u64>::empty().insert(key));
     result
 }
@@ -8462,7 +8484,7 @@ fn read_runs<R,S,L>(rev: &RunRevision, source: S, read: L)
     ensures if rev.current() { read.ensures((source,),out) }
         else { out.0 == source && (out.1 matches Err(e) && e@ == "missing current merge revision"@) },
 {
-    if *rev.pr_head != *rev.live || (rev.shared && !match rev.merge {
+    if rev.pr_head != rev.live || (rev.shared && !match rev.merge {
         Some(oid) => valid_sha_text(oid),
         None => false,
     }) {
@@ -8479,7 +8501,7 @@ pub open spec fn initial_observation<K,R,S,L,A>(
     workflows: &BTreeSet<u64>, rev: &RunRevision, source: S, read: L, scan: A, out: InitialRuns<S,R>,
 ) -> bool
     where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
-          A: FnOnce(&BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
 {
     if !suites_complete(suites@,owners@) {
         out.0 == source && (out.1 matches Err(e) && e@ == "latest check missing from complete rollup"@)
@@ -8490,11 +8512,11 @@ pub open spec fn initial_observation<K,R,S,L,A>(
     } else {
         match out.1 {
             Ok((events,Some(rows))) => read.ensures((source,),(out.0,Ok(rows)))
-                && scan.ensures((workflows,&rows),Ok(events)),
+                && scan.ensures((rev.shared,workflows,&rows),Ok(events)),
             Ok((_,None)) => false,
             Err(e) => read.ensures((source,),(out.0,Err(e))) ||
                 exists|rows:BTreeMap<u64,R>| #[trigger] read.ensures((source,),(out.0,Ok(rows)))
-                    && scan.ensures((workflows,&rows),Err(e)),
+                    && scan.ensures((rev.shared,workflows,&rows),Err(e)),
         }
     }
 }
@@ -8505,12 +8527,12 @@ pub(crate) fn initial_runs<K,R,S,L,A>(
     workflows: &BTreeSet<u64>, rev: &RunRevision, source: S, read: L, scan: A,
 ) -> (out: InitialRuns<S,R>)
     where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
-          A: FnOnce(&BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
     requires btree_map_inv(suites), btree_map_inv(owners), btree_set_inv(workflows),
         suites_complete(suites@,owners@) && !workflows@.is_empty() && rev.current() ==> read.requires((source,)),
         forall|next:S, rows:BTreeMap<u64,R>| read.ensures((source,),(next,Ok(rows)))
-            ==> btree_map_inv(&rows) && scan.requires((workflows,&rows)),
-        forall|rows:&BTreeMap<u64,R>, events:Events| scan.ensures((workflows,rows),Ok(events)) ==> events.valid(),
+            ==> btree_map_inv(&rows) && scan.requires((rev.shared,workflows,&rows)),
+        forall|rows:&BTreeMap<u64,R>, events:Events| scan.ensures((rev.shared,workflows,rows),Ok(events)) ==> events.valid(),
     ensures
         out.1 matches Ok((events,m)) ==> events.valid() && (m matches Some(rows) ==> btree_map_inv(&rows)),
         initial_observation(suites,owners,workflows,rev,source,read,scan,out),
@@ -8528,8 +8550,8 @@ pub(crate) fn initial_runs<K,R,S,L,A>(
         Ok(rows) => rows,
     };
     assert(read.ensures((source,),(next,Ok(rows))));
-    let index = scan(workflows, &rows);
-    assert(scan.ensures((workflows,&rows),index));
+    let index = scan(rev.shared, workflows, &rows);
+    assert(scan.ensures((rev.shared,workflows,&rows),index));
     (next, match index {
         Err(e) => Err(e),
         Ok(events) => Ok((events,Some(rows))),
@@ -8540,12 +8562,12 @@ pub(crate) fn initial_runs<K,R,S,L,A>(
 /// Only a successful scan gives the report builder its updated reader and jobs.
 #[verifier::prophetic]
 pub open spec fn required_delivery<'a,S,R,J,I,P,F>(
-    rows: Seq<RequiredRow<'a>>, initial: InitialRuns<S,R>,
+    rows: Seq<RequiredRow<'a>>, rev: &RunRevision, initial: InitialRuns<S,R>,
     jobs:J, identity:I, project:P, finish:F, out:PinResult,
 ) -> bool
     where J: Fn(S,u64,u64) -> JobPage<S,R>, I: Fn(&R) -> JobIdentity,
           P: Fn(&R) -> JobFields<'_>,
-          F: FnOnce(Delivery<'a,S,R>,Events,Option<BTreeMap<u64,R>>) -> PinResult,
+          F: FnOnce(Delivery<'a,S,R>,Events,Option<BTreeMap<u64,R>>,&RunRevision) -> PinResult,
 {
     match initial.1 {
         Err(e) => out == Err::<Pin,String>(e),
@@ -8556,7 +8578,7 @@ pub open spec fn required_delivery<'a,S,R,J,I,P,F>(
             && start.valid() && start.empty(initial.0)
             && match result {
                 Err(e) => out == Err::<Pin,String>(e),
-                Ok(d) => d.valid() && finish.requires((d,events,listing)) && finish.ensures((d,events,listing),out),
+                Ok(d) => d.valid() && finish.requires((d,events,listing,rev)) && finish.ensures((d,events,listing,rev),out),
             },
     }
 }
@@ -8566,26 +8588,26 @@ pub(crate) fn evaluate_required<'a,T,S,R,L,A,J,I,P,F>(
     jobs:J, identity:I, project:P, finish:F,
 ) -> (out: PinResult)
     where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
-          A: FnOnce(&BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>,&BTreeMap<u64,R>) -> Result<Events,String>,
           J: Fn(S,u64,u64) -> JobPage<S,R> + Copy, I: Fn(&R) -> JobIdentity + Copy,
           P: Fn(&R) -> JobFields<'_> + Copy,
-          F: FnOnce(Delivery<'a,S,R>,Events,Option<BTreeMap<u64,R>>) -> PinResult,
+          F: FnOnce(Delivery<'a,S,R>,Events,Option<BTreeMap<u64,R>>,&RunRevision) -> PinResult,
     requires
         contexts matches Ok(c) ==> c.valid(),
         forall|s:S| read.requires((s,)),
         forall|s:S,t:S,m:BTreeMap<u64,R>| read.ensures((s,),(t,Ok(m))) ==> btree_map_inv(&m),
         forall|k:&BTreeSet<u64>,m:&BTreeMap<u64,R>|
-            btree_set_inv(k) && btree_map_inv(m) ==> scan.requires((k,m)),
-        forall|k:&BTreeSet<u64>,m:&BTreeMap<u64,R>,ev:Events| scan.ensures((k,m),Ok(ev)) ==> ev.valid(),
+            btree_set_inv(k) && btree_map_inv(m) ==> scan.requires((rev.shared,k,m)),
+        forall|k:&BTreeSet<u64>,m:&BTreeMap<u64,R>,ev:Events| scan.ensures((rev.shared,k,m),Ok(ev)) ==> ev.valid(),
         job_reader(jobs,identity,project),
         forall|d:Delivery<'a,S,R>, ev:Events, m:Option<BTreeMap<u64,R>>|
             d.valid() && ev.valid() && (m matches Some(page) ==> btree_map_inv(&page))
-                ==> finish.requires((d,ev,m)),
+                ==> finish.requires((d,ev,m,rev)),
     ensures match contexts {
         Err(e) => out == Err::<Pin,String>(e),
         Ok(c) => exists|initial:InitialRuns<S,R>|
             #[trigger] initial_observation(&c.suites,&c.owners,&c.workflows,rev,c.source,read,scan,initial)
-            && required_delivery(c.rows@,initial,jobs,identity,project,finish,out),
+            && required_delivery(c.rows@,rev,initial,jobs,identity,project,finish,out),
     },
 {
     let ContextState { source, owners, suites, rows, workflows, .. } = match contexts {
@@ -8600,7 +8622,7 @@ pub(crate) fn evaluate_required<'a,T,S,R,L,A,J,I,P,F>(
     let start = start_delivery(initial.0);
     match deliver_required(&events,&rows,start,jobs,identity,project) {
         Err(e) => Err(e),
-        Ok(d) => finish(d,events,listing),
+        Ok(d) => finish(d,events,listing,rev),
     }
 }
 
@@ -8610,17 +8632,17 @@ pub open spec fn pin_lookup<R,S,L,W,A>(
 ) -> bool
     where L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
           W: FnOnce(&R) -> Option<u64>,
-          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
 {
     if s.events.runs@.contains_key(id) {
         out.0 == source && pinned(&s.events, id, out.1)
     } else { match s.listing {
-        Some(rows) => out.0 == source && pin_from_rows(&rows, id, workflow, scan, out.1),
+        Some(rows) => out.0 == source && pin_from_rows(&rows, id, rev.shared, workflow, scan, out.1),
         None if !rev.current() => out.0 == source && (out.1 matches Err(e) && e@ == "missing current merge revision"@),
         None => exists|page: Result<BTreeMap<u64,R>,String>|
             #[trigger] read.ensures((source,),(out.0,page)) && match page {
                 Err(e) => out.1 == Err::<Pin,String>(e),
-                Ok(rows) => pin_from_rows(&rows, id, workflow, scan, out.1),
+                Ok(rows) => pin_from_rows(&rows, id, rev.shared, workflow, scan, out.1),
             },
     }}
 }
@@ -8633,7 +8655,7 @@ pub open spec fn pin_resolution<R,S,I,L,W,A>(
     where I: FnOnce() -> Result<u64,String>,
           L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
           W: FnOnce(&R) -> Option<u64>,
-          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
 {
     if !s.select { out == (source, Ok::<Pin,String>(prior)) }
     else { exists|request:Result<u64,String>| #[trigger] get_id.ensures((),request)
@@ -8652,7 +8674,7 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
     where I: FnOnce() -> Result<u64,String>,
           L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
           W: FnOnce(&R) -> Option<u64>,
-          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
     requires s.events.valid(), s.listing matches Some(m) ==> btree_map_inv(&m),
         s.select ==> get_id.requires(()),
         forall|id:u64| s.select && s.listing.is_none() && get_id.ensures((),Ok(id))
@@ -8660,9 +8682,9 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
         forall|next:S, m:BTreeMap<u64,R>| read.ensures((source,),(next,Ok(m))) ==> btree_map_inv(&m),
         forall|row:&R| workflow.requires((row,)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>|
-            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((keys,data)),
+            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((rev.shared,keys,data)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>, events:Events|
-            scan.ensures((keys,data),Ok(events)) ==> events.valid(),
+            scan.ensures((rev.shared,keys,data),Ok(events)) ==> events.valid(),
     ensures pin_resolution(&s,prior,get_id,rev,source,read,workflow,scan,out),
 {
     if !s.select { return (source, Ok(prior)); }
@@ -8682,8 +8704,8 @@ pub(crate) fn resolve_pin<R,S,I,L,W,A>(
     };
     assert(get_id.ensures((), Ok(id)));
     assert(s.listing.is_none() ==> rev.current() && read.ensures((source,),(next,Ok(rows))));
-    let result = listed_pin(&rows, id, workflow, scan);
-    assert(pin_from_rows(&rows, id, workflow, scan, result));
+    let result = listed_pin(&rows, id, rev.shared, workflow, scan);
+    assert(pin_from_rows(&rows, id, rev.shared, workflow, scan, result));
     assert(pin_lookup(&s, id, rev, source, read, workflow, scan, (next, result)));
     (next, result)
 }
@@ -8700,16 +8722,16 @@ pub(crate) fn report_pin<'a,S,R,T,F,I,L,W,A>(
           I: FnOnce() -> Result<u64,String>,
           L: FnOnce(S) -> (S,Result<BTreeMap<u64,R>,String>),
           W: FnOnce(&R) -> Option<u64>,
-          A: FnOnce(&BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
+          A: FnOnce(bool, &BTreeSet<u64>, &BTreeMap<u64,R>) -> Result<Events,String>,
     requires delivered.valid(), events.valid(), listing matches Some(m) ==> btree_map_inv(&m),
         forall|name: &String, raw: &'a str| project.requires((name,raw)),
         get_id.requires(()), read.requires((delivered.source,)),
         forall|next:S, m:BTreeMap<u64,R>| read.ensures((delivered.source,),(next,Ok(m))) ==> btree_map_inv(&m),
         forall|row:&R| workflow.requires((row,)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>|
-            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((keys,data)),
+            btree_set_inv(keys) && btree_map_inv(data) ==> scan.requires((rev.shared,keys,data)),
         forall|keys:&BTreeSet<u64>, data:&BTreeMap<u64,R>, events:Events|
-            scan.ensures((keys,data),Ok(events)) ==> events.valid(),
+            scan.ensures((rev.shared,keys,data),Ok(events)) ==> events.valid(),
     ensures exists|checks:RequiredChecks<'a>, report:Result<Selection<R>, &'a str>|
         #[trigger] required_report(names,&delivered.jobs,&delivered.checks,&checks,legacy,state,mergeable,
             old(rows)@,final(rows)@,project,*final(empty),*old(outcome),*final(outcome),
