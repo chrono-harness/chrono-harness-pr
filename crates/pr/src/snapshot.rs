@@ -125,38 +125,27 @@ pub(crate) fn sha(value: &str) -> bool {
 pub(crate) type Snapshot = verified_snapshot::PrSnapshot<Value>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 253135567e86f6bef803cf8150c82a89be30880a15f9ae7751d3269a3ce1022b Supply typed JSON reads, the expected URL and Rust trim to detail_fields and the verified snapshot readers.
+// verus-boundary a8527cc42cbc5086bbe9909fff1d08172dd59df0ca5d7b93be0d2bef158dd912 Supply repository validation, JSON pointer and typed field reads, Rust trim and URL rendering to decode_snapshot.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
     base: &str,
     number: u64,
 ) -> Result<Snapshot, String> {
-    repository(value, repo)?;
-    let pr = &value["data"]["repository"]["pullRequest"];
-    let source = verified_snapshot::read_pr_source(pr["number"].as_u64(), number, base, |path| {
-        text_at(pr, path)
-    })?;
-    let revision =
-        verified_snapshot::check_revision(verified_snapshot::revision_fields(pr, text_at))?;
-    let details = verified_snapshot::check_details(
-        verified_snapshot::detail_fields(
-            pr,
-            text_at,
-            |value, key| value.get(key).map(Value::is_null),
-            |value, key| value[key].as_bool(),
-            str::trim,
-        ),
-        &format!("https://github.com/{repo}/pull/{number}"),
-        revision.state,
-    )?;
-    Ok(verified_snapshot::new_snapshot(
+    verified_snapshot::decode_snapshot(
+        value,
+        repo,
+        base,
         number,
-        pr["id"].as_str(),
-        source,
-        revision,
-        details,
-    ))
+        repository,
+        |raw, path| raw.pointer(path).unwrap_or(&Value::Null),
+        |pr, key| pr[key].as_u64(),
+        text_at,
+        |pr, key| pr.get(key).map(Value::is_null),
+        |pr, key| pr[key].as_bool(),
+        str::trim,
+        |repo, number| format!("https://github.com/{repo}/pull/{number}"),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

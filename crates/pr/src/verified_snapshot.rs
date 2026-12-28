@@ -221,8 +221,42 @@ mod snapshot_input {
         pub protected: bool,
         pub bind: bool,
     }
+    pub struct RevisionFields<'a> {
+        pub base: Option<&'a str>,
+        pub mergeable: Option<&'a str>,
+        pub head: Option<&'a str>,
+        pub state: Option<&'a str>,
+        pub live_base: Option<&'a str>,
+        pub live_head: Option<&'a str>,
+    }
+    pub struct CheckedRevision<'a> {
+        pub recorded_base: &'a str,
+        pub recorded_head: &'a str,
+        pub base: &'a str,
+        pub head: &'a str,
+        pub state: &'a str,
+        pub mergeable: &'a str,
+    }
+    /// Observations on the same PR after its recorded and live commits have
+    /// been checked. Null is distinct from an absent merge or queue field.
+    pub struct PrDetails<'a> {
+        pub url: Option<&'a str>,
+        pub merge_null: bool,
+        pub merge_oid: Option<&'a str>,
+        pub queue_null: bool,
+        pub enabled_at: Option<&'a str>,
+        pub branch: Option<&'a str>,
+        pub draft: Option<bool>,
+    }
+    pub struct CheckedDetails<'a> {
+        pub url: &'a str,
+        pub merge_commit: Option<&'a str>,
+        pub auto_merge_enabled: bool,
+        pub branch: &'a str,
+        pub draft: bool,
+    }
 }
-pub(crate) use self::snapshot_input::SnapshotPlan;
+pub(crate) use self::snapshot_input::{SnapshotPlan, RevisionFields, CheckedRevision, PrDetails, CheckedDetails};
 
 pub(crate) fn snapshot_plan<'a, V: FnOnce(&'a str) -> bool>(
     state: &str, protected: bool, live: &str, recorded: &str,
@@ -813,54 +847,62 @@ pub(crate) fn repository_response<'a, T: 'a, F: FnOnce(&'a T, &'static str) -> O
     }
 }
 
+#[verifier::prophetic]
+pub open spec fn source_read<'a,T:'a,F:Fn(&'a T,&'static str) -> Option<&'a str>>(
+    pr:&'a T, observed:Option<u64>, number:u64, expected:&str, text:F, out:Result<&'a str,&'static str>,
+) -> bool {
+    let mismatch = Err::<&str, &str>("PR number, base or head repository mismatch");
+    if observed != Some(number) { out == mismatch }
+    else { exists|b: Option<&'a str>| #[trigger] text.ensures((pr,"/baseRefName"), b) &&
+        match b {
+            None => out == Err::<&str, &str>("invalid remote field /baseRefName"),
+            Some(base) if base@ != expected@ => out == mismatch,
+            Some(_) => exists|s: Option<&'a str>|
+                #[trigger] text.ensures((pr,"/headRepository/nameWithOwner"), s)
+                && out == match s {
+                    None => Err("invalid remote field /headRepository/nameWithOwner"),
+                    Some(repo) if source_name(repo.spec_bytes()) => Ok(repo),
+                    Some(_) => Err("invalid PR head repository"),
+                },
+        }
+    }
+}
+
 /// An unrelated number must not trigger a read of the requested PR's base.
 /// Only after both match can the source repository identify a fork.
-pub(crate) fn read_pr_source<'a, F: Fn(&'static str) -> Option<&'a str>>(
-    observed: Option<u64>, number: u64, expected: &str, text: F,
+pub(crate) fn read_pr_source<'a, T:'a, F: Fn(&'a T, &'static str) -> Option<&'a str>>(
+    pr:&'a T, observed: Option<u64>, number: u64, expected: &str, text: F,
 ) -> (out: Result<&'a str, &'static str>)
     requires
-        observed == Some(number) ==> text.requires(("/baseRefName",)),
+        observed == Some(number) ==> text.requires((pr, "/baseRefName")),
         forall|base: &'a str| observed == Some(number)
-            && #[trigger] text.ensures(("/baseRefName",), Some(base)) && base@ == expected@
-            ==> text.requires(("/headRepository/nameWithOwner",)),
-    ensures ({
-        let mismatch = Err::<&str, &str>("PR number, base or head repository mismatch");
-        if observed != Some(number) { out == mismatch }
-        else { exists|b: Option<&'a str>| #[trigger] text.ensures(("/baseRefName",), b) &&
-            match b {
-                None => out == Err::<&str, &str>("invalid remote field /baseRefName"),
-                Some(base) if base@ != expected@ => out == mismatch,
-                Some(_) => exists|s: Option<&'a str>|
-                    #[trigger] text.ensures(("/headRepository/nameWithOwner",), s)
-                    && out == match s {
-                        None => Err("invalid remote field /headRepository/nameWithOwner"),
-                        Some(repo) if source_name(repo.spec_bytes()) => Ok(repo),
-                        Some(_) => Err("invalid PR head repository"),
-                    },
-            }
-        }
-    }),
+            && #[trigger] text.ensures((pr, "/baseRefName"), Some(base)) && base@ == expected@
+            ==> text.requires((pr, "/headRepository/nameWithOwner")),
+    ensures source_read(pr, observed, number, expected, text, out),
 {
     let mismatch = "PR number, base or head repository mismatch";
     if !matches_pr_number(observed, number) { return Err(mismatch); }
-    let base_name = text("/baseRefName");
-    assert(text.ensures(("/baseRefName",), base_name));
+    let base_name = text(pr, "/baseRefName");
+    assert(text.ensures((pr, "/baseRefName"), base_name));
     let Some(base) = base_name else { return Err("invalid remote field /baseRefName"); };
     if !same_text(base, expected) { return Err(mismatch); }
-    let source = text("/headRepository/nameWithOwner");
-    assert(text.ensures(("/headRepository/nameWithOwner",), source));
+    let source = text(pr, "/headRepository/nameWithOwner");
+    assert(text.ensures((pr, "/headRepository/nameWithOwner"), source));
     let Some(repo) = source else { return Err("invalid remote field /headRepository/nameWithOwner"); };
     if !head_repository_name(repo.as_bytes()) { return Err("invalid PR head repository"); }
     Ok(repo)
 }
 
-pub(crate) struct RevisionFields<'a> {
-    pub base: Option<&'a str>,
-    pub mergeable: Option<&'a str>,
-    pub head: Option<&'a str>,
-    pub state: Option<&'a str>,
-    pub live_base: Option<&'a str>,
-    pub live_head: Option<&'a str>,
+#[verifier::prophetic]
+pub open spec fn revision_read<'a,T:'a,F:Fn(&'a T,&'static str) -> Option<&'a str>>(
+    pr:&'a T, text:F, r:RevisionFields<'a>,
+) -> bool {
+    &&& text.ensures((pr, "/baseRefOid"), r.base)
+    &&& text.ensures((pr, "/mergeable"), r.mergeable)
+    &&& text.ensures((pr, "/headRefOid"), r.head)
+    &&& text.ensures((pr, "/state"), r.state)
+    &&& text.ensures((pr, "/baseRef/target/oid"), r.live_base)
+    &&& text.ensures((pr, "/headRef/target/oid"), r.live_head)
 }
 
 /// The JSON reader projects strings without assigning meaning to missing fields.
@@ -868,13 +910,7 @@ pub(crate) fn revision_fields<'a, T: 'a, F: Fn(&'a T, &'static str) -> Option<&'
     pr: &'a T, text: F,
 ) -> (r: RevisionFields<'a>)
     requires forall|path: &'static str| text.requires((pr, path)),
-    ensures
-        text.ensures((pr, "/baseRefOid"), r.base),
-        text.ensures((pr, "/mergeable"), r.mergeable),
-        text.ensures((pr, "/headRefOid"), r.head),
-        text.ensures((pr, "/state"), r.state),
-        text.ensures((pr, "/baseRef/target/oid"), r.live_base),
-        text.ensures((pr, "/headRef/target/oid"), r.live_head),
+    ensures revision_read(pr, text, r),
 {
     RevisionFields {
         base: text(pr, "/baseRefOid"),
@@ -886,20 +922,8 @@ pub(crate) fn revision_fields<'a, T: 'a, F: Fn(&'a T, &'static str) -> Option<&'
     }
 }
 
-pub(crate) struct CheckedRevision<'a> {
-    pub recorded_base: &'a str,
-    pub recorded_head: &'a str,
-    pub base: &'a str,
-    pub head: &'a str,
-    pub state: &'a str,
-    pub mergeable: &'a str,
-}
-
-/// Both recorded base fields are required before validating their contents.
-/// A valid live tip cannot vouch for a malformed recorded revision.
-pub(crate) fn check_revision<'a>(p: RevisionFields<'a>)
-    -> (out: Result<CheckedRevision<'a>, &'static str>)
-    ensures out == match (p.base, p.mergeable, p.head, p.state) {
+pub open spec fn revision_result<'a>(p:RevisionFields<'a>) -> Result<CheckedRevision<'a>,&'static str> {
+    match (p.base, p.mergeable, p.head, p.state) {
         (None, _, _, _) => Err("invalid remote field /baseRefOid"),
         (_, None, _, _) => Err("invalid remote field /mergeable"),
         (Some(b), Some(m), _, _) if !base_and_mergeability(b, m) =>
@@ -915,7 +939,14 @@ pub(crate) fn check_revision<'a>(p: RevisionFields<'a>)
                     recorded_base, recorded_head, base, head, state, mergeable,
                 }),
             },
-    },
+    }
+}
+
+/// Both recorded base fields are required before validating their contents.
+/// A valid live tip cannot vouch for a malformed recorded revision.
+pub(crate) fn check_revision<'a>(p: RevisionFields<'a>)
+    -> (out: Result<CheckedRevision<'a>, &'static str>)
+    ensures out == revision_result(p),
 {
     let Some(recorded_base) = p.base else { return Err("invalid remote field /baseRefOid"); };
     let Some(mergeable) = p.mergeable else { return Err("invalid remote field /mergeable"); };
@@ -935,29 +966,35 @@ pub(crate) fn check_revision<'a>(p: RevisionFields<'a>)
     Ok(CheckedRevision { recorded_base, recorded_head, base, head, state, mergeable })
 }
 
+pub open spec fn initialized_snapshot<T>(
+    number:u64, id:Option<&str>, source:&str, revision:CheckedRevision, details:CheckedDetails,
+    snap:PrSnapshot<T>,
+) -> bool {
+    &&& snap.number == number
+    &&& match id {
+        None => snap.node_id.is_none(),
+        Some(node) => snap.node_id matches Some(s) && s@ == node@,
+    }
+    &&& snap.head_repository@ == source@ && snap.state@ == revision.state@
+    &&& snap.pr_base_oid@ == revision.recorded_base@ && snap.pr_head_oid@ == revision.recorded_head@
+    &&& snap.base_oid@ == revision.base@ && snap.head@ == revision.head@
+    &&& snap.mergeable@ == revision.mergeable@ && snap.url@ == details.url@
+    &&& snap.branch@ == details.branch@ && snap.draft == details.draft
+    &&& snap.auto_merge_enabled == details.auto_merge_enabled
+    &&& match details.merge_commit {
+        None => snap.merge_commit.is_none(),
+        Some(commit) => snap.merge_commit matches Some(s) && s@ == commit@,
+    }
+    &&& snap.checks@.len() == 0 && !snap.empty_latest && !snap.defer_queue
+    &&& snap.run_pin.is_none() && snap.outcome@ == "pending"@
+}
+
 /// Keep both recorded OIDs for protected checks even when an open PR uses
 /// the current tips. Check results and pins belong to the subsequent rollup.
 pub(crate) fn new_snapshot<T>(
     number: u64, id: Option<&str>, source: &str, revision: CheckedRevision, details: CheckedDetails,
 ) -> (snap: PrSnapshot<T>)
-    ensures
-        snap.number == number,
-        match id {
-            None => snap.node_id.is_none(),
-            Some(node) => snap.node_id matches Some(s) && s@ == node@,
-        },
-        snap.head_repository@ == source@, snap.state@ == revision.state@,
-        snap.pr_base_oid@ == revision.recorded_base@, snap.pr_head_oid@ == revision.recorded_head@,
-        snap.base_oid@ == revision.base@, snap.head@ == revision.head@,
-        snap.mergeable@ == revision.mergeable@, snap.url@ == details.url@,
-        snap.branch@ == details.branch@, snap.draft == details.draft,
-        snap.auto_merge_enabled == details.auto_merge_enabled,
-        match details.merge_commit {
-            None => snap.merge_commit.is_none(),
-            Some(commit) => snap.merge_commit matches Some(s) && s@ == commit@,
-        },
-        snap.checks@.len() == 0, !snap.empty_latest, !snap.defer_queue,
-        snap.run_pin.is_none(), snap.outcome@ == "pending"@,
+    ensures initialized_snapshot(number, id, source, revision, details, snap),
 {
     PrSnapshot {
         number,
@@ -1027,16 +1064,26 @@ pub(crate) fn auto_merge_request(null: bool, trimmed_at: Option<&str>)
     }
 }
 
-/// Observations on the same PR after its recorded and live commits have
-/// been checked. Null is distinct from an absent merge or queue field.
-pub(crate) struct PrDetails<'a> {
-    pub url: Option<&'a str>,
-    pub merge_null: bool,
-    pub merge_oid: Option<&'a str>,
-    pub queue_null: bool,
-    pub enabled_at: Option<&'a str>,
-    pub branch: Option<&'a str>,
-    pub draft: Option<bool>,
+#[verifier::prophetic]
+pub open spec fn detail_read<'a,T:'a,F,N,D,H>(
+    pr:&'a T, text:F, null:N, draft:D, trim:H, r:PrDetails<'a>,
+) -> bool
+    where F:Fn(&'a T,&'static str) -> Option<&'a str>,
+          N:Fn(&'a T,&'static str) -> Option<bool>,
+          D:FnOnce(&'a T,&'static str) -> Option<bool>,
+          H:FnOnce(&'a str) -> &'a str,
+{
+    &&& text.ensures((pr,"/url"),r.url)
+    &&& exists|v:Option<bool>| #[trigger] null.ensures((pr,"mergeCommit"),v) && r.merge_null == (v == Some(true))
+    &&& text.ensures((pr,"/mergeCommit/oid"),r.merge_oid)
+    &&& exists|v:Option<bool>| #[trigger] null.ensures((pr,"autoMergeRequest"),v) && r.queue_null == (v == Some(true))
+    &&& match r.enabled_at {
+        None => text.ensures((pr,"/autoMergeRequest/enabledAt"),None),
+        Some(t) => exists|s:&'a str| #[trigger] text.ensures((pr,"/autoMergeRequest/enabledAt"),Some(s))
+            && trim.ensures((s,),t),
+    }
+    &&& text.ensures((pr,"/headRefName"),r.branch)
+    &&& draft.ensures((pr,"isDraft"),r.draft)
 }
 
 /// Observe the two nullable objects separately on this PR. An absent key
@@ -1053,18 +1100,7 @@ pub(crate) fn detail_fields<'a,T:'a,F,N,D,H>(
         draft.requires((pr,"isDraft")),
         forall|s:&'a str| #[trigger] text.ensures((pr,"/autoMergeRequest/enabledAt"),Some(s))
             ==> trim.requires((s,)),
-    ensures
-        text.ensures((pr,"/url"),r.url),
-        exists|v:Option<bool>| #[trigger] null.ensures((pr,"mergeCommit"),v) && r.merge_null == (v == Some(true)),
-        text.ensures((pr,"/mergeCommit/oid"),r.merge_oid),
-        exists|v:Option<bool>| #[trigger] null.ensures((pr,"autoMergeRequest"),v) && r.queue_null == (v == Some(true)),
-        match r.enabled_at {
-            None => text.ensures((pr,"/autoMergeRequest/enabledAt"),None),
-            Some(t) => exists|s:&'a str| #[trigger] text.ensures((pr,"/autoMergeRequest/enabledAt"),Some(s))
-                && trim.ensures((s,),t),
-        },
-        text.ensures((pr,"/headRefName"),r.branch),
-        draft.ensures((pr,"isDraft"),r.draft),
+    ensures detail_read(pr, text, null, draft, trim, r),
 {
     let actual = null(pr,"mergeCommit");
     let queue = null(pr,"autoMergeRequest");
@@ -1081,20 +1117,9 @@ pub(crate) fn detail_fields<'a,T:'a,F,N,D,H>(
     }
 }
 
-pub(crate) struct CheckedDetails<'a> {
-    pub url: &'a str,
-    pub merge_commit: Option<&'a str>,
-    pub auto_merge_enabled: bool,
-    pub branch: &'a str,
-    pub draft: bool,
-}
-
-/// Keep the first failing field. In particular, a missing head name wins
-/// over a malformed draft flag on both the initial and continuation reads.
-pub(crate) fn check_details<'a>(p: PrDetails<'a>, expected: &str, state: &str)
-    -> (out: Result<CheckedDetails<'a>, &'static str>)
-    ensures out == if p.url.is_none() { Err("invalid remote field /url") }
-        else if p.url.unwrap()@ != expected@ { Err("PR URL mismatch (only github.com is supported)") }
+pub open spec fn detail_result<'a>(p:PrDetails<'a>, expected:Seq<char>, state:&str) -> Result<CheckedDetails<'a>,&'static str> {
+    if p.url.is_none() { Err("invalid remote field /url") }
+        else if p.url.unwrap()@ != expected { Err("PR URL mismatch (only github.com is supported)") }
         else { match recorded_merge_result(state, p.merge_null, p.merge_oid) {
             Err(e) => Err(e),
             Ok(commit) => match auto_merge_result(p.queue_null, p.enabled_at) {
@@ -1106,7 +1131,14 @@ pub(crate) fn check_details<'a>(p: PrDetails<'a>, expected: &str, state: &str)
                         branch: p.branch.unwrap(), draft: p.draft.unwrap(),
                     }) },
             },
-        }},
+        }}
+}
+
+/// Keep the first failing field. In particular, a missing head name wins
+/// over a malformed draft flag on both the initial and continuation reads.
+pub(crate) fn check_details<'a>(p: PrDetails<'a>, expected: &str, state: &str)
+    -> (out: Result<CheckedDetails<'a>, &'static str>)
+    ensures out == detail_result(p, expected@, state),
 {
     let Some(url) = p.url else { return Err("invalid remote field /url"); };
     if !same_text(url, expected) { return Err("PR URL mismatch (only github.com is supported)"); }
@@ -1121,6 +1153,84 @@ pub(crate) fn check_details<'a>(p: PrDetails<'a>, expected: &str, state: &str)
     let Some(branch) = p.branch else { return Err("invalid remote field /headRefName"); };
     let Some(draft) = p.draft else { return Err("invalid draft state"); };
     Ok(CheckedDetails { url, merge_commit, auto_merge_enabled, branch, draft })
+}
+
+/// Resolve one repository response. The selected node, including its optional
+/// ID, is the only source of PR fields. Keep each earlier rejection intact.
+pub(crate) fn decode_snapshot<'a,T:'a,R,P,U,F,N,D,H,A>(
+    raw:&'a T, repo:&str, base:&str, number:u64,
+    repository:R, node:P, unsigned:U, text:F, null:N, draft:D, trim:H, url:A,
+) -> (out:Result<PrSnapshot<T>,String>)
+    where R:FnOnce(&'a T,&str) -> Result<(),String>,
+          P:FnOnce(&'a T,&'static str) -> &'a T,
+          U:FnOnce(&'a T,&'static str) -> Option<u64>,
+          F:Fn(&'a T,&'static str) -> Option<&'a str> + Copy,
+          N:Fn(&'a T,&'static str) -> Option<bool>,
+          D:FnOnce(&'a T,&'static str) -> Option<bool>,
+          H:FnOnce(&'a str) -> &'a str,
+          A:FnOnce(&str,u64) -> String,
+    requires
+        repository.requires((raw,repo)),
+        forall|r:Result<(),String>| #[trigger] repository.ensures((raw,repo),r) && r.is_ok()
+            ==> node.requires((raw,"/data/repository/pullRequest")),
+        forall|pr:&'a T| #[trigger] node.ensures((raw,"/data/repository/pullRequest"),pr)
+            ==> unsigned.requires((pr,"number")) && forall|k:&'static str| text.requires((pr,k)),
+        forall|pr:&'a T,n:Option<u64>,src:Result<&'a str,&'static str>,fields:RevisionFields<'a>|
+            #[trigger] node.ensures((raw,"/data/repository/pullRequest"),pr)
+            && #[trigger] unsigned.ensures((pr,"number"),n)
+            && #[trigger] source_read(pr,n,number,base,text,src) && src.is_ok()
+            && #[trigger] revision_read(pr,text,fields) && revision_result(fields).is_ok()
+            ==> null.requires((pr,"mergeCommit")) && null.requires((pr,"autoMergeRequest"))
+                && draft.requires((pr,"isDraft")) && url.requires((repo,number))
+                && (forall|s:&'a str| #[trigger] text.ensures((pr,"/autoMergeRequest/enabledAt"),Some(s))
+                    ==> trim.requires((s,))),
+    ensures exists|checked:Result<(),String>| #[trigger] repository.ensures((raw,repo),checked)
+        && match checked {
+            Err(e) => out == Err(e),
+            Ok(()) => exists|pr:&'a T,n:Option<u64>,source:Result<&'a str,&'static str>|
+                #[trigger] node.ensures((raw,"/data/repository/pullRequest"),pr)
+                && #[trigger] unsigned.ensures((pr,"number"),n)
+                && #[trigger] source_read(pr,n,number,base,text,source)
+                && match source {
+                    Err(e) => out matches Err(msg) && msg@ == e@,
+                    Ok(owner) => exists|fields:RevisionFields<'a>| #[trigger] revision_read(pr,text,fields)
+                        && match revision_result(fields) {
+                            Err(e) => out matches Err(msg) && msg@ == e@,
+                            Ok(rev) => exists|p:PrDetails<'a>,expected:String|
+                                #[trigger] detail_read(pr,text,null,draft,trim,p)
+                                && #[trigger] url.ensures((repo,number),expected)
+                                && match detail_result(p,expected@,rev.state) {
+                                    Err(e) => out matches Err(msg) && msg@ == e@,
+                                    Ok(details) => exists|id:Option<&'a str>|
+                                        #[trigger] text.ensures((pr,"/id"),id) &&
+                                        (out matches Ok(s) && initialized_snapshot(number,id,owner,rev,details,s)),
+                                },
+                        },
+                },
+        },
+{
+    let checked = repository(raw,repo);
+    assert(repository.ensures((raw,repo),checked));
+    if let Err(e) = checked { return Err(e); }
+    let pr = node(raw,"/data/repository/pullRequest");
+    assert(node.ensures((raw,"/data/repository/pullRequest"),pr));
+    let observed = unsigned(pr,"number");
+    assert(unsigned.ensures((pr,"number"),observed));
+    let source = match read_pr_source(pr,observed,number,base,text) {
+        Err(e) => return Err(e.to_string()), Ok(s) => s,
+    };
+    let revision = match check_revision(revision_fields(pr,text)) {
+        Err(e) => return Err(e.to_string()), Ok(r) => r,
+    };
+    let fields = detail_fields(pr,text,null,draft,trim);
+    let expected = url(repo,number);
+    assert(url.ensures((repo,number),expected));
+    let details = match check_details(fields,expected.as_str(),revision.state) {
+        Err(e) => return Err(e.to_string()), Ok(d) => d,
+    };
+    let id = text(pr,"/id");
+    assert(text.ensures((pr,"/id"),id));
+    Ok(new_snapshot(number,id,source,revision,details))
 }
 
 pub fn continuation(same_state: bool, same_head: bool, same_branch: bool, same_repo: bool,
@@ -3161,9 +3271,17 @@ pub enum OpenCandidate {
     Reuse(u64),
 }
 
+pub open spec fn candidate_result(count:nat, number:Option<u64>) -> Result<OpenCandidate,&'static str> {
+    if count == 0 { Ok(OpenCandidate::Create) }
+    else if count > 1 { Err("ambiguous existing PRs; no creation attempted") }
+    else if number.is_some() && 1 <= number.unwrap() <= 2147483647 { Ok(OpenCandidate::Reuse(number.unwrap())) }
+    else { Err("invalid existing PR number") }
+}
+
 pub fn open_candidate(count: usize, first_number: Option<u64>)
     -> (choice: Result<OpenCandidate, &'static str>)
     ensures
+        choice == candidate_result(count as nat, first_number),
         match choice {
             Ok(OpenCandidate::Create) => count == 0,
             Ok(OpenCandidate::Reuse(n)) => count == 1 && first_number == Some(n) && 1 <= n <= 2147483647,
@@ -3185,6 +3303,127 @@ pub fn open_candidate(count: usize, first_number: Option<u64>)
             _ => Err("invalid existing PR number"),
         }
     }
+}
+
+/// A qualified listing can contain rows from other forks. Read both fields
+/// before filtering. An unqualified listing asks GitHub for numbers only.
+#[verifier::prophetic]
+pub open spec fn listed_head<'a,T:'a,F:Fn(&'a T,&'static str) -> Option<&'a str>>(
+    row:&'a T, owner:Option<&str>, branch:&str, text:F, out:Result<bool,&'static str>,
+) -> bool {
+    match owner {
+        None => out == Ok(true),
+        Some(requested) => exists|login:Option<&'a str>|
+            #[trigger] text.ensures((row,"/headRepositoryOwner/login"),login) &&
+            match login {
+                None => out == Err("invalid remote field /headRepositoryOwner/login"),
+                Some(who) => exists|name:Option<&'a str>|
+                    #[trigger] text.ensures((row,"/headRefName"),name) &&
+                    match name {
+                        None => out == Err("invalid remote field /headRefName"),
+                        Some(actual) => out == Ok(who@ == requested@ && actual@ == branch@),
+                    },
+            },
+    }
+}
+
+fn listed_match<'a,T:'a,F:Fn(&'a T,&'static str) -> Option<&'a str>>(
+    row:&'a T, owner:Option<&str>, branch:&str, text:F,
+) -> (out:Result<bool,&'static str>)
+    requires owner.is_some() ==> text.requires((row,"/headRepositoryOwner/login")),
+        forall|who:&'a str| owner.is_some() &&
+            #[trigger] text.ensures((row,"/headRepositoryOwner/login"),Some(who)) ==>
+            text.requires((row,"/headRefName")),
+    ensures listed_head(row,owner,branch,text,out),
+{
+    let Some(requested) = owner else { return Ok(true); };
+    let login = text(row,"/headRepositoryOwner/login");
+    assert(text.ensures((row,"/headRepositoryOwner/login"),login));
+    let Some(who) = login else { return Err("invalid remote field /headRepositoryOwner/login"); };
+    let name = text(row,"/headRefName");
+    assert(text.ensures((row,"/headRefName"),name));
+    let Some(actual) = name else { return Err("invalid remote field /headRefName"); };
+    Ok(matching_head(who,requested,actual,branch))
+}
+
+#[verifier::prophetic]
+pub open spec fn candidate_rows<'a,T:'a,F,N>(
+    rows:Seq<T>, owner:Option<&str>, branch:&str, text:F, number:N,
+    count:nat, selected:Option<u64>, out:Result<OpenCandidate,&'static str>,
+) -> bool
+    where F:Fn(&'a T,&'static str) -> Option<&'a str>, N:Fn(&'a T,&'static str) -> Option<u64>,
+    decreases rows.len(),
+{
+    if rows.len() == 0 { out == candidate_result(count,selected) }
+    else {
+        exists|matched:Result<bool,&'static str>|
+            #[trigger] listed_head(&rows[0],owner,branch,text,matched) &&
+            match matched {
+                Err(e) => out == Err(e),
+                Ok(false) => candidate_rows(rows.skip(1),owner,branch,text,number,count,selected,out),
+                Ok(true) => exists|n:Option<u64>| #[trigger] number.ensures((&rows[0],"number"),n)
+                    && candidate_rows(rows.skip(1),owner,branch,text,number,count+1,n,out),
+            }
+    }
+}
+
+/// Defer ambiguity and number validation until all rows have been decoded.
+/// Neither the count nor the selected PR changes on an unrelated row.
+pub(crate) fn select_open<'a,T:'a,F,N>(
+    list:Option<&'a [T]>, owner:Option<&str>, branch:&str, text:F, number:N,
+) -> (out:Result<OpenCandidate,&'static str>)
+    where F:Fn(&'a T,&'static str) -> Option<&'a str> + Copy, N:Fn(&'a T,&'static str) -> Option<u64>,
+    requires
+        forall|row:&'a T,key:&'static str| owner.is_some() ==> text.requires((row,key)),
+        forall|row:&'a T| #[trigger] listed_head(row,owner,branch,text,Ok(true)) ==> number.requires((row,"number")),
+    ensures match list {
+        None => out == Err("invalid PR list"),
+        Some(rows) => candidate_rows(rows@,owner,branch,text,number,0,None,out),
+    },
+{
+    let Some(rows) = list else { return Err("invalid PR list"); };
+    let mut i = 0;
+    let mut count = 0;
+    let mut selected = None;
+    assert(rows@.skip(0) =~= rows@);
+    while i < rows.len()
+        invariant
+            list == Some(rows), count <= i <= rows.len(),
+            forall|row:&'a T,key:&'static str| owner.is_some() ==> text.requires((row,key)),
+            forall|row:&'a T| #[trigger] listed_head(row,owner,branch,text,Ok(true)) ==> number.requires((row,"number")),
+            forall|end:Result<OpenCandidate,&'static str>|
+                #[trigger] candidate_rows(rows@.skip(i as int),owner,branch,text,number,count as nat,selected,end)
+                ==> candidate_rows(rows@,owner,branch,text,number,0,None,end),
+        decreases rows.len() - i,
+    {
+        let ghost rest = rows@.skip(i as int);
+        let ghost prior = (count,selected);
+        let row = &rows[i];
+        let matched = listed_match(row,owner,branch,text);
+        assert(listed_head(&rest[0],owner,branch,text,matched));
+        match matched {
+            Err(e) => {
+                assert(candidate_rows(rest,owner,branch,text,number,count as nat,selected,Err(e)));
+                return Err(e);
+            },
+            Ok(false) => {},
+            Ok(true) => {
+                count += 1;
+                selected = number(row,"number");
+                assert(number.ensures((&rest[0],"number"),selected));
+            },
+        }
+        assert(rest.skip(1) =~= rows@.skip(i + 1));
+        assert forall|end:Result<OpenCandidate,&'static str>|
+            #[trigger] candidate_rows(rows@.skip(i + 1),owner,branch,text,number,count as nat,selected,end)
+            implies candidate_rows(rows@,owner,branch,text,number,0,None,end) by {
+            assert(candidate_rows(rest,owner,branch,text,number,prior.0 as nat,prior.1,end));
+        }
+        i += 1;
+    }
+    let result = open_candidate(count,selected);
+    assert(candidate_rows(rows@.skip(i as int),owner,branch,text,number,count as nat,selected,result));
+    result
 }
 
 /// Only the create arm may submit a write. Preserve its number or the
