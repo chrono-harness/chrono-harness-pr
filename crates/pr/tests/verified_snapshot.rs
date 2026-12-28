@@ -3728,12 +3728,120 @@ fn the_repository_name_is_required_only_on_a_clean_envelope() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_number_mismatch_cannot_authorize_detail_reads() {
+    let out = policy::decode_snapshot(&9u8,"base/repo","dev",42,
+        |_:&u8,_:&str| -> (v:Result<(),String>) ensures v.is_ok(), { Ok(()) },
+        |_:&u8,_:&'static str| -> (pr:&'static u8) ensures *pr == 7, { &7u8 },
+        |pr:&u8,_:&'static str| -> (v:Option<u64>) requires *pr == 7, ensures v == Some(43u64), { Some(43) },
+        |pr:&u8,_:&'static str| -> Option<&'static str> requires *pr == 7, { None },
+        |_:&u8,_:&'static str| -> Option<bool> requires false, { None },
+        |_:&u8,_:&'static str| -> Option<bool> requires false, { None },
+        |s:&'static str| -> &'static str requires false, { s },
+        |_:&str,_:u64| -> String requires false, { String::new() });
+    assert(out matches Err(e) && e@ == "PR number, base or head repository mismatch"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_repository_failure_stops_before_node_selection() {
+    let out = policy::decode_snapshot(&9u8,"base/repo","dev",42,
+        |raw:&u8,repo:&str| -> (r:Result<(),String>)
+            requires *raw == 9, repo == "base/repo",
+            ensures r matches Err(e) && e@ == "repository error"@,
+        { Err("repository error".to_string()) },
+        |_:&u8,_:&'static str| -> &'static u8 requires false, { &0u8 },
+        |_:&u8,_:&'static str| -> Option<u64> { None },
+        |_:&u8,_:&'static str| -> Option<&'static str> { None },
+        |_:&u8,_:&'static str| -> Option<bool> { None },
+        |_:&u8,_:&'static str| -> Option<bool> { None },
+        |s:&'static str| -> &'static str { s },
+        |_:&str,_:u64| -> String { String::new() });
+    assert(out matches Err(e) && e@ == "repository error"@);
+}
+
+/// The envelope is 9. Only node 7 has an identity and a source. The same
+/// call covers the first source, revision and detail errors and delivery.
+#[cfg(verus_keep_ghost)]
+fn only_the_selected_node_can_deliver_a_snapshot(
+    source:&'static str, head:&'static str, base:&'static str, node_id:Option<&'static str>,
+    observed:Option<u64>, recorded:Option<&'static str>, draft:Option<bool>,
+)
+    requires policy::source_name(source.spec_bytes()), policy::sha_format(head.spec_bytes()),
+        policy::sha_format(base.spec_bytes()),
+{
+    proof {
+        reveal_strlit("/baseRefName"); reveal_strlit("/headRepository/nameWithOwner");
+        reveal_strlit("/baseRefOid"); reveal_strlit("/headRefOid"); reveal_strlit("/mergeable");
+        reveal_strlit("/state"); reveal_strlit("/url"); reveal_strlit("/headRefName");
+        reveal_strlit("/id"); reveal_strlit("/baseRef/target/oid"); reveal_strlit("/headRef/target/oid");
+        reveal_strlit("/mergeCommit/oid"); reveal_strlit("/autoMergeRequest/enabledAt");
+        reveal_strlit("CLOSED"); reveal_strlit("OPEN"); reveal_strlit("MERGED");
+    }
+    let text = |row:&u8,k:&'static str| -> (v:Option<&'static str>)
+        ensures v == if *row != 7 { None }
+            else if k@ == "/baseRefName"@ { Some("dev") }
+            else if k@ == "/headRepository/nameWithOwner"@ { Some(source) }
+            else if k@ == "/baseRefOid"@ { Some(base) }
+            else if k@ == "/headRefOid"@ { recorded }
+            else if k@ == "/mergeable"@ { Some("UNKNOWN") }
+            else if k@ == "/state"@ { Some("CLOSED") }
+            else if k@ == "/url"@ { Some("url") }
+            else if k@ == "/headRefName"@ { Some("topic") }
+            else if k@ == "/id"@ { node_id }
+            else { None },
+    {
+        if *row != 7 { None }
+        else if policy::same_text(k,"/baseRefName") { Some("dev") }
+        else if policy::same_text(k,"/headRepository/nameWithOwner") { Some(source) }
+        else if policy::same_text(k,"/baseRefOid") { Some(base) }
+        else if policy::same_text(k,"/headRefOid") { recorded }
+        else if policy::same_text(k,"/mergeable") { Some("UNKNOWN") }
+        else if policy::same_text(k,"/state") { Some("CLOSED") }
+        else if policy::same_text(k,"/url") { Some("url") }
+        else if policy::same_text(k,"/headRefName") { Some("topic") }
+        else if policy::same_text(k,"/id") { node_id }
+        else { None }
+    };
+    let out = policy::decode_snapshot(&9u8,"base/repo","dev",42,
+        |_:&u8,_:&str| -> (v:Result<(),String>) ensures v.is_ok(), { Ok(()) },
+        |raw:&u8,k:&'static str| -> (v:&'static u8)
+            requires *raw == 9, k == "/data/repository/pullRequest", ensures *v == 7, { &7u8 },
+        |row:&u8,k:&'static str| -> (n:Option<u64>)
+            requires k == "number", ensures n == if *row == 7 { observed } else { None },
+        { if *row == 7 { observed } else { None } },
+        text,
+        |row:&u8,_:&'static str| -> (v:Option<bool>) ensures v == Some(*row == 7), { Some(*row == 7) },
+        |row:&u8,_:&'static str| -> (v:Option<bool>) ensures v == if *row == 7 { draft } else { None },
+        { if *row == 7 { draft } else { None } },
+        |s:&'static str| -> &'static str { s },
+        |repo:&str,n:u64| -> (url:String)
+            requires repo == "base/repo", n == 42, ensures url@ == "url"@, { "url".to_string() });
+    if observed != Some(42u64) {
+        assert(out matches Err(e) && e@ == "PR number, base or head repository mismatch"@);
+    } else if recorded.is_none() {
+        assert(out matches Err(e) && e@ == "invalid remote field /headRefOid"@);
+    } else if recorded == Some(head) {
+        if draft.is_none() {
+            assert(out matches Err(e) && e@ == "invalid draft state"@);
+        } else {
+            let Ok(pr) = out else { assert(false); return; };
+            assert(pr.number == 42 && pr.head_repository@ == source@ && pr.head@ == head@);
+            assert(pr.base_oid@ == base@ && pr.state@ == "CLOSED"@ && pr.branch@ == "topic"@);
+            assert(pr.draft == draft.unwrap() && !pr.auto_merge_enabled && pr.url@ == "url"@);
+            match node_id {
+                Some(id) => assert(pr.node_id matches Some(s) && s@ == id@),
+                None => assert(pr.node_id.is_none()),
+            }
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn the_wrong_number_does_not_authorize_a_base_read() {
-    let forbidden = |k: &'static str| -> Option<&'static str>
+    let forbidden = |_pr:&u8, k: &'static str| -> Option<&'static str>
         requires false,
     { None };
-    let wrong = policy::read_pr_source(Some(43), 42, "dev", forbidden);
-    let missing = policy::read_pr_source(None, 42, "dev", forbidden);
+    let wrong = policy::read_pr_source(&7u8, Some(43), 42, "dev", forbidden);
+    let missing = policy::read_pr_source(&7u8, None, 42, "dev", forbidden);
     assert(wrong == Err::<&str, _>("PR number, base or head repository mismatch"));
     assert(missing == wrong);
 }
@@ -3741,16 +3849,16 @@ fn the_wrong_number_does_not_authorize_a_base_read() {
 #[cfg(verus_keep_ghost)]
 fn a_wrong_or_missing_base_stops_before_the_source_repository() {
     proof { reveal_strlit("dev"); reveal_strlit("main"); }
-    let absent = |k: &'static str| -> (v: Option<&'static str>)
+    let absent = |_pr:&u8, k: &'static str| -> (v: Option<&'static str>)
         requires k == "/baseRefName",
         ensures v.is_none(),
     { None };
-    let wrong = |k: &'static str| -> (v: Option<&'static str>)
+    let wrong = |_pr:&u8, k: &'static str| -> (v: Option<&'static str>)
         requires k == "/baseRefName",
         ensures v == Some("main"),
     { Some("main") };
-    let lost = policy::read_pr_source(Some(42), 42, "dev", absent);
-    let mismatch = policy::read_pr_source(Some(42), 42, "dev", wrong);
+    let lost = policy::read_pr_source(&7u8, Some(42), 42, "dev", absent);
+    let mismatch = policy::read_pr_source(&7u8, Some(42), 42, "dev", wrong);
     assert(lost == Err::<&str, _>("invalid remote field /baseRefName"));
     assert(mismatch == Err::<&str, _>("PR number, base or head repository mismatch"));
 }
@@ -3760,13 +3868,13 @@ fn a_matching_base_admits_only_its_observed_source(name: &'static str)
     requires policy::source_name(name.spec_bytes()),
 {
     proof { reveal_strlit("/baseRefName"); reveal_strlit("/headRepository/nameWithOwner"); }
-    let read = |k: &'static str| -> (v: Option<&'static str>)
+    let read = |_pr:&u8, k: &'static str| -> (v: Option<&'static str>)
         requires k == "/baseRefName" || k == "/headRepository/nameWithOwner",
         ensures v == Some(if k@ == "/baseRefName"@ { "dev" } else { name }),
     {
         Some(if policy::same_text(k, "/baseRefName") { "dev" } else { name })
     };
-    let source = policy::read_pr_source(Some(42), 42, "dev", read);
+    let source = policy::read_pr_source(&7u8, Some(42), 42, "dev", read);
     assert(source == Ok::<_, &str>(name));
 }
 
@@ -6894,6 +7002,56 @@ fn branch_rejects_a_lock_component_even_before_another_segment() {
     expect_snapshot_true(!policy::valid_branch(reserved, false));
     expect_snapshot_true(!policy::valid_branch(short, true));
     expect_snapshot_true(policy::valid_branch(short, false));
+}
+
+#[cfg(verus_keep_ghost)]
+fn an_unqualified_list_uses_only_the_number() {
+    proof { reveal_with_fuel(policy::candidate_rows,2); }
+    let rows: &'static [u8] = &[11u8];
+    let choice = policy::select_open(Some(rows), None, "topic",
+        |_:&u8,_:&'static str| -> Option<&'static str> requires false, { None },
+        |_:&u8,key:&'static str| -> (n:Option<u64>) requires key == "number",
+            ensures n == Some(17u64), { Some(17) });
+    assert(choice == Ok::<_,&str>(policy::OpenCandidate::Reuse(17)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_later_fork_does_not_replace_the_selected_number() {
+    proof {
+        reveal_strlit("/headRepositoryOwner/login"); reveal_strlit("/headRefName");
+        reveal_strlit("mine"); reveal_strlit("other"); reveal_strlit("topic");
+        reveal_with_fuel(policy::candidate_rows,3);
+    }
+    let text = |row:&u8,k:&'static str| -> (v:Option<&'static str>)
+        ensures v == Some(if k@ == "/headRefName"@ { "topic" } else if *row == 1 { "mine" } else { "other" }),
+    {
+        Some(if policy::same_text(k,"/headRefName") { "topic" } else if *row == 1 { "mine" } else { "other" })
+    };
+    let rows: &'static [u8] = &[1u8,2u8];
+    let choice = policy::select_open(Some(rows),Some("mine"),"topic",text,
+        |row:&u8,_:&'static str| -> (n:Option<u64>) requires *row == 1, ensures n == Some(if *row == 1 { 42u64 } else { 43u64 }),
+            { Some(if *row == 1 { 42 } else { 43 }) });
+    assert(choice == Ok::<_,&str>(policy::OpenCandidate::Reuse(42)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_malformed_tail_wins_over_prior_ambiguity() {
+    proof {
+        reveal_strlit("/headRepositoryOwner/login"); reveal_strlit("/headRefName");
+        reveal_strlit("mine"); reveal_strlit("other");
+        reveal_with_fuel(policy::candidate_rows,4);
+    }
+    let rows: &'static [u8] = &[1u8,1u8,2u8];
+    let result = policy::select_open(Some(rows),Some("mine"),"mine",
+        |row:&u8,k:&'static str| -> (v:Option<&'static str>)
+            ensures v == if *row == 1 { Some("mine") }
+                else if k@ == "/headRepositoryOwner/login"@ { Some("other") } else { None },
+        {
+            if *row == 1 { Some("mine") }
+            else if policy::same_text(k,"/headRepositoryOwner/login") { Some("other") } else { None }
+        },
+        |_:&u8,_:&'static str| -> Option<u64> { None });
+    assert(result == Err::<policy::OpenCandidate,_>("invalid remote field /headRefName"));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

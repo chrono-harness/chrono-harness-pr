@@ -8038,6 +8038,93 @@ fn open_auto_merge_with_complete_checks_requests_merge_once_after_protection() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn pending_queue_never_borrows_the_id_of_a_suite() {
+    let mut args = open_args();
+    args.push("--auto-merge");
+    for node in [Value::Null, json!(42), json!("PR_example")] {
+        let mut raw = pending();
+        raw["data"]["repository"]["pullRequest"]["id"] = node.clone();
+        raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["id"] = json!("CS_other");
+        let mut steps = vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(raw),
+            branch_protection(&["chrono / collection"]),
+        ];
+        if node.is_string() {
+            steps.push(auto_merge_queue_reply());
+        }
+        let host = Host::new(steps);
+        let (code, result) = host.run(&args);
+        let calls = host.calls();
+        assert_eq!(result["pr"], 42);
+        assert_eq!(result["receipts"].as_array().unwrap().len(), calls.len());
+        if node.is_string() {
+            assert_eq!(code, 0, "{result}");
+            assert_eq!(result["outcome"], "existing");
+            assert_eq!(result["auto_merge_requested"], true);
+            assert_eq!(calls.len(), 5);
+            assert_one_pinned_queue(&calls, 4);
+        } else {
+            assert_eq!(code, 2, "{result}");
+            assert_eq!(result["outcome"], "unknown");
+            assert_eq!(calls.len(), 4, "{calls:?}");
+            assert!(!calls.iter().any(is_auto_merge_call));
+            assert_eq!(result["error"], "missing PR node ID for auto-merge");
+            assert_ne!(result["auto_merge_requested"], true);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn qualified_reuse_keeps_the_match_across_later_foreign_rows() {
+    let mut args = open_args();
+    args[2] = "contributor:integration/change";
+    let resolved = api(
+        json!({"data":{"repository":{"nameWithOwner":"contributor/host","ref":{"target":{"oid":HEAD}}}}}),
+    );
+    let matching = json!({"number":42,"headRepositoryOwner":{"login":"contributor"},"headRefName":"integration/change"});
+    let mut readback = snapshot();
+    readback["data"]["repository"]["pullRequest"]["headRepository"]["nameWithOwner"] =
+        json!("contributor/host");
+    for (owner, branch) in [("other", "integration/change"), ("contributor", "other")] {
+        let other = json!({"number":43,"headRepositoryOwner":{"login":owner},"headRefName":branch});
+        let host = Host::new(vec![
+            resolved.clone(),
+            list(json!([matching, other])),
+            api(readback.clone()),
+        ]);
+        let (code, result) = host.run(&args);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["outcome"], "existing");
+        assert_eq!(result["pr"], 42);
+        assert_eq!(result["head_repository"], "contributor/host");
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 3);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3);
+        let argv = calls[2]["args"].as_array().unwrap();
+        assert_eq!(argv[..2], [json!("api"), json!("graphql")]);
+        assert!(argv.ends_with(&[
+            json!("-F"),
+            json!("number=42"),
+            json!("-f"),
+            json!(format!("head={HEAD}")),
+        ]));
+    }
+    // The original number cannot hide a later row with a missing branch.
+    let host = Host::new(vec![
+        resolved,
+        list(json!([matching,{"number":43,"headRepositoryOwner":{"login":"other"}}])),
+    ]);
+    let (code, result) = host.run(&args);
+    assert_eq!(code, 2);
+    assert_eq!(result["error"], "invalid remote field /headRefName");
+    assert_eq!(host.calls().len(), 2);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn qualified_head_selects_only_the_requested_fork_before_create_or_reuse() {
     let mut args = open_args();
     args[2] = "contributor:integration/change";

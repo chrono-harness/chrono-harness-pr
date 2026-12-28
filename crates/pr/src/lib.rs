@@ -1210,7 +1210,7 @@ impl<'a> Client<'a> {
         })
     }
 
-    // verus-boundary 44e53e7561e07f694e887701a956938d11ee4af81f5ff5dd95803224044405e8 Project GraphQL and list rows for open_candidate, materialize_open and open_readback. Supply live covers_checks and the pinned queue operation to queue_on_open.
+    // verus-boundary 0996e4feb0840ad152d33d851bc9479c6f7c9d687ba04a24f7d20118882f0cc5 Pass the original list and typed field readers to select_open, materialize_open and open_readback. Supply live covers_checks and the pinned queue operation to queue_on_open.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1257,31 +1257,13 @@ impl<'a> Client<'a> {
             ],
             &[],
         )?;
-        let mut count = 0;
-        let mut only_number = None;
-        for item in list.as_array().ok_or("invalid PR list")? {
-            if let Some(requested_owner) = owner {
-                let actual_owner = verified_snapshot::field(
-                    item,
-                    "/headRepositoryOwner/login",
-                    snapshot::text_at,
-                )?;
-                let actual_branch =
-                    verified_snapshot::field(item, "/headRefName", snapshot::text_at)?;
-                if !verified_snapshot::matching_head(
-                    actual_owner,
-                    requested_owner,
-                    actual_branch,
-                    branch,
-                ) {
-                    continue;
-                }
-            }
-            // Keep validating all rows. Only a singleton uses its number.
-            count += 1;
-            only_number = item["number"].as_u64();
-        }
-        let candidate = verified_snapshot::open_candidate(count, only_number)?;
+        let candidate = verified_snapshot::select_open(
+            list.as_array().map(Vec::as_slice),
+            owner,
+            branch,
+            snapshot::text_at,
+            |row, key| row[key].as_u64(),
+        )?;
         let (number, outcome) = verified_snapshot::materialize_open(
             candidate,
             head_repository.eq_ignore_ascii_case(&self.config.repository),
