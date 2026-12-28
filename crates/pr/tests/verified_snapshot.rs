@@ -3055,7 +3055,7 @@ fn a_readable_event_retains_the_real_source<'a>(repo:&'a str, branch:&'a str, ev
 
 #[cfg(verus_keep_ghost)]
 fn fallback_needs_each_field_before_an_identity_verdict(step:u8) {
-    let origin = policy::RunSource { number:42, head:"head", branch:"topic", head_repository:"x/y", merged:false };
+    let origin = policy::RunSource { number:42, head:"head", branch:"topic", head_repository:"x/y", actual:None };
     let rows = if step == 0 { None } else { Some((2usize,(None,None,None,None))) };
     let result = policy::source_fallback(&origin,"x/y",true,false,false,false,"push",rows,
         || -> (b:Option<&'static str>) requires step > 0, ensures b.is_some() == (step > 1),
@@ -3082,7 +3082,7 @@ fn a_unique_link_accepts_the_opening_second_but_not_an_earlier_one<'a>(
         forall|i:int| 0 <= i < first ==> opened.spec_bytes()[i] == created.spec_bytes()[i],
         first < 20 ==> opened.spec_bytes()[first as int] != created.spec_bytes()[first as int],
 {
-    let origin = policy::RunSource { number:42, head:"head", branch:"topic", head_repository:"fork", merged:true };
+    let origin = policy::RunSource { number:42, head:"head", branch:"topic", head_repository:"fork", actual:Some("merge") };
     let row = (Some(number),Some("topic"),Some("head"),Some("dev"));
     let result = policy::source_fallback(&origin,"x/y",shared,true,true,true,"pull_request",Some((1,row)),
         || -> (b:Option<&'a str>) ensures b == Some("dev"), { Some("dev") },
@@ -3585,7 +3585,7 @@ fn the_revision_keeps_the_observed_heads_and_the_merge_from_the_same_page(empty_
     let target = policy::Target { number:42, repo:"base/repo", head:"live", base:"dev",
         recorded:"recorded", protected:false, auto:false };
     let source = policy::RunSource { number:42, head:"live", branch:"topic",
-        head_repository:"fork/repo", merged:false };
+        head_repository:"fork/repo", actual:None };
     let page = policy::PageIdentity { created:&3u64, merge:&4u64,
         branch_prs:if empty_branch { &0u64 } else { &1u64 },
         commit_prs:if empty_branch { &1u64 } else { &0u64 } };
@@ -3921,6 +3921,103 @@ fn a_merged_snapshot_keeps_its_commit(oid: &str)
     };
     let observed = policy::check_details(input, "url", "MERGED");
     assert(observed matches Ok(x) && x.merge_commit == Some(oid) && !x.auto_merge_enabled);
+}
+
+#[cfg(verus_keep_ghost)]
+fn the_same_pr_distinguishes_missing_merge_from_disabled_queue(
+    actual:Option<bool>, queued:Option<bool>, draft:bool,
+) {
+    proof {
+        reveal_strlit("mergeCommit"); reveal_strlit("autoMergeRequest");
+        reveal_strlit("/url"); reveal_strlit("/headRefName"); reveal_strlit("/mergeCommit/oid");
+        reveal_strlit("/autoMergeRequest/enabledAt"); reveal_strlit("MERGED"); reveal_strlit("OPEN");
+        reveal_strlit("");
+    }
+    let text = |p:&u8,k:&'static str| -> (s:Option<&'static str>)
+        requires *p == 42,
+        ensures s == if k@ == "/url"@ { Some("url") }
+            else if k@ == "/headRefName"@ { Some("topic") }
+            else if k@ == "/autoMergeRequest/enabledAt"@ { Some("  ") } else { None },
+    {
+        if policy::same_text(k,"/url") { Some("url") }
+        else if policy::same_text(k,"/headRefName") { Some("topic") }
+        else if policy::same_text(k,"/autoMergeRequest/enabledAt") { Some("  ") } else { None }
+    };
+    let fields = policy::detail_fields(&42u8,text,
+        |p:&u8,k:&'static str| -> (n:Option<bool>)
+            requires *p == 42, k@ == "mergeCommit"@ || k@ == "autoMergeRequest"@,
+            ensures n == if k@ == "mergeCommit"@ { actual } else { queued },
+            { if policy::same_text(k,"mergeCommit") { actual } else { queued } },
+        |p:&u8,k:&'static str| -> (d:Option<bool>)
+            requires *p == 42, k@ == "isDraft"@, ensures d == Some(draft), { Some(draft) },
+        |s:&str| -> (t:&'static str) requires s@ == "  "@, ensures t == "", { "" });
+    assert(fields.merge_oid.is_none() && fields.enabled_at == Some(""));
+    let result = policy::check_details(fields,"url","OPEN");
+    if actual != Some(true) {
+        assert(result matches Err(e) && e@ == "unmerged PR has a merge commit"@);
+    } else if queued != Some(true) {
+        assert(result matches Err(e) && e@ == "invalid auto-merge request state"@);
+    } else {
+        assert(result matches Ok(d) && !d.auto_merge_enabled && d.merge_commit.is_none()
+            && d.draft == draft && d.branch == "topic");
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_recorded_merge_only_corroborates_explicit_null<'a>(
+    at:&'a str, actual:Option<&'a str>, potential:Option<bool>,
+)
+    requires policy::action_second(at.spec_bytes()),
+{
+    let absent = policy::no_potential_merge(&42u8,
+        |p:&u8,k:&'static str| -> (v:Option<bool>)
+            requires *p == 42, k@ == "potentialMergeCommit"@,
+            ensures v == potential, { potential });
+    let origin = policy::RunSource { number:42, head:"pin", branch:"topic", head_repository:"same", actual };
+    let observed = policy::source_fallback(&origin,"same",false,absent,true,true,"pull_request",
+        Some((0usize,(None,None,None,None))),
+        || -> (b:Option<&'a str>) ensures b == Some("dev"), { Some("dev") },
+        || -> (o:Option<&'a str>) ensures o == Some(at), { Some(at) },
+        || -> (c:Option<&'a str>) ensures c == Some(at), { Some(at) });
+    assert(policy::not_before(at.spec_bytes(),at.spec_bytes()));
+    if actual.is_some() && potential == Some(true) { assert(observed == Ok::<bool,&str>(true)); }
+    else { assert(observed matches Err(e) && e@ == "missing Actions merge evidence"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn partial_queue_data_must_not_reach_payload_readers() {
+    let errors = [1u8];
+    let out = policy::queue_response(&42u8,true,Some((false,Some(&errors[..]))),"id","pin",
+        |_:&u8,_:&'static str| -> Option<&'static str> requires false, { None },
+        |_:&u8,_:&'static str| -> Option<&'static str> requires false, { None });
+    assert(out == Err::<(),&str>("GitHub returned GraphQL errors for auto-merge queue"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_the_pinned_queue_reply_can_supply_a_time<'a>(
+    row:&'a u8, id:Option<&'a str>, head:Option<&'a str>, time:Option<&'a str>,
+) {
+    proof {
+        reveal_strlit("/data/enablePullRequestAutoMerge/pullRequest/id");
+        reveal_strlit("/data/enablePullRequestAutoMerge/pullRequest/headRefOid");
+    }
+    let out = policy::queue_response(row,true,None,"wanted","pin",
+        |p:&'a u8,k:&'static str| -> (v:Option<&'a str>)
+            requires p == row, k@ == "/data/enablePullRequestAutoMerge/pullRequest/id"@
+                || k@ == "/data/enablePullRequestAutoMerge/pullRequest/headRefOid"@,
+            ensures v == if k@ == "/data/enablePullRequestAutoMerge/pullRequest/id"@ { id } else { head },
+            { if policy::same_text(k,"/data/enablePullRequestAutoMerge/pullRequest/id") { id } else { head } },
+        |p:&'a u8,k:&'static str| -> (v:Option<&'a str>)
+            requires p == row, k@ == "/data/enablePullRequestAutoMerge/pullRequest/autoMergeRequest/enabledAt"@,
+                id.is_some(), id.unwrap()@ == "wanted"@, head.is_some(), head.unwrap()@ == "pin"@,
+            ensures v == time, { time });
+    if id.is_none() || id.unwrap() != "wanted" || head.is_none() || head.unwrap() != "pin" {
+        assert(out == Err::<(),&str>("auto-merge queue receipt does not match requested PR and head"));
+    } else if time.is_none() {
+        assert(out == Err::<(),&str>("invalid remote field /autoMergeRequest/enabledAt"));
+    } else if time.unwrap().is_empty() {
+        assert(out == Err::<(),&str>("auto-merge queue receipt does not match requested PR and head"));
+    } else { assert(out.is_ok()); }
 }
 
 #[cfg(verus_keep_ghost)]

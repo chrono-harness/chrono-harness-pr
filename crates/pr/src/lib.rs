@@ -1382,7 +1382,7 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary 8f25d2996b8cbd473a4e181d8b94f7069af006e593e25f359243a68485d5cb5b Send the queue_target mutation and supply identity and nonblank enablement to queue_receipt.
+    // verus-boundary 3fe15ec7d006950abbcecc11aeb377e2cb3aa65875e5ba9248052cbb979c1e35 Send the pinned mutation and supply its envelope, borrowed JSON text and trimmed timestamp to queue_response before recording success.
     fn queue_auto_merge(&mut self, parsed: &snapshot::Snapshot, head: &str) -> Result<(), String> {
         let Some(id) =
             verified_snapshot::queue_target(parsed.auto_merge_enabled, parsed.node_id.as_deref())?
@@ -1403,17 +1403,17 @@ impl<'a> Client<'a> {
             ],
             &[],
         )?;
-        let pr = &reply["data"]["enablePullRequestAutoMerge"]["pullRequest"];
-        let same_pr = pr["id"].as_str() == Some(id);
-        let same_head = pr["headRefOid"].as_str() == Some(head);
-        let enabled = same_pr
-            && same_head
-            && !verified_snapshot::field(pr, "/autoMergeRequest/enabledAt", snapshot::text_at)?
-                .trim()
-                .is_empty();
-        if !verified_snapshot::queue_receipt(same_pr, same_head, enabled) {
-            return Err("auto-merge queue receipt does not match requested PR and head".into());
-        }
+        verified_snapshot::queue_response(
+            &reply,
+            reply.is_object(),
+            reply
+                .get("errors")
+                .map(|e| (e.is_null(), e.as_array().map(Vec::as_slice))),
+            id,
+            head,
+            snapshot::text_at,
+            |v, k| snapshot::text_at(v, k).map(str::trim),
+        )?;
         self.result["auto_merge_requested"] = json!(true);
         Ok(())
     }
