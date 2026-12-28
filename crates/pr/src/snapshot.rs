@@ -311,7 +311,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0d66dc175fd39bd0955b61de375b411eb9b13cb49139e8f4fd95b54f7e0b9fcd Supply serde projections, whole-value equality, PR parsing, checked path moves, fetch and output adapters for the verified rollup.
+// verus-boundary 796c9359882c43304769032ee06a7371543112d8743142c86683485f26637ab8 Supply typed JSON readers to project_association and the verified rollup. Bind both page connections, equality, PR parsing, moves, fetch and output callbacks.
 pub(crate) fn evaluate_checks<'a, 'b>(
     value: &'b Value,
     result: &mut Snapshot,
@@ -399,16 +399,14 @@ pub(crate) fn evaluate_checks<'a, 'b>(
                 merged: result.merge_commit.is_some(),
             };
             let association = |connection: &'b Value| {
-                let row = &connection["nodes"][0];
-                verified_snapshot::Association {
-                    count: connection["totalCount"].as_u64(),
-                    more: connection["pageInfo"]["hasNextPage"].as_bool(),
-                    rows: connection["nodes"].as_array().map(Vec::len),
-                    number: row["number"].as_u64(),
-                    repo: text_at(row, "/repository/nameWithOwner"),
-                    head: text_at(row, "/headRefOid"),
-                    base: text_at(row, "/baseRefName"),
-                }
+                verified_snapshot::project_association(
+                    connection,
+                    |value, key| value[key].as_array().map(Vec::as_slice),
+                    Value::pointer,
+                    Value::as_u64,
+                    Value::as_bool,
+                    text_at,
+                )
             };
             let shared = verified_snapshot::shared_head(
                 &target,

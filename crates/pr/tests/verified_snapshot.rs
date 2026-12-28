@@ -3580,6 +3580,78 @@ fn a_fork_can_omit_only_the_commit_association() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_fork_needs_a_real_empty_array_and_a_boolean_end<'a>(
+    nodes:Option<&'a [u64]>, next:Option<bool>, count:Option<u64>,
+)
+    requires nodes matches Some(list) ==> list.len() == 0,
+{
+    proof { reveal_strlit("/totalCount"); reveal_strlit("/pageInfo/hasNextPage"); }
+    let rows = |v:&'a u64,k:&'static str| -> (r:Option<&'a [u64]>)
+        requires *v == 7, k@ == "nodes"@,
+        ensures r == nodes, { nodes };
+    let field = |v:&'a u64,k:&'static str| -> (r:Option<&'a u64>)
+        ensures r == if *v != 7 { None } else if k@ == "/totalCount"@ { Some(&8u64) }
+            else if k@ == "/pageInfo/hasNextPage"@ { Some(&9u64) } else { None },
+    {
+        if *v != 7 { None } else if policy::same_text(k,"/totalCount") { Some(&8u64) }
+        else if policy::same_text(k,"/pageInfo/hasNextPage") { Some(&9u64) } else { None }
+    };
+    let number = |v:&'a u64| -> (r:Option<u64>)
+        ensures r == if *v == 8 { count } else { None }, { if *v == 8 { count } else { None } };
+    let flag = |v:&'a u64| -> (r:Option<bool>)
+        ensures r == if *v == 9 { next } else { None }, { if *v == 9 { next } else { None } };
+    let text = |v:&'a u64,k:&'static str| -> (r:Option<&'a str>)
+        ensures r == Some("unexpected"), { Some("unexpected") };
+    let link = policy::project_association(&7u64,rows,field,number,flag,text);
+    let target = policy::Target { number:42, repo:"r/a", head:"tip", base:"dev",
+        recorded:"recorded", protected:false, auto:false };
+    proof {
+        assert(link.number.is_none() && link.repo.is_none() && link.head.is_none() && link.base.is_none());
+        assert(link.count == count && link.more == next);
+        assert(link.rows == if nodes.is_some() { Some(0usize) } else { None });
+        assert(!link.identifies(&target,false));
+        assert(link.identifies(&target,true) ==
+            (nodes.is_some() && count == Some(0u64) && next == Some(false)));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn association_fields_belong_to_the_first_row_of_this_connection<'a>(
+    list:&'a [u64], id:Option<&'a u64>, repo:Option<&'a str>, head:Option<&'a str>, base:Option<&'a str>,
+)
+    requires list.len() > 0, list[0] == 2u64,
+{
+    proof {
+        reveal_strlit("/number"); reveal_strlit("/totalCount"); reveal_strlit("/pageInfo/hasNextPage");
+        reveal_strlit("/repository/nameWithOwner"); reveal_strlit("/headRefOid"); reveal_strlit("/baseRefName");
+    }
+    let rows = |v:&'a u64,k:&'static str| -> (r:Option<&'a [u64]>)
+        requires *v == 1, k@ == "nodes"@,
+        ensures r == Some(list), { Some(list) };
+    let field = |v:&'a u64,k:&'static str| -> (r:Option<&'a u64>)
+        ensures r == if *v == 2 && k@ == "/number"@ { id } else { None },
+        { if *v == 2 && policy::same_text(k,"/number") { id } else { None } };
+    let number = |v:&'a u64| -> (r:Option<u64>)
+        ensures r == if *v == 0 { None } else { Some(*v) },
+        { if *v == 0 { None } else { Some(*v) } };
+    let flag = |v:&'a u64| -> (r:Option<bool>) ensures r == Some(false), { Some(false) };
+    let text = |v:&'a u64,k:&'static str| -> (r:Option<&'a str>)
+        ensures r == if *v != 2 { None } else if k@ == "/repository/nameWithOwner"@ { repo }
+            else if k@ == "/headRefOid"@ { head } else if k@ == "/baseRefName"@ { base } else { None },
+    {
+        if *v != 2 { None } else if policy::same_text(k,"/repository/nameWithOwner") { repo }
+        else if policy::same_text(k,"/headRefOid") { head }
+        else if policy::same_text(k,"/baseRefName") { base } else { None }
+    };
+    let link = policy::project_association(&1u64,rows,field,number,flag,text);
+    proof {
+        assert(link.count.is_none() && link.more.is_none() && link.rows == Some(list.len()));
+        assert(link.number == match id { Some(n) if *n != 0 => Some(*n), _ => None });
+        assert(link.repo == repo && link.head == head && link.base == base);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_required_string_uses_its_own_pointer(path: &'static str, value: Option<&'static str>) {
     let read = |r: &u8, k: &'static str| -> (v: Option<&'static str>)
         requires *r == 7, k == path,
