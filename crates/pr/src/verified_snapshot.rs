@@ -773,6 +773,21 @@ pub open spec fn accepts_envelope<T>(object: bool, errors: Option<(bool, Option<
     }
 }
 
+/// Both repository reads and the queue mutation require an unambiguous
+/// GraphQL envelope, even when the command returned zero and data is present.
+pub(crate) fn valid_envelope<T>(object:bool, errors:Option<(bool,Option<&[T]>)>) -> (ok:bool)
+    ensures ok == accepts_envelope(object,errors),
+{
+    let failed = match errors {
+        None => false,
+        Some((null, rows)) => graphql_errors(null, match rows {
+            Some(entries) => Some(entries.len()),
+            None => None,
+        }),
+    };
+    repository_envelope(object, failed)
+}
+
 /// Only a missing errors field, null or an empty array permits the name read.
 /// A non-array must never be counted as an empty array.
 pub(crate) fn repository_response<'a, T: 'a, F: FnOnce(&'a T, &'static str) -> Option<&'a str>>(
@@ -791,14 +806,7 @@ pub(crate) fn repository_response<'a, T: 'a, F: FnOnce(&'a T, &'static str) -> O
     },
 {
     let rejected = "GitHub returned errors or a different repository";
-    let failed = match errors {
-        None => false,
-        Some((null, rows)) => graphql_errors(null, match rows {
-            Some(entries) => Some(entries.len()),
-            None => None,
-        }),
-    };
-    if !repository_envelope(object, failed) { return Err(rejected.to_string()); }
+    if !valid_envelope(object, errors) { return Err(rejected.to_string()); }
     match field(raw, "/data/repository/nameWithOwner", text) {
         Err(e) => Err(e),
         Ok(name) => if same_text(name, expected) { Ok(()) } else { Err(rejected.to_string()) },
@@ -1029,6 +1037,48 @@ pub(crate) struct PrDetails<'a> {
     pub enabled_at: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub draft: Option<bool>,
+}
+
+/// Observe the two nullable objects separately on this PR. An absent key
+/// never supplies explicit null, even if its nested text is also absent.
+pub(crate) fn detail_fields<'a,T:'a,F,N,D,H>(
+    pr:&'a T, text:F, null:N, draft:D, trim:H,
+) -> (r:PrDetails<'a>)
+    where F:Fn(&'a T,&'static str) -> Option<&'a str>,
+          N:Fn(&'a T,&'static str) -> Option<bool>,
+          D:FnOnce(&'a T,&'static str) -> Option<bool>,
+          H:FnOnce(&'a str) -> &'a str,
+    requires forall|k:&'static str| text.requires((pr,k)),
+        null.requires((pr,"mergeCommit")), null.requires((pr,"autoMergeRequest")),
+        draft.requires((pr,"isDraft")),
+        forall|s:&'a str| #[trigger] text.ensures((pr,"/autoMergeRequest/enabledAt"),Some(s))
+            ==> trim.requires((s,)),
+    ensures
+        text.ensures((pr,"/url"),r.url),
+        exists|v:Option<bool>| #[trigger] null.ensures((pr,"mergeCommit"),v) && r.merge_null == (v == Some(true)),
+        text.ensures((pr,"/mergeCommit/oid"),r.merge_oid),
+        exists|v:Option<bool>| #[trigger] null.ensures((pr,"autoMergeRequest"),v) && r.queue_null == (v == Some(true)),
+        match r.enabled_at {
+            None => text.ensures((pr,"/autoMergeRequest/enabledAt"),None),
+            Some(t) => exists|s:&'a str| #[trigger] text.ensures((pr,"/autoMergeRequest/enabledAt"),Some(s))
+                && trim.ensures((s,),t),
+        },
+        text.ensures((pr,"/headRefName"),r.branch),
+        draft.ensures((pr,"isDraft"),r.draft),
+{
+    let actual = null(pr,"mergeCommit");
+    let queue = null(pr,"autoMergeRequest");
+    let time = text(pr,"/autoMergeRequest/enabledAt");
+    assert(text.ensures((pr,"/autoMergeRequest/enabledAt"),time));
+    PrDetails {
+        url:text(pr,"/url"),
+        merge_null:matches!(actual,Some(true)),
+        merge_oid:text(pr,"/mergeCommit/oid"),
+        queue_null:matches!(queue,Some(true)),
+        enabled_at:match time { None => None, Some(s) => Some(trim(s)) },
+        branch:text(pr,"/headRefName"),
+        draft:draft(pr,"isDraft"),
+    }
 }
 
 pub(crate) struct CheckedDetails<'a> {
@@ -2269,6 +2319,56 @@ pub(crate) fn queue_target(enabled: bool, id: Option<&str>)
 pub fn queue_receipt(same_pr: bool, same_head: bool, enabled: bool) -> (ok: bool)
     ensures ok == (same_pr && same_head && enabled),
 { same_pr && same_head && enabled }
+
+/// Reject partial replies before consuming any payload. Only the requested
+/// PR at the pinned head can supply a nonblank enablement timestamp.
+pub(crate) fn queue_response<'a,T:'a,F,H>(
+    raw:&'a T, object:bool, errors:Option<(bool,Option<&[T]>)>, id:&str, head:&str,
+    text:F, trimmed:H,
+) -> (out:Result<(),&'static str>)
+    where F:Fn(&'a T,&'static str) -> Option<&'a str>,
+          H:FnOnce(&'a T,&'static str) -> Option<&'a str>,
+    requires
+        accepts_envelope(object,errors) ==> text.requires((raw,"/data/enablePullRequestAutoMerge/pullRequest/id")),
+        accepts_envelope(object,errors) ==> text.requires((raw,"/data/enablePullRequestAutoMerge/pullRequest/headRefOid")),
+        accepts_envelope(object,errors)
+            && (exists|p:&'a str| #[trigger] text.ensures((raw,"/data/enablePullRequestAutoMerge/pullRequest/id"),Some(p)) && p@ == id@)
+            && (exists|h:&'a str| #[trigger] text.ensures((raw,"/data/enablePullRequestAutoMerge/pullRequest/headRefOid"),Some(h)) && h@ == head@)
+            ==> trimmed.requires((raw,"/data/enablePullRequestAutoMerge/pullRequest/autoMergeRequest/enabledAt")),
+    ensures if !accepts_envelope(object,errors) {
+        out == Err::<(),&str>("GitHub returned GraphQL errors for auto-merge queue")
+    } else {
+        exists|p:Option<&'a str>,h:Option<&'a str>|
+            #[trigger] text.ensures((raw,"/data/enablePullRequestAutoMerge/pullRequest/id"),p)
+            && #[trigger] text.ensures((raw,"/data/enablePullRequestAutoMerge/pullRequest/headRefOid"),h)
+            && if p.is_none() || p.unwrap()@ != id@ || h.is_none() || h.unwrap()@ != head@ {
+                out == Err::<(),&str>("auto-merge queue receipt does not match requested PR and head")
+            } else {
+                exists|t:Option<&'a str>|
+                    #[trigger] trimmed.ensures((raw,"/data/enablePullRequestAutoMerge/pullRequest/autoMergeRequest/enabledAt"),t)
+                    && out == match t {
+                        None => Err("invalid remote field /autoMergeRequest/enabledAt"),
+                        Some(at) => if at@.len() == 0 { Err("auto-merge queue receipt does not match requested PR and head") }
+                            else { Ok(()) },
+                    }
+            }
+    },
+{
+    if !valid_envelope(object,errors) { return Err("GitHub returned GraphQL errors for auto-merge queue"); }
+    let p = text(raw,"/data/enablePullRequestAutoMerge/pullRequest/id");
+    let h = text(raw,"/data/enablePullRequestAutoMerge/pullRequest/headRefOid");
+    let same_pr = match p { Some(v) => same_text(v,id), None => false };
+    let same_head = match h { Some(v) => same_text(v,head), None => false };
+    let enabled = if same_pr && same_head {
+        let time = trimmed(raw,"/data/enablePullRequestAutoMerge/pullRequest/autoMergeRequest/enabledAt");
+        match time {
+            None => return Err("invalid remote field /autoMergeRequest/enabledAt"),
+            Some(at) => !at.is_empty(),
+        }
+    } else { false };
+    if queue_receipt(same_pr,same_head,enabled) { Ok(()) }
+    else { Err("auto-merge queue receipt does not match requested PR and head") }
+}
 
 pub fn merge_state(state: &str, merged: bool) -> (label: Option<&'static str>)
     ensures label == (if state@ == "open"@ && !merged { Some("OPEN") }
@@ -6315,7 +6415,20 @@ pub(crate) struct RunSource<'a> {
     pub head: &'a str,
     pub branch: &'a str,
     pub head_repository: &'a str,
-    pub merged: bool,
+    pub actual: Option<&'a str>,
+}
+
+/// A missing potential revision cannot corroborate a recorded merge.
+/// The same PR may still qualify through a fork or an explicit association.
+pub(crate) fn no_potential_merge<'a,T:'a,N>(pr:&'a T, null:N) -> (absent:bool)
+    where N:FnOnce(&'a T,&'static str) -> Option<bool>,
+    requires null.requires((pr,"potentialMergeCommit")),
+    ensures exists|v:Option<bool>| #[trigger] null.ensures((pr,"potentialMergeCommit"),v)
+        && absent == (v == Some(true)),
+{
+    let field = null(pr,"potentialMergeCommit");
+    assert(null.ensures((pr,"potentialMergeCommit"),field));
+    matches!(field,Some(true))
 }
 
 /// Only called when the complete reference list yielded no local merge evidence.
@@ -6345,7 +6458,7 @@ pub(crate) fn source_fallback<'a,B,O,C>(
                         Err("Actions run identity mismatch")
                     } else if !source { Ok(false) }
                     else if !shared && (if n == 0 {
-                        origin.head_repository@ != repo@ || (origin.merged && no_merge)
+                        origin.head_repository@ != repo@ || (origin.actual.is_some() && no_merge)
                     } else {
                         n == 1 && row.0 == Some(origin.number)
                             && row.1.is_some() && row.1.unwrap()@ == origin.branch@
@@ -6364,7 +6477,7 @@ pub(crate) fn source_fallback<'a,B,O,C>(
     assert(read_base.ensures((),b));
     let Some(base) = b else { return Err("invalid remote field /baseRefName"); };
     let link = source_link(count,row,(origin.number,origin.branch,origin.head,base));
-    let unique = source_association(shared,link,origin.head_repository != repo,origin.merged,no_merge);
+    let unique = source_association(shared,link,origin.head_repository != repo,origin.actual.is_some(),no_merge);
     let o = read_opened();
     assert(read_opened.ensures((),o));
     let Some(opened) = o else { return Err("invalid remote field /createdAt"); };

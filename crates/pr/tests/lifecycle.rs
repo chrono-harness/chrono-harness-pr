@@ -5938,6 +5938,74 @@ mod pr_event {
     }
 
     #[test]
+    fn absent_potential_merge_is_not_confirmation_of_a_unique_merged_run() {
+        let mut raw = observation(false);
+        let pr = &mut raw["data"]["repository"]["pullRequest"];
+        pr["state"] = json!("MERGED");
+        pr["mergeable"] = json!("UNKNOWN");
+        pr["mergeCommit"] = json!({"oid":MERGE});
+        pr.as_object_mut()
+            .unwrap()
+            .remove("potentialMergeCommit")
+            .unwrap();
+        let mut row = run(42, 500);
+        row["referenced_workflows"] = json!([]);
+        row["pull_requests"] = json!([]);
+        let first = api(raw.clone());
+        let second = runs(vec![row.clone()]);
+        let host = Host::new(vec![first.clone(), second.clone()]);
+        let (code, result) = host.status();
+        assert_eq!(
+            (code, result["outcome"].as_str()),
+            (2, Some("unknown")),
+            "{result}"
+        );
+        assert_eq!(result["error"], "missing Actions merge evidence");
+        assert_eq!(result["pr_state"], "MERGED");
+        assert_eq!(result["merge_commit"], MERGE);
+        assert_eq!(result["checks"], json!([]));
+        assert_eq!(host.calls().len(), 2);
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 2);
+        for (receipt, step) in result["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([first, second])
+        {
+            assert_eq!(
+                receipt["stdout_bytes"],
+                json!(step["stdout"].as_str().unwrap().as_bytes())
+            );
+        }
+
+        // Missing evidence for the empty, same-repository case must not veto
+        // a unique explicit link or a separately identified fork.
+        let mut linked = row.clone();
+        linked["pull_requests"] = json!([run(42, 500)["pull_requests"][0]]);
+        let mut fork = raw.clone();
+        fork["data"]["repository"]["pullRequest"]["headRepository"]["nameWithOwner"] =
+            json!("contributor/host");
+        fork["data"]["repository"]["object"]["associatedPullRequests"] =
+            json!({"totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]});
+        let mut external = row.clone();
+        external["head_repository"]["full_name"] = json!("contributor/host");
+        let mut confirmed = raw.clone();
+        confirmed["data"]["repository"]["pullRequest"]["potentialMergeCommit"] = Value::Null;
+        for (page, run) in [(raw, linked), (fork, external), (confirmed, row)] {
+            let host = Host::new(vec![api(page), runs(vec![run])]);
+            let (code, result) = host.status();
+            assert_eq!(
+                (code, result["outcome"].as_str()),
+                (0, Some("passed")),
+                "{result}"
+            );
+            assert_eq!(result["merge_commit"], MERGE);
+            assert_eq!(result["checks"], json!([{"name":NAME,"state":"SUCCESS"}]));
+            assert_eq!(host.calls().len(), 2);
+        }
+    }
+
+    #[test]
     fn empty_same_repository_links_need_a_confirmed_unique_merge() {
         let mut merged = observation(false);
         let pr = &mut merged["data"]["repository"]["pullRequest"];
@@ -7184,6 +7252,216 @@ fn auto_merge_queue_reply() -> Value {
     api(json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":{
         "id":"PR_example","headRefOid":HEAD,"autoMergeRequest":{"enabledAt":"2026-12-12T00:00:00Z"}
     }}}}))
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_missing_actual_merge_precedes_a_malformed_queue_on_open() {
+    let mut args = open_args();
+    args.push("--auto-merge");
+    let mut page = pending();
+    let pr = &mut page["data"]["repository"]["pullRequest"];
+    pr["id"] = json!("PR_example");
+    pr["autoMergeRequest"] = json!({"enabledAt":"  "});
+    assert_eq!(
+        pr.as_object_mut().unwrap().remove("mergeCommit"),
+        Some(Value::Null)
+    );
+    for (raw, error) in [
+        (page.clone(), "unmerged PR has a merge commit"),
+        (
+            {
+                page["data"]["repository"]["pullRequest"]["mergeCommit"] = Value::Null;
+                page
+            },
+            "invalid auto-merge request state",
+        ),
+    ] {
+        let reply = api(raw);
+        let host = Host::new(vec![resolve(), list(json!([{"number":42}])), reply.clone()]);
+        let (code, result) = host.run(&args);
+        assert_eq!(
+            (code, result["outcome"].as_str()),
+            (2, Some("unknown")),
+            "{result}"
+        );
+        assert_eq!(result["error"], error, "{result}");
+        assert_eq!(result["pr"], 42);
+        assert_ne!(result["auto_merge_requested"], true);
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            result["receipts"][2]["stdout_bytes"],
+            json!(reply["stdout"].as_str().unwrap().as_bytes())
+        );
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(!calls.iter().any(is_auto_merge_call));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn partial_queue_reply() -> Value {
+    let reply = auto_merge_queue_reply();
+    let mut body: Value = serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
+    body["errors"] = json!([{"message":"partial result"}]);
+    api(body)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn assert_one_pinned_queue(calls: &[Value], index: usize) {
+    assert_eq!(
+        calls.iter().filter(|call| is_auto_merge_call(call)).count(),
+        1
+    );
+    let argv = calls[index]["args"].as_array().unwrap();
+    assert_eq!(argv[..3], [json!("api"), json!("graphql"), json!("-f")]);
+    assert!(
+        argv[3]
+            .as_str()
+            .unwrap()
+            .contains("enablePullRequestAutoMerge")
+    );
+    assert!(argv[3].as_str().unwrap().contains("expectedHeadOid:$head"));
+    assert_eq!(argv[5], "pr=PR_example");
+    assert_eq!(argv[7], format!("head={HEAD}"));
+    assert_eq!(calls[index]["stdin"], "");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_partial_queue_reply_cannot_confirm_the_request() {
+    let mut value = pending();
+    value["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+    let reply = partial_queue_reply();
+    let host = Host::new(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(value),
+        branch_protection(&["chrono / collection"]),
+        reply.clone(),
+    ]);
+    let mut args = open_args();
+    args.push("--auto-merge");
+    let (code, result) = host.run(&args);
+    let calls = host.calls();
+    assert_eq!(calls.len(), 5);
+    assert_one_pinned_queue(&calls, 4);
+    assert_eq!(result["receipts"].as_array().unwrap().len(), 5);
+    let receipt = &result["receipts"][4];
+    assert_eq!(receipt["exit_code"], 0);
+    assert_eq!(receipt["stderr_bytes"], json!([]));
+    assert_eq!(
+        receipt["stdout_bytes"],
+        json!(reply["stdout"].as_str().unwrap().as_bytes())
+    );
+    assert_eq!(
+        (code, result["outcome"].as_str()),
+        (2, Some("unknown")),
+        "{result}"
+    );
+    assert_eq!(result["pr"], 42);
+    assert_eq!(
+        result["error"],
+        "GitHub returned GraphQL errors for auto-merge queue"
+    );
+    assert_ne!(result["auto_merge_requested"], true);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn queue_errors_precede_identity_and_identity_precedes_missing_time() {
+    let mut value = pending();
+    value["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+    let mut args = open_args();
+    args.push("--auto-merge");
+    let mut raw: Value =
+        serde_json::from_str(partial_queue_reply()["stdout"].as_str().unwrap()).unwrap();
+    let pr = &mut raw["data"]["enablePullRequestAutoMerge"]["pullRequest"];
+    pr["headRefOid"] = json!(OTHER);
+    pr["autoMergeRequest"] = json!({});
+    let partial = raw.clone();
+    raw["errors"] = json!([]);
+    let wrong = raw.clone();
+    raw["data"]["enablePullRequestAutoMerge"]["pullRequest"]["headRefOid"] = json!(HEAD);
+    for (body, reason) in [
+        (
+            partial,
+            "GitHub returned GraphQL errors for auto-merge queue",
+        ),
+        (
+            wrong,
+            "auto-merge queue receipt does not match requested PR and head",
+        ),
+        (raw, "invalid remote field /autoMergeRequest/enabledAt"),
+    ] {
+        let host = Host::new(vec![
+            resolve(),
+            list(json!([{"number":42}])),
+            api(value.clone()),
+            branch_protection(&["chrono / collection"]),
+            api(body),
+        ]);
+        let (code, result) = host.run(&args);
+        assert_eq!(
+            (code, result["outcome"].as_str()),
+            (2, Some("unknown")),
+            "{result}"
+        );
+        assert_eq!(result["error"], reason, "{result}");
+        assert_ne!(result["auto_merge_requested"], true);
+        let calls = host.calls();
+        assert_eq!(calls.len(), 5);
+        assert_one_pinned_queue(&calls, 4);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn a_partial_queue_reply_stops_the_watch_before_later_green() {
+    let mut value = pending();
+    value["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+    let mut green = snapshot();
+    green["data"]["repository"]["pullRequest"]["id"] = json!("PR_example");
+    let policy = branch_protection(&["chrono / collection"]);
+    // A complete later success distinguishes a rejected write receipt from a
+    // watch that wrongly accepts it, then fails on an exhausted mock.
+    let host = Host::for_wait(vec![
+        resolve(),
+        list(json!([{"number":42}])),
+        api(value.clone()),
+        policy.clone(),
+        api(value.clone()),
+        partial_queue_reply(),
+        api(value),
+        api(green),
+        policy,
+    ]);
+    let mut args = open_args();
+    args.extend(["--watch-receipt", "--auto-merge"]);
+    let output = host.wait_output(&args, format!("{}\n", completed_event()).as_bytes());
+    let calls = host.calls();
+    assert_one_pinned_queue(&calls, 5);
+    assert_eq!(
+        output.status.code(),
+        Some(69),
+        "stdout={} stderr={} waits={:?} calls={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        host.waits(),
+        calls.len()
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "42\nPR_WATCH_RESULT pr=42 outcome=query-unavailable step=snapshot attempts=1 head_sha={HEAD}\n"
+        )
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "watch unavailable: GitHub returned GraphQL errors for auto-merge queue\n"
+    );
+    assert_eq!(calls.len(), 6);
+    assert!(host.waits().is_empty());
 }
 
 #[test]

@@ -125,7 +125,7 @@ pub(crate) fn sha(value: &str) -> bool {
 pub(crate) type Snapshot = verified_snapshot::PrSnapshot<Value>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 06085ca7b25409dcfb52ddadb90782b175f355a1e46bc7717324dd57cea8c134 Supply borrowed JSON observations, the expected URL and trimmed queue time to the verified PR readers and constructor.
+// verus-boundary 253135567e86f6bef803cf8150c82a89be30880a15f9ae7751d3269a3ce1022b Supply typed JSON reads, the expected URL and Rust trim to detail_fields and the verified snapshot readers.
 pub(crate) fn pull_request(
     value: &Value,
     repo: &str,
@@ -140,15 +140,13 @@ pub(crate) fn pull_request(
     let revision =
         verified_snapshot::check_revision(verified_snapshot::revision_fields(pr, text_at))?;
     let details = verified_snapshot::check_details(
-        verified_snapshot::PrDetails {
-            url: text_at(pr, "/url"),
-            merge_null: pr.get("mergeCommit").is_some_and(Value::is_null),
-            merge_oid: text_at(pr, "/mergeCommit/oid"),
-            queue_null: pr.get("autoMergeRequest").is_some_and(Value::is_null),
-            enabled_at: text_at(pr, "/autoMergeRequest/enabledAt").map(str::trim),
-            branch: text_at(pr, "/headRefName"),
-            draft: pr["isDraft"].as_bool(),
-        },
+        verified_snapshot::detail_fields(
+            pr,
+            text_at,
+            |value, key| value.get(key).map(Value::is_null),
+            |value, key| value[key].as_bool(),
+            str::trim,
+        ),
         &format!("https://github.com/{repo}/pull/{number}"),
         revision.state,
     )?;
@@ -201,7 +199,7 @@ fn action_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5eb08883531deb41df4acd426427f78cae3ef3aa3c25ff2fe89516b4c9f0343d Project GitHub JSON for run_head_matches, read_run_source and resolve_run_target. Supply the first link, count, explicit null and lazy time fields to source_fallback.
+// verus-boundary 74ef3bd53625cc23724edfb4bc2e1f3d4c5886a1b815a7ac6c9f99c5950cb599 Bind GitHub fields to resolve_run_target and no_potential_merge. Supply the link, count and lazy times to source_fallback.
 fn run_target(
     pr: &Value,
     origin: &RunSource<'_>,
@@ -248,7 +246,7 @@ fn run_target(
                 origin,
                 repo,
                 shared,
-                pr.get("potentialMergeCommit").is_some_and(Value::is_null),
+                verified_snapshot::no_potential_merge(pr, |v, key| v.get(key).map(Value::is_null)),
                 repo_head,
                 source,
                 event,
@@ -311,7 +309,7 @@ pub(crate) struct CheckPolicy<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 99897cdb324a8db1d85f00576488fcd2b21f998a2b4dc5704ea8255cc2d1fe59 Bind typed JSON readers, moves, equality, fetch and report callbacks. Supply the first page to run_revision and one action_events adapter to both scans.
+// verus-boundary 4f8b1ad1b10a7815aea193c80aa82b580428b4828fce4e30b0eb50baeff6f4d2 Supply typed JSON readers, moves, equality, fetch and report callbacks. Bind the recorded merge and one Actions adapter to both scans.
 pub(crate) fn evaluate_checks<'a>(
     value: &Value,
     result: &mut Snapshot,
@@ -396,7 +394,7 @@ pub(crate) fn evaluate_checks<'a>(
                 head: &result.head,
                 branch: &result.branch,
                 head_repository: &result.head_repository,
-                merged: result.merge_commit.is_some(),
+                actual: result.merge_commit.as_deref(),
             };
             let revision = verified_snapshot::run_revision(
                 &target,
