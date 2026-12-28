@@ -3624,6 +3624,152 @@ fn the_repository_name_is_required_only_on_a_clean_envelope() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn the_wrong_number_does_not_authorize_a_base_read() {
+    let forbidden = |k: &'static str| -> Option<&'static str>
+        requires false,
+    { None };
+    let wrong = policy::read_pr_source(Some(43), 42, "dev", forbidden);
+    let missing = policy::read_pr_source(None, 42, "dev", forbidden);
+    assert(wrong == Err::<&str, _>("PR number, base or head repository mismatch"));
+    assert(missing == wrong);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_wrong_or_missing_base_stops_before_the_source_repository() {
+    proof { reveal_strlit("dev"); reveal_strlit("main"); }
+    let absent = |k: &'static str| -> (v: Option<&'static str>)
+        requires k == "/baseRefName",
+        ensures v.is_none(),
+    { None };
+    let wrong = |k: &'static str| -> (v: Option<&'static str>)
+        requires k == "/baseRefName",
+        ensures v == Some("main"),
+    { Some("main") };
+    let lost = policy::read_pr_source(Some(42), 42, "dev", absent);
+    let mismatch = policy::read_pr_source(Some(42), 42, "dev", wrong);
+    assert(lost == Err::<&str, _>("invalid remote field /baseRefName"));
+    assert(mismatch == Err::<&str, _>("PR number, base or head repository mismatch"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_matching_base_admits_only_its_observed_source(name: &'static str)
+    requires policy::source_name(name.spec_bytes()),
+{
+    proof { reveal_strlit("/baseRefName"); reveal_strlit("/headRepository/nameWithOwner"); }
+    let read = |k: &'static str| -> (v: Option<&'static str>)
+        requires k == "/baseRefName" || k == "/headRepository/nameWithOwner",
+        ensures v == Some(if k@ == "/baseRefName"@ { "dev" } else { name }),
+    {
+        Some(if policy::same_text(k, "/baseRefName") { "dev" } else { name })
+    };
+    let source = policy::read_pr_source(Some(42), 42, "dev", read);
+    assert(source == Ok::<_, &str>(name));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_missing_mergeability_precedes_bad_base_bytes(bad: &str)
+    requires !policy::sha_format(bad.spec_bytes()),
+{
+    let r = policy::check_revision(policy::RevisionFields {
+        base: Some(bad), mergeable: None, head: None, state: None,
+        live_base: None, live_head: None,
+    });
+    assert(r == Err::<policy::CheckedRevision, _>("invalid remote field /mergeable"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_live_tip_cannot_replace_an_invalid_recorded_head(base: &str, bad: &str)
+    requires policy::sha_format(base.spec_bytes()), !policy::sha_format(bad.spec_bytes()),
+{
+    let r = policy::check_revision(policy::RevisionFields {
+        base: Some(base), mergeable: Some("MERGEABLE"), head: Some(bad), state: None,
+        live_base: Some(base), live_head: Some(base),
+    });
+    assert(r == Err::<policy::CheckedRevision, _>("invalid PR head SHA"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn opening_and_closing_select_different_sources(
+    base: &str, head: &str, live_base: &str, live_head: &str,
+)
+    requires policy::sha_format(base.spec_bytes()), policy::sha_format(head.spec_bytes()),
+        policy::sha_format(live_base.spec_bytes()), policy::sha_format(live_head.spec_bytes()),
+{
+    proof { reveal_strlit("OPEN"); reveal_strlit("CLOSED"); }
+    let open = policy::check_revision(policy::RevisionFields {
+        base: Some(base), mergeable: Some("CONFLICTING"), head: Some(head), state: Some("OPEN"),
+        live_base: Some(live_base), live_head: Some(live_head),
+    });
+    assert(open matches Ok(r) && r.base == live_base && r.head == live_head
+        && r.recorded_base == base && r.recorded_head == head && r.state == "OPEN"
+        && r.mergeable == "CONFLICTING");
+    let closed = policy::check_revision(policy::RevisionFields {
+        base: Some(base), mergeable: Some("UNKNOWN"), head: Some(head), state: Some("CLOSED"),
+        live_base: None, live_head: None,
+    });
+    assert(closed matches Ok(r) && r.base == base && r.head == head
+        && r.recorded_base == base && r.recorded_head == head && r.state == "CLOSED"
+        && r.mergeable == "UNKNOWN");
+}
+
+#[cfg(verus_keep_ghost)]
+fn each_recorded_and_live_ref_comes_from_its_own_path() {
+    let read = |r: &u8, k: &'static str| -> (v: Option<&'static str>)
+        requires *r == 7,
+        ensures v == Some(k),
+    { Some(k) };
+    let p = policy::revision_fields(&7u8, read);
+    assert(p.base == Some("/baseRefOid") && p.head == Some("/headRefOid"));
+    assert(p.live_base == Some("/baseRef/target/oid") && p.live_head == Some("/headRef/target/oid"));
+    assert(p.mergeable == Some("/mergeable") && p.state == Some("/state"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn publishing_a_snapshot_keeps_the_recorded_pair_separate_from_the_live_pair(
+    base: &str, head: &str, from: &str, to: &str, source: &str, url: &str, branch: &str,
+) {
+    let revision = policy::CheckedRevision {
+        recorded_base: from, recorded_head: to, base, head, state: "OPEN", mergeable: "UNKNOWN",
+    };
+    let details = policy::CheckedDetails {
+        url, merge_commit: None, auto_merge_enabled: true, branch, draft: false,
+    };
+    let s = policy::new_snapshot::<u8>(42, Some("node"), source, revision, details);
+    assert(s.pr_base_oid@ == from@ && s.pr_head_oid@ == to@);
+    assert(s.base_oid@ == base@ && s.head@ == head@ && s.mergeable@ == "UNKNOWN"@);
+    assert(s.number == 42);
+    assert(s.node_id matches Some(id) && id@ == "node"@);
+    assert(s.head_repository@ == source@ && s.state@ == "OPEN"@);
+    assert(s.url@ == url@ && s.branch@ == branch@ && !s.draft && s.auto_merge_enabled);
+    assert(s.merge_commit.is_none() && s.checks@.len() == 0 && !s.empty_latest && !s.defer_queue);
+    assert(s.run_pin.is_none() && s.outcome@ == "pending"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_terminal_snapshot_keeps_the_recorded_revisions_without_live_refs(
+    base: &str, head: &str, merge: &str,
+)
+    requires policy::sha_format(base.spec_bytes()), policy::sha_format(head.spec_bytes()),
+        policy::sha_format(merge.spec_bytes()),
+{
+    proof { reveal_strlit("MERGED"); reveal_strlit("OPEN"); }
+    let checked = policy::check_revision(policy::RevisionFields {
+        base: Some(base), mergeable: Some("UNKNOWN"), head: Some(head), state: Some("MERGED"),
+        live_base: None, live_head: None,
+    });
+    let Ok(revision) = checked else { assert(false); return; };
+    let details = policy::check_details(policy::PrDetails {
+        url: Some("pr"), merge_null: false, merge_oid: Some(merge), queue_null: true,
+        enabled_at: None, branch: Some("topic"), draft: Some(false),
+    }, "pr", revision.state);
+    let Ok(fields) = details else { assert(false); return; };
+    let snap = policy::new_snapshot::<u8>(42, None, "a/r", revision, fields);
+    assert(snap.node_id.is_none() && !snap.auto_merge_enabled);
+    assert(snap.base_oid@ == base@ && snap.head@ == head@);
+    assert(snap.merge_commit matches Some(id) && id@ == merge@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_bad_url_precedes_merge_queue_branch_and_draft_errors() {
     use policy::{check_details, PrDetails, CheckedDetails};
     proof { reveal_strlit("OPEN"); reveal_strlit("MERGED"); reveal_strlit("ok"); reveal_strlit("bad"); }

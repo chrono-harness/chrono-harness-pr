@@ -805,6 +805,175 @@ pub(crate) fn repository_response<'a, T: 'a, F: FnOnce(&'a T, &'static str) -> O
     }
 }
 
+/// An unrelated number must not trigger a read of the requested PR's base.
+/// Only after both match can the source repository identify a fork.
+pub(crate) fn read_pr_source<'a, F: Fn(&'static str) -> Option<&'a str>>(
+    observed: Option<u64>, number: u64, expected: &str, text: F,
+) -> (out: Result<&'a str, &'static str>)
+    requires
+        observed == Some(number) ==> text.requires(("/baseRefName",)),
+        forall|base: &'a str| observed == Some(number)
+            && #[trigger] text.ensures(("/baseRefName",), Some(base)) && base@ == expected@
+            ==> text.requires(("/headRepository/nameWithOwner",)),
+    ensures ({
+        let mismatch = Err::<&str, &str>("PR number, base or head repository mismatch");
+        if observed != Some(number) { out == mismatch }
+        else { exists|b: Option<&'a str>| #[trigger] text.ensures(("/baseRefName",), b) &&
+            match b {
+                None => out == Err::<&str, &str>("invalid remote field /baseRefName"),
+                Some(base) if base@ != expected@ => out == mismatch,
+                Some(_) => exists|s: Option<&'a str>|
+                    #[trigger] text.ensures(("/headRepository/nameWithOwner",), s)
+                    && out == match s {
+                        None => Err("invalid remote field /headRepository/nameWithOwner"),
+                        Some(repo) if source_name(repo.spec_bytes()) => Ok(repo),
+                        Some(_) => Err("invalid PR head repository"),
+                    },
+            }
+        }
+    }),
+{
+    let mismatch = "PR number, base or head repository mismatch";
+    if !matches_pr_number(observed, number) { return Err(mismatch); }
+    let base_name = text("/baseRefName");
+    assert(text.ensures(("/baseRefName",), base_name));
+    let Some(base) = base_name else { return Err("invalid remote field /baseRefName"); };
+    if !same_text(base, expected) { return Err(mismatch); }
+    let source = text("/headRepository/nameWithOwner");
+    assert(text.ensures(("/headRepository/nameWithOwner",), source));
+    let Some(repo) = source else { return Err("invalid remote field /headRepository/nameWithOwner"); };
+    if !head_repository_name(repo.as_bytes()) { return Err("invalid PR head repository"); }
+    Ok(repo)
+}
+
+pub(crate) struct RevisionFields<'a> {
+    pub base: Option<&'a str>,
+    pub mergeable: Option<&'a str>,
+    pub head: Option<&'a str>,
+    pub state: Option<&'a str>,
+    pub live_base: Option<&'a str>,
+    pub live_head: Option<&'a str>,
+}
+
+/// The JSON reader projects strings without assigning meaning to missing fields.
+pub(crate) fn revision_fields<'a, T: 'a, F: Fn(&'a T, &'static str) -> Option<&'a str>>(
+    pr: &'a T, text: F,
+) -> (r: RevisionFields<'a>)
+    requires forall|path: &'static str| text.requires((pr, path)),
+    ensures
+        text.ensures((pr, "/baseRefOid"), r.base),
+        text.ensures((pr, "/mergeable"), r.mergeable),
+        text.ensures((pr, "/headRefOid"), r.head),
+        text.ensures((pr, "/state"), r.state),
+        text.ensures((pr, "/baseRef/target/oid"), r.live_base),
+        text.ensures((pr, "/headRef/target/oid"), r.live_head),
+{
+    RevisionFields {
+        base: text(pr, "/baseRefOid"),
+        mergeable: text(pr, "/mergeable"),
+        head: text(pr, "/headRefOid"),
+        state: text(pr, "/state"),
+        live_base: text(pr, "/baseRef/target/oid"),
+        live_head: text(pr, "/headRef/target/oid"),
+    }
+}
+
+pub(crate) struct CheckedRevision<'a> {
+    pub recorded_base: &'a str,
+    pub recorded_head: &'a str,
+    pub base: &'a str,
+    pub head: &'a str,
+    pub state: &'a str,
+    pub mergeable: &'a str,
+}
+
+/// Both recorded base fields are required before validating their contents.
+/// A valid live tip cannot vouch for a malformed recorded revision.
+pub(crate) fn check_revision<'a>(p: RevisionFields<'a>)
+    -> (out: Result<CheckedRevision<'a>, &'static str>)
+    ensures out == match (p.base, p.mergeable, p.head, p.state) {
+        (None, _, _, _) => Err("invalid remote field /baseRefOid"),
+        (_, None, _, _) => Err("invalid remote field /mergeable"),
+        (Some(b), Some(m), _, _) if !base_and_mergeability(b, m) =>
+            Err("invalid PR base SHA or mergeability"),
+        (_, _, None, _) => Err("invalid remote field /headRefOid"),
+        (_, _, Some(h), _) if !sha_format(h.spec_bytes()) => Err("invalid PR head SHA"),
+        (_, _, _, None) => Err("invalid remote field /state"),
+        (_, _, _, Some(s)) if !pr_state_spec(s@) => Err("unknown PR state"),
+        (Some(recorded_base), Some(mergeable), Some(recorded_head), Some(state)) =>
+            match selected_commits(state, recorded_base, recorded_head, p.live_base, p.live_head) {
+                Err(e) => Err(e),
+                Ok((base, head)) => Ok(CheckedRevision {
+                    recorded_base, recorded_head, base, head, state, mergeable,
+                }),
+            },
+    },
+{
+    let Some(recorded_base) = p.base else { return Err("invalid remote field /baseRefOid"); };
+    let Some(mergeable) = p.mergeable else { return Err("invalid remote field /mergeable"); };
+    if !valid_base_and_mergeability(recorded_base, mergeable) {
+        return Err("invalid PR base SHA or mergeability");
+    }
+    let Some(recorded_head) = p.head else { return Err("invalid remote field /headRefOid"); };
+    if !valid_sha_text(recorded_head) { return Err("invalid PR head SHA"); }
+    let Some(state) = p.state else { return Err("invalid remote field /state"); };
+    if !valid_pr_state(state) { return Err("unknown PR state"); }
+    let (base, head) = match snapshot_branch_oids(
+        state, recorded_base, recorded_head, p.live_base, p.live_head,
+    ) {
+        Err(e) => return Err(e),
+        Ok(pair) => pair,
+    };
+    Ok(CheckedRevision { recorded_base, recorded_head, base, head, state, mergeable })
+}
+
+/// Keep both recorded OIDs for protected checks even when an open PR uses
+/// the current tips. Check results and pins belong to the subsequent rollup.
+pub(crate) fn new_snapshot<T>(
+    number: u64, id: Option<&str>, source: &str, revision: CheckedRevision, details: CheckedDetails,
+) -> (snap: PrSnapshot<T>)
+    ensures
+        snap.number == number,
+        match id {
+            None => snap.node_id.is_none(),
+            Some(node) => snap.node_id matches Some(s) && s@ == node@,
+        },
+        snap.head_repository@ == source@, snap.state@ == revision.state@,
+        snap.pr_base_oid@ == revision.recorded_base@, snap.pr_head_oid@ == revision.recorded_head@,
+        snap.base_oid@ == revision.base@, snap.head@ == revision.head@,
+        snap.mergeable@ == revision.mergeable@, snap.url@ == details.url@,
+        snap.branch@ == details.branch@, snap.draft == details.draft,
+        snap.auto_merge_enabled == details.auto_merge_enabled,
+        match details.merge_commit {
+            None => snap.merge_commit.is_none(),
+            Some(commit) => snap.merge_commit matches Some(s) && s@ == commit@,
+        },
+        snap.checks@.len() == 0, !snap.empty_latest, !snap.defer_queue,
+        snap.run_pin.is_none(), snap.outcome@ == "pending"@,
+{
+    PrSnapshot {
+        number,
+        node_id: match id { Some(s) => Some(s.to_string()), None => None },
+        url: details.url.to_string(),
+        head: revision.head.to_string(),
+        pr_head_oid: revision.recorded_head.to_string(),
+        pr_base_oid: revision.recorded_base.to_string(),
+        branch: details.branch.to_string(),
+        head_repository: source.to_string(),
+        base_oid: revision.base.to_string(),
+        mergeable: revision.mergeable.to_string(),
+        state: revision.state.to_string(),
+        merge_commit: match details.merge_commit { Some(s) => Some(s.to_string()), None => None },
+        draft: details.draft,
+        auto_merge_enabled: details.auto_merge_enabled,
+        checks: Vec::new(),
+        empty_latest: false,
+        defer_queue: false,
+        run_pin: None,
+        outcome: "pending",
+    }
+}
+
 pub open spec fn recorded_merge_result<'a>(state: &str, null: bool, oid: Option<&'a str>)
     -> Result<Option<&'a str>, &'static str>
 {
@@ -3411,13 +3580,27 @@ pub fn valid_pr_state(state: &str) -> (valid: bool)
         || same_text(state, "MERGED")
 }
 
+pub open spec fn selected_commits<'a>(
+    state: &str, pr_base: &'a str, pr_head: &'a str,
+    live_base: Option<&'a str>, live_head: Option<&'a str>,
+) -> Result<(&'a str, &'a str), &'static str> {
+    if state@ != "OPEN"@ { Ok((pr_base, pr_head)) }
+    else { match (live_base, live_head) {
+        (None, _) => Err("invalid remote field /baseRef/target/oid"),
+        (_, None) => Err("invalid remote field /headRef/target/oid"),
+        (Some(base), Some(head)) => if sha_format(base.spec_bytes()) && sha_format(head.spec_bytes()) {
+            Ok((base, head))
+        } else { Err("invalid live branch SHA") },
+    }}
+}
+
 /// GitHub may retain the PR's recorded base after the branch moves. Open PRs
 /// use the live refs, and terminal PRs retain their recorded OIDs.
 pub fn snapshot_branch_oids<'a>(
     state: &str, pr_base: &'a str, pr_head: &'a str,
     live_base: Option<&'a str>, live_head: Option<&'a str>,
 ) -> (selected: Result<(&'a str, &'a str), &'static str>)
-    ensures match selected {
+    ensures selected == selected_commits(state, pr_base, pr_head, live_base, live_head), match selected {
         Ok((base, head)) => if state@ == "OPEN"@ {
             live_base == Some(base) && live_head == Some(head)
                 && sha_format(base.spec_bytes()) && sha_format(head.spec_bytes())
@@ -3575,10 +3758,14 @@ pub fn graphql_errors(null: bool, count: Option<usize>) -> (errors: bool)
     !null && !matches!(count, Some(0))
 }
 
+pub open spec fn source_name(bytes: Seq<u8>) -> bool {
+    exists|i: int| 0 < i && i + 1 < bytes.len()
+        && (#[trigger] bytes[i]) == 47
+        && forall|j: int| 0 <= j < bytes.len() && i != j ==> (#[trigger] bytes[j]) != 47
+}
+
 pub fn head_repository_name(bytes: &[u8]) -> (accepted: bool)
-    ensures accepted == (exists|i: int| 0 < i && i + 1 < bytes@.len()
-        && (#[trigger] bytes@[i]) == 47
-        && forall|j: int| 0 <= j < bytes@.len() && i != j ==> (#[trigger] bytes@[j]) != 47),
+    ensures accepted == source_name(bytes@),
 {
     let mut slash = bytes.len();
     let mut i = 0;
@@ -3610,9 +3797,13 @@ pub fn head_repository_name(bytes: &[u8]) -> (accepted: bool)
     }
 }
 
+pub open spec fn base_and_mergeability(base: &str, mergeable: &str) -> bool {
+    sha_format(base.spec_bytes()) && (mergeable@ == "MERGEABLE"@
+        || mergeable@ == "CONFLICTING"@ || mergeable@ == "UNKNOWN"@)
+}
+
 pub fn valid_base_and_mergeability(base: &str, mergeable: &str) -> (accepted: bool)
-    ensures accepted == (sha_format(base.spec_bytes()) && (mergeable@ == "MERGEABLE"@
-        || mergeable@ == "CONFLICTING"@ || mergeable@ == "UNKNOWN"@)),
+    ensures accepted == base_and_mergeability(base, mergeable),
 {
     valid_sha_text(base) && (same_text(mergeable, "MERGEABLE")
         || same_text(mergeable, "CONFLICTING") || same_text(mergeable, "UNKNOWN"))
