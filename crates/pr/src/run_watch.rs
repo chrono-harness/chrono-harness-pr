@@ -1,10 +1,15 @@
 //! Wait for a GitHub Actions run and report the observed attempt and jobs.
 #[cfg(verus_keep_ghost)]
-use super::super::{positive_id, same_text, sha_format, valid_sha_text};
+use super::super::{
+    PrSnapshot, matches_attempt, positive_id, same_text, sha_format, valid_sha_text,
+    workflow_outcome, workflow_result,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_snapshot::{positive_id, same_text, valid_sha_text};
+use crate::verified_snapshot::{
+    PrSnapshot, matches_attempt, positive_id, same_text, valid_sha_text, workflow_outcome,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::{Client, branch, verified_snapshot};
+use crate::{Client, branch};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
@@ -109,28 +114,46 @@ pub(crate) fn run_number(bytes: &[u8], parsed: Option<u64>) -> (out: Option<u64>
     positive_id(parsed)
 }
 
-/// Reject the header and the requested attempt before inspecting any jobs.
-/// The adapter owns the sort. Validate its entire result before publishing it.
-fn checked_jobs<F: FnOnce(Vec<Job>) -> Vec<Job>>(
-    header: bool, requested: Option<u64>, observed: u64, jobs: Vec<Job>, sort: F,
-) -> (out: Result<Vec<Job>, &'static str>)
-    requires sort.requires((jobs,)),
-    ensures if !header || (requested matches Some(n) && n != observed) {
+/// Validate the attempt and its jobs on the same decoded run. A successful
+/// read changes only the order of whole jobs, including their nested steps.
+pub(crate) fn checked_jobs(
+    id: u64, attempt: Option<u64>, url: &str, valid_branch: bool, mut run: Run,
+) -> (out: Result<Run, &'static str>)
+    ensures if id != run.database_id || run.workflow_database_id == 0 || run.attempt == 0 ||
+        run.url@ != url@ || run.event@.len() == 0 || !valid_branch ||
+        !sha_format(vstd::utf8::encode_utf8(run.head_sha@)) ||
+        (attempt matches Some(n) && n != run.attempt) {
         out matches Err(e) && e@ == "GitHub returned a different or invalid workflow run"@
     } else {
-        exists|ordered: Vec<Job>| #[trigger] sort.ensures((jobs,), ordered) &&
-            if forall|i: int| 0 <= i < ordered.len() ==> #[trigger] ordered_at(ordered@, i) {
-                out == Ok::<Vec<Job>, &'static str>(ordered)
+        exists|ordered: Seq<Job>| {
+            &&& ordered.len() == run.jobs.len()
+            &&& #[trigger] ordered.to_multiset() == run.jobs@.to_multiset()
+            &&& forall|i:int,j:int| #![trigger ordered[i], ordered[j]]
+                0 <= i < j < ordered.len() ==> ordered[i].id() <= ordered[j].id()
+            &&& if forall|i: int| 0 <= i < ordered.len() ==> #[trigger] ordered_at(ordered, i) {
+                out matches Ok(v) && v.jobs@ == ordered && v == (Run { jobs: v.jobs, ..run })
             } else { out matches Err(e) && e@ == "invalid workflow job identity"@ }
+        }
     },
 {
-    if !header || (match requested { Some(n) => n != observed, None => false }) {
+    let valid = valid_run_header(id, run.database_id, run.workflow_database_id, run.attempt,
+        &run.url, url, &run.event, valid_branch, &run.head_sha);
+    if !valid || (match attempt { Some(n) => n != run.attempt, None => false }) {
         return Err("GitHub returned a different or invalid workflow run");
     }
-    let ordered = sort(jobs);
-    assert(sort.ensures((jobs,), ordered));
-    if !valid_job_ids(&ordered) { return Err("invalid workflow job identity"); }
-    Ok(ordered)
+    let key = |job: &Job| -> (id: u64)
+        ensures id == job.id(),
+    { job.database_id };
+    run.jobs.as_mut_slice().sort_by_key(key);
+    proof {
+        assert forall|i:int,j:int| #![trigger run.jobs@[i], run.jobs@[j]]
+            0 <= i < j < run.jobs.len() implies run.jobs@[i].id() <= run.jobs@[j].id() by {
+            assert(key.ensures((&run.jobs@[i],),run.jobs@[i].id()));
+            assert(key.ensures((&run.jobs@[j],),run.jobs@[j].id()));
+        }
+    }
+    if !valid_job_ids(&run.jobs) { return Err("invalid workflow job identity"); }
+    Ok(run)
 }
 
 /// Only a standalone watch owns the head and outcome of the command receipt.
@@ -154,6 +177,77 @@ fn standalone(event: &str, branch: &str, pr: Option<&str>, sha: &str, expected: 
         },
     }
 }
+
+/// A PR read supplies the branch and optional workflow pin as one snapshot.
+/// The standalone command has no PR binding, even with an explicit head.
+pub(crate) enum Target<'a,T> {
+    Standalone(Option<&'a str>),
+    PullRequest(&'a str,&'a PrSnapshot<T>),
+}
+
+pub(crate) fn binding<'a,T>(target: Target<'a,T>)
+    -> (out: (Option<&'a str>,Option<&'a str>,Option<(u64,u64)>))
+    ensures match target {
+        Target::Standalone(head) => out == (head, None, None),
+        Target::PullRequest(head, current) => out.0 == Some(head)
+            && (out.1 matches Some(branch) && branch@ == current.branch@)
+            && out.2 == current.run_pin,
+    },
+{
+    match target {
+        Target::Standalone(head) => (head,None,None),
+        Target::PullRequest(head, current) => (Some(head),Some(current.branch.as_str()),current.run_pin),
+    }
+}
+
+/// A wrong workflow/attempt cannot overwrite a previous observation. Once
+/// admitted, retain the run even when the PR trigger or status is invalid.
+pub(crate) struct Publication<'a> {
+    pub run: Option<&'a Run>,
+    pub observed: Option<&'a str>,
+    pub outcome: Option<&'static str>,
+    pub result: Result<&'static str, &'static str>,
+}
+
+pub(crate) fn record<'a>(pin: Option<(u64,u64)>, run: &'a Run,
+    head: &str, pr: Option<&str>) -> (out: Publication<'a>)
+    ensures
+        if pin.is_some() && pin != Some((run.workflow_database_id,run.attempt)) {
+            &&& out.run.is_none() && out.observed.is_none() && out.outcome.is_none()
+            &&& out.result matches Err(e) && e@ == "selected Actions workflow or attempt changed"@
+        } else {
+            &&& out.run == Some(run)
+            &&& if pr.is_none() { out.observed matches Some(h) && h@ == run.head_sha@ } else { out.observed.is_none() }
+            &&& out.outcome == match (pr,out.result) { (None,Ok(label)) => Some(label), _ => None }
+            &&& if pr matches Some(branch) && (run.event@ != "pull_request"@ ||
+                    run.head_branch@ != branch@ || run.head_sha@ != head@) {
+                out.result matches Err(e) && e@ == "Actions run does not match the pull request event, branch and head"@
+            } else {
+                exists|status:&str, conclusion:&str, sha:&str|
+                    #[trigger] workflow_result(status, conclusion, sha, head, out.result)
+                    && status@ == run.status@ && conclusion@ == run.conclusion@ && sha@ == run.head_sha@
+            }
+        },
+{
+    if !matches_attempt(pin, run.workflow_database_id, run.attempt) {
+        return Publication { run: None, observed: None, outcome: None,
+            result: Err("selected Actions workflow or attempt changed") };
+    }
+    let own = match standalone(&run.event, &run.head_branch, pr, &run.head_sha, head) {
+        Err(e) => return Publication {
+            run: Some(run), observed: None, outcome: None, result: Err(e),
+        },
+        Ok(own) => own,
+    };
+    let result = workflow_outcome(&run.status, &run.conclusion, &run.head_sha, head);
+    Publication {
+        run: Some(run),
+        observed: if own { Some(run.head_sha.as_str()) } else { None },
+        outcome: match result { Ok(label) if own => Some(label), _ => None },
+        result,
+    }
+}
+
 
 spec fn pinned_head<'a>(expected: Option<&'a str>, observed: &'a str) -> &'a str {
     match expected { Some(h) => h, None => observed }
@@ -229,24 +323,23 @@ fn observe_attempt<'a, S, C, W, F>(state: S, run: u64, attempt: u64, observed: &
 }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Run {
-    database_id: u64,
-    workflow_database_id: u64,
-    attempt: u64,
-    url: String,
-    event: String,
-    head_branch: String,
-    head_sha: String,
-    status: String,
-    conclusion: String,
-    jobs: Vec<Job>,
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "camelCase"))]
+pub(crate) struct Run {
+    pub database_id: u64,
+    pub workflow_database_id: u64,
+    pub attempt: u64,
+    pub url: String,
+    pub event: String,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub status: String,
+    pub conclusion: String,
+    pub jobs: Vec<Job>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cd43725f43220c30f2c810cbd18d734b25ef1f45237cd365f7a0b1d686781b0e Decode gh run view fields for valid_run_header and provide the job sort to checked_jobs.
+// verus-boundary 30cb93e1bcf62cd3c42a569cf4c2e624e94aa07864984e9a371372588471d35a Decode gh run view and supply the expected URL and branch parser verdict for the checked run.
 fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, String> {
     let mut args = vec![
         "run".into(),
@@ -262,8 +355,7 @@ fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, Strin
         args.extend(["--attempt".into(), number.to_string()]);
     }
     let raw = client.call(args, &[])?;
-    let mut run: Run =
-        serde_json::from_value(raw).map_err(|e| format!("invalid workflow run: {e}"))?;
+    let run: Run = serde_json::from_value(raw).map_err(|e| format!("invalid workflow run: {e}"))?;
     let mut expected_url = format!(
         "https://github.com/{}/actions/runs/{id}",
         client.config.repository
@@ -271,59 +363,33 @@ fn read(client: &mut Client, id: u64, attempt: Option<u64>) -> Result<Run, Strin
     if let Some(number) = attempt {
         expected_url.push_str(&format!("/attempts/{number}"));
     }
-    let valid = valid_run_header(
-        id,
-        run.database_id,
-        run.workflow_database_id,
-        run.attempt,
-        &run.url,
-        &expected_url,
-        &run.event,
-        branch(&run.head_branch),
-        &run.head_sha,
-    );
-    run.jobs = checked_jobs(valid, attempt, run.attempt, run.jobs, |mut jobs| {
-        jobs.sort_by_key(|job| job.database_id);
-        jobs
-    })?;
-    Ok(run)
+    checked_jobs(id, attempt, &expected_url, branch(&run.head_branch), run).map_err(str::to_owned)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9a2586d3505984f375f3a28234b5c9ec966b4a40076a3d4ce75db7d18ae32a59 Project standalone and workflow_outcome onto the CLI or PR receipt.
-fn record(
-    client: &mut Client,
-    run: &Run,
-    head: &str,
-    pr_branch: Option<&str>,
-) -> Result<&'static str, String> {
-    client.result["run"] = json!(run);
-    let own = standalone(&run.event, &run.head_branch, pr_branch, &run.head_sha, head)?;
-    if own {
-        client.result["observed_head"] = json!(run.head_sha);
-    }
-    let outcome =
-        verified_snapshot::workflow_outcome(&run.status, &run.conclusion, &run.head_sha, head)?;
-    if own {
-        client.result["outcome"] = json!(outcome);
-    }
-    Ok(outcome)
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary a36ca7eedb6ccfcf06d72d1b7f7dc43ed10e526914a02223fbb57bc953724b80 Supply the first gh observation, blocking wait and pinned readback to observe_attempt.
+// verus-boundary eab0955bae8a4f2ee56154ca7c921122e9bc9a7dc5e2bce0edc76675d2e0c3f9 Supply gh to observe_attempt and serialize only the fields admitted by record on each read.
 pub(crate) fn watch(
     client: &mut Client,
     id: u64,
-    expected: Option<&str>,
-    pr_branch: Option<&str>,
-    pin: Option<(u64, u64)>,
+    target: Target<'_, serde_json::Value>,
 ) -> Result<(), String> {
     client.result["run_id"] = json!(id);
     let initial = read(client, id, None)?;
-    if !verified_snapshot::matches_attempt(pin, initial.workflow_database_id, initial.attempt) {
-        return Err("selected Actions workflow or attempt changed".into());
-    }
+    let (expected, pr_branch, pin) = binding(target);
+    let publish = |client: &mut Client, run: &Run, head: &str| {
+        let receipt = record(pin, run, head, pr_branch);
+        if let Some(admitted) = receipt.run {
+            client.result["expected_head"] = json!(head);
+            client.result["run"] = json!(admitted);
+        }
+        if let Some(observed) = receipt.observed {
+            client.result["observed_head"] = json!(observed);
+        }
+        if let Some(label) = receipt.outcome {
+            client.result["outcome"] = json!(label);
+        }
+        receipt.result.map_err(str::to_owned)
+    };
     observe_attempt(
         client,
         id,
@@ -331,8 +397,7 @@ pub(crate) fn watch(
         &initial.head_sha,
         expected,
         |client, head| {
-            client.result["expected_head"] = json!(head);
-            let result = record(client, &initial, head, pr_branch);
+            let result = publish(client, &initial, head);
             (client, result)
         },
         |client, run| {
@@ -358,16 +423,8 @@ pub(crate) fn watch(
             (client, result)
         },
         |client, run, attempt, head| {
-            let result = read(client, run, attempt).and_then(|finished| {
-                if !verified_snapshot::matches_attempt(
-                    pin,
-                    finished.workflow_database_id,
-                    finished.attempt,
-                ) {
-                    return Err("selected Actions workflow or attempt changed".into());
-                }
-                record(client, &finished, head, pr_branch)
-            });
+            let result =
+                read(client, run, attempt).and_then(|finished| publish(client, &finished, head));
             (client, result)
         },
     )

@@ -1738,7 +1738,7 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    // verus-boundary 58999ad85e843407e0fbd47bba41298529b0806aa47ad8db213f63aaf66736bd Supply separate empty and deferred observations and the pinned request to queue_on_watch. Apply begin_wait and after_readback.
+    // verus-boundary d694c156aa979144b3602d14a024197391405adc47e60ccd6ea8dde15925f86c Supply separate empty and deferred observations and the pinned request to queue_on_watch. Pass the selected snapshot to the watch binding through begin_wait and apply after_readback.
     fn execute(&mut self, args: &Args) -> Result<(), String> {
         use verified_snapshot::{ClientAction, Readback};
         let status_only = match verified_snapshot::client_action(&args.command) {
@@ -1747,9 +1747,9 @@ impl<'a> Client<'a> {
                 return run_watch::watch(
                     self,
                     args.run_id()?,
-                    args.values.get("--head-sha").map(String::as_str),
-                    None,
-                    None,
+                    run_watch::Target::Standalone(
+                        args.values.get("--head-sha").map(String::as_str),
+                    ),
                 );
             }
             ClientAction::Open => return self.open(args),
@@ -1797,13 +1797,7 @@ impl<'a> Client<'a> {
             args.values.contains_key("--run"),
             |client| {
                 let result = args.run_id().and_then(|id| {
-                    run_watch::watch(
-                        client,
-                        id,
-                        Some(head),
-                        Some(&current.branch),
-                        current.run_pin,
-                    )
+                    run_watch::watch(client, id, run_watch::Target::PullRequest(head, &current))
                 });
                 (client, result)
             },

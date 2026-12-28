@@ -192,6 +192,112 @@ pub(crate) fn recheck_ci<E, F: FnOnce() -> std::result::Result<(usize, bool), E>
     }
 }
 
+/// Borrow the nine non-fork fields compared at refresh. The base commit can
+/// advance independently and is reported from the final read instead.
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq))]
+pub(crate) struct Identity<'a,T> {
+    pub number: &'a T,
+    pub author: String,
+    pub head: &'a T,
+    pub branch: &'a T,
+    pub base_repo: &'a T,
+    pub state: &'a T,
+    pub draft: &'a T,
+    pub mergeable: &'a T,
+    pub merge_sha: &'a T,
+}
+
+pub(crate) fn pr_identity<'a,T:'a, F: Fn(&'a T, &'static str) -> &'a T, N: FnOnce(&'a T) -> Option<u64>>(
+    pr: &'a T, author: String, field: F, number: N,
+) -> (out: (Option<u64>, Identity<'a,T>))
+    requires forall|path:&'static str| field.requires((pr,path,)),
+        forall|value:&'a T| number.requires((value,)),
+    ensures
+        exists|repo:&'a T| #[trigger] field.ensures((pr,"/head/repo/id",),repo)
+            && number.ensures((repo,),out.0),
+        field.ensures((pr,"/number",),out.1.number),
+        out.1.author == author,
+        field.ensures((pr,"/head/sha",),out.1.head),
+        field.ensures((pr,"/base/ref",),out.1.branch),
+        field.ensures((pr,"/base/repo/id",),out.1.base_repo),
+        field.ensures((pr,"/state",),out.1.state),
+        field.ensures((pr,"/draft",),out.1.draft),
+        field.ensures((pr,"/mergeable",),out.1.mergeable),
+        field.ensures((pr,"/merge_commit_sha",),out.1.merge_sha),
+{
+    let fork = field(pr,"/head/repo/id");
+    assert(field.ensures((pr,"/head/repo/id",),fork));
+    (number(fork),Identity {
+        number: field(pr,"/number"), author, head: field(pr,"/head/sha"),
+        branch: field(pr,"/base/ref"), base_repo: field(pr,"/base/repo/id"),
+        state: field(pr,"/state"), draft: field(pr,"/draft"), mergeable: field(pr,"/mergeable"),
+        merge_sha: field(pr,"/merge_commit_sha"),
+    })
+}
+
+/// The sort key is also the number published in the receipt.
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+pub(crate) struct QueueRow<T> {
+    pub number: u64,
+    #[cfg_attr(not(verus_keep_ghost), serde(flatten))]
+    pub fields: T,
+}
+
+/// Keys are the validated PR or issue numbers. Keep even equal-number rows
+/// intact, without reading a second key back out of the JSON payload.
+pub(crate) fn ordered_rows<T>(mut rows: Vec<QueueRow<T>>) -> (out: Vec<QueueRow<T>>)
+    ensures
+        out.len() == rows.len(),
+        out@.to_multiset() == rows@.to_multiset(),
+        forall|i:int,j:int| #![trigger out@[i], out@[j]]
+            0 <= i < j < out.len() ==> out@[i].number <= out@[j].number,
+{
+    let key = |row: &QueueRow<T>| -> (id: u64) ensures id == row.number, { row.number };
+    rows.as_mut_slice().sort_by_key(key);
+    proof {
+        assert forall|i:int,j:int| #![trigger rows@[i], rows@[j]]
+            0 <= i < j < rows.len() implies rows@[i].number <= rows@[j].number by {
+            assert(key.ensures((&rows@[i],),rows@[i].number));
+            assert(key.ensures((&rows@[j],),rows@[j].number));
+        }
+    }
+    rows
+}
+
+/// Only an unchanged eligible row enters ready. When several checks change,
+/// preserve the policy/CI/snapshot flags for this row's waiting receipt.
+pub(crate) fn place_refreshed<T, F: FnOnce(T,bool,bool,bool) -> T>(
+    policy: bool, checks: bool, original: Option<u64>, refreshed: Option<u64>,
+    same_fields: bool, failures: usize, row: QueueRow<T>,
+    ready: &mut Vec<QueueRow<T>>, waiting: &mut Vec<QueueRow<T>>, explain: F,
+)
+    requires forall|a:bool,b:bool,c:bool| explain.requires((row.fields,a,b,c)),
+    ensures ({
+        let same = original.is_some() && original == refreshed && same_fields && failures == 0;
+        if policy && checks && same {
+            &&& final(ready)@ == old(ready)@.push(row)
+            &&& final(waiting)@ == old(waiting)@
+        } else {
+            &&& final(ready)@ == old(ready)@
+            &&& final(waiting)@.len() == old(waiting)@.len() + 1
+            &&& final(waiting)@ == old(waiting)@.push(final(waiting)@.last())
+            &&& final(waiting)@.last().number == row.number
+            &&& explain.ensures((row.fields,!policy,policy && !checks,!same),final(waiting)@.last().fields)
+        }
+    }),
+{
+    let fork = match original { Some(id) => refreshed == Some(id), None => false };
+    let stable = refreshed_identity(fork && same_fields, failures);
+    let (p, c, s, accepted) = queue_refresh(policy, checks, stable);
+    if accepted {
+        ready.push(row);
+    } else {
+        let value = explain(row.fields,p,c,s);
+        assert(explain.ensures((row.fields,p,c,s),value));
+        waiting.push(QueueRow { number: row.number, fields: value });
+    }
+}
+
 fn refreshed_identity(same: bool, reasons: usize) -> (ok: bool)
     ensures ok == (same && reasons == 0),
 { same && reasons == 0 }
@@ -434,22 +540,6 @@ fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
     reasons
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 57ae47962a0afba4ae4008a9a05aa264fd1b8f5f0cdd0c6e7eb47d0a2411999a Serialize the fields compared across GitHub reads.
-fn pr_identity(pr: &Value) -> Result<Value> {
-    Ok(json!([
-        pr["number"],
-        login(&pr["user"])?.to_ascii_lowercase(),
-        pr["head"]["sha"],
-        pr["head"]["repo"]["id"],
-        pr["base"]["ref"],
-        pr["base"]["repo"]["id"],
-        pr["state"],
-        pr["draft"],
-        pr["mergeable"],
-        pr["merge_commit_sha"]
-    ]))
-}
-#[cfg(not(verus_keep_ghost))]
 // verus-boundary 86ae7db4d008aefcda7ef20262e14224f85910c3e5e3ebffec25335644ffb3f6 Create the timestamped JSON envelope used by both CLI outcomes.
 fn snapshot(repo: &str, number: Option<i64>) -> Value {
     json!({"schema_version":"contribution-queue.v1","status":"ok","repo":repo,
@@ -457,7 +547,7 @@ fn snapshot(repo: &str, number: Option<i64>) -> Value {
         "prs":{"ready":[],"waiting":[]},"issues":{"triage":[]},"excluded_owners":{"prs":0,"issues":0}})
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6ed1d6da288c92d3b8927d3168efa27e9e8502cb4ecb5c3fe1ea9bd5865bc31f Read GitHub pages, cache branch policies and project scan_target, pull_detail, review_stage, issue_route and queue_refresh onto sorted JSON.
+// verus-boundary c4773cecba05500cd3933e8c2447720e633fbf404016e29d5316027b18730f64 Read GitHub pages, cache branch policies and project scan_target, pull_detail, review_stage, issue_route and place_refreshed. Serialize the numbered rows from ordered_rows.
 fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
     let (org, project) = repo.split_once('/').unwrap_or(("", ""));
     use crate::verified_snapshot::{NameKind, github_name};
@@ -529,7 +619,7 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
             .and_then(|value| value.get("sha"))
             .ok_or_else(Error::response)?;
         let branch = text(&pr["base"]["ref"])?;
-        let mut row = json!({"number":id,"url":format!("https://github.com/{repo}/pull/{id}"),"author":observed,"title":pr.get("title").cloned().unwrap_or(json!("")),
+        let mut row = json!({"url":format!("https://github.com/{repo}/pull/{id}"),"author":observed,"title":pr.get("title").cloned().unwrap_or(json!("")),
             "head_sha":head,"observed_merge_sha":pr["merge_commit_sha"],"base_ref":branch,"base_sha":pr["base"]["sha"],
             "observed_at":now(),"policy":null,"ci":null,"reasons":[]});
         let reasons = review_stage(pr_reasons(&pr, repo_id), || -> Result<_> {
@@ -545,8 +635,16 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
             row["ci"] = ci;
             Ok(failures)
         })?;
-        if let Some((mut row, reasons)) = retain_candidate(pr, row, reasons, &mut candidates) {
-            row["reasons"] = json!(reasons);
+        if let Some((mut row, reasons)) = retain_candidate(
+            pr,
+            QueueRow {
+                number: id,
+                fields: row,
+            },
+            reasons,
+            &mut candidates,
+        ) {
+            row.fields["reasons"] = json!(reasons);
             waiting.push(row);
         }
     }
@@ -558,8 +656,8 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
                 IssueRoute::Skip => {}
                 IssueRoute::Owner => excluded_issues += 1,
                 IssueRoute::Invalid => return Err(Error::new("invalid_api_response", "Invalid Issue number")),
-                IssueRoute::Triage(id, author) => triage.push(json!({"number":id,"url":format!("https://github.com/{repo}/issues/{id}"),"author":author,
-                "title":issue.get("title").cloned().unwrap_or(json!("")),"reasons":[{"code":"needs_triage"}]})),
+                IssueRoute::Triage(id, author) => triage.push(QueueRow { number:id, fields:json!({"url":format!("https://github.com/{repo}/issues/{id}"),"author":author,
+                "title":issue.get("title").cloned().unwrap_or(json!("")),"reasons":[{"code":"needs_triage"}]})}),
             }
         }
     }
@@ -571,37 +669,53 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
         }
     }
     for (pr, mut row) in candidates {
-        let mut reasons = Vec::new();
         let branch = text(&pr["base"]["ref"])?;
-        let policy_stable = fresh[branch] == row["policy"];
+        let policy_stable = fresh[branch] == row.fields["policy"];
         let checks_stable = recheck_ci(policy_stable, || -> Result<_> {
-            let (ci, failures) = evidence::ci(api, &root, &pr, &row["policy"])?;
-            Ok((failures.len(), ci == row["ci"]))
+            let (ci, failures) = evidence::ci(api, &root, &pr, &row.fields["policy"])?;
+            Ok((failures.len(), ci == row.fields["ci"]))
         })?;
-        let updated = api.get(&format!("{root}/pulls/{}", pr["number"]), &[])?;
-        let identity_stable = refreshed_identity(
-            pr_identity(&updated)? == pr_identity(&pr)?,
-            pr_reasons(&updated, repo_id).len(),
+        let updated = api.get(&format!("{root}/pulls/{}", row.number), &[])?;
+        let (after, current) = pr_identity(
+            &updated,
+            login(&updated["user"])?.to_ascii_lowercase(),
+            |pr, path| pr.pointer(path).unwrap_or(&Value::Null),
+            Value::as_u64,
         );
-        let (policy_changed, checks_changed, snapshot_changed, accepted) =
-            queue_refresh(policy_stable, checks_stable, identity_stable);
-        if policy_changed {
-            reasons.push(json!({"code":"policy_changed"}));
-        }
-        if checks_changed {
-            reasons.push(json!({"code":"ci_changed"}));
-        }
-        if snapshot_changed {
-            reasons.push(json!({"code":"snapshot_changed"}));
-        }
-        row["base_sha"] = updated["base"]["sha"].clone();
-        row["validated_at"] = json!(now());
-        if accepted {
-            ready.push(row);
-        } else {
-            row["reasons"] = json!(reasons);
-            waiting.push(row);
-        }
+        let (before, original) = pr_identity(
+            &pr,
+            login(&pr["user"])?.to_ascii_lowercase(),
+            |pr, path| pr.pointer(path).unwrap_or(&Value::Null),
+            Value::as_u64,
+        );
+        let failures = pr_reasons(&updated, repo_id).len();
+        row.fields["base_sha"] = updated["base"]["sha"].clone();
+        row.fields["validated_at"] = json!(now());
+        place_refreshed(
+            policy_stable,
+            checks_stable,
+            before,
+            after,
+            current == original,
+            failures,
+            row,
+            &mut ready,
+            &mut waiting,
+            |mut fields, policy, checks, snapshot| {
+                let mut reasons = Vec::new();
+                if policy {
+                    reasons.push(json!({"code":"policy_changed"}));
+                }
+                if checks {
+                    reasons.push(json!({"code":"ci_changed"}));
+                }
+                if snapshot {
+                    reasons.push(json!({"code":"snapshot_changed"}));
+                }
+                fields["reasons"] = json!(reasons);
+                fields
+            },
+        );
     }
     let mut result = finish_scan(owners(api, org)? == roster, result).map_err(|code| {
         Error::new(
@@ -609,12 +723,9 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
             "Organization ownership changed during scan; retry without classifying submissions",
         )
     })?;
-    for rows in [&mut ready, &mut waiting, &mut triage] {
-        rows.sort_by_key(|r| r["number"].as_u64());
-    }
     result["excluded_owners"] = json!({"prs":excluded_prs,"issues":excluded_issues});
-    result["prs"] = json!({"ready":ready,"waiting":waiting});
-    result["issues"] = json!({"triage":triage});
+    result["prs"] = json!({"ready":ordered_rows(ready),"waiting":ordered_rows(waiting)});
+    result["issues"] = json!({"triage":ordered_rows(triage)});
     result["snapshot"]["completed_at"] = json!(now());
     result["snapshot"]["owner_visibility"] =
         json!("active_membership_and_admin_enumeration_rechecked");
