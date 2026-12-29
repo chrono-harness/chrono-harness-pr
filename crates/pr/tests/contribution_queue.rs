@@ -963,19 +963,26 @@ fn bound_check_ignores_other_apps_and_older_or_unrelated_statuses() {
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
-fn an_absent_check_and_an_unfinished_one_each_block_review_on_their_own() {
-    for (missing, expected, count) in [
-        (true, "required_check_missing", 1),
-        (false, "required_check_not_successful", 2),
+fn each_required_check_needs_a_completed_success_on_the_selected_run() {
+    for (status, expected, count) in [
+        (None, "required_check_missing", 1),
+        (Some("in_progress"), "required_check_not_successful", 2),
+        (Some("completed"), "required_check_not_successful", 2),
     ] {
         let (code, report, _) = run_responses(
             |path, _, body| {
                 if path.ends_with("/check-runs") {
-                    let current = &mut body["check_runs"][0];
-                    if missing {
-                        current["name"] = json!("unrelated");
-                    } else {
-                        current["status"] = json!("in_progress");
+                    let mut current = body["check_runs"][0].clone();
+                    match status {
+                        None => body["check_runs"][0]["name"] = json!("unrelated"),
+                        Some("completed") => {
+                            // The old success cannot supply the newer run's verdict.
+                            current["id"] = json!(60);
+                            current["conclusion"] = json!("failure");
+                            body["check_runs"].as_array_mut().unwrap().push(current);
+                            body["total_count"] = json!(3);
+                        }
+                        Some(state) => body["check_runs"][0]["status"] = json!(state),
                     }
                 }
             },
@@ -991,6 +998,11 @@ fn an_absent_check_and_an_unfinished_one_each_block_review_on_their_own() {
             json!([{"code":expected, "context":"current"}])
         );
         assert_eq!(row["ci"]["checks"].as_array().unwrap().len(), count);
+        if status == Some("completed") {
+            let selected = &row["ci"]["checks"][0];
+            assert_eq!(selected["check_run_id"], 60);
+            assert_eq!(selected["conclusion"], "failure");
+        }
     }
 }
 
