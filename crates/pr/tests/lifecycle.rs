@@ -5459,6 +5459,41 @@ mod pr_event {
     }
 
     #[test]
+    fn non_object_run_page_keeps_the_original_and_reports_a_missing_list() {
+        let mut page = runs(vec![]);
+        page["stdout"] = json!("[]");
+        let host = Host::new(vec![api(observation(true)), page]);
+        let (code, result) = host.status();
+        assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(result["error"], "missing Actions list");
+        assert_eq!(host.calls().len(), 2);
+        assert_eq!(
+            result["receipts"][1]["stdout_bytes"],
+            json!(b"[]".as_slice())
+        );
+    }
+
+    #[test]
+    fn non_object_attempt_page_stops_before_consuming_jobs() {
+        let mut raw = observation(false);
+        raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
+            json!(2);
+        let mut current = run(42, 500);
+        current["run_attempt"] = json!(2);
+        let mut page = jobs(2, 100);
+        page["stdout"] = json!("false");
+        let host = Host::new(vec![api(raw), runs(vec![current]), page]);
+        let (code, result) = host.status();
+        assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+        assert_eq!(result["error"], "missing Actions list");
+        assert_eq!(host.calls().len(), 3);
+        assert_eq!(
+            result["receipts"][2]["stdout_bytes"],
+            json!(b"false".as_slice())
+        );
+    }
+
+    #[test]
     fn failed_attempt_page_keeps_the_original_receipt_and_stops() {
         let mut raw = observation(false);
         raw.pointer_mut(CONTEXT_NODES).unwrap()[0]["checkSuite"]["workflowRun"]["runAttempt"] =
@@ -9042,6 +9077,16 @@ fn rerunning_open_reuses_existing_pr_without_mutation() {
     wrong["stdout"]=json!(json!({"data":{"repository":{"nameWithOwner":"example/host","ref":{"target":{"oid":OTHER}}}}}).to_string());
     let h = Host::new(vec![wrong]);
     assert_eq!(h.run(&open_args()).0, 4);
+    assert_eq!(h.calls().len(), 1);
+
+    let mut invalid = resolve();
+    let mut reply: Value = serde_json::from_str(invalid["stdout"].as_str().unwrap()).unwrap();
+    reply["data"]["repository"]["ref"]["target"]["oid"] = json!("A".repeat(40));
+    invalid["stdout"] = json!(reply.to_string());
+    let h = Host::new(vec![invalid]);
+    let (code, result) = h.run(&open_args());
+    assert_eq!((code, result["outcome"].as_str()), (2, Some("unknown")));
+    assert_eq!(result["error"], "invalid remote branch SHA");
     assert_eq!(h.calls().len(), 1);
 }
 

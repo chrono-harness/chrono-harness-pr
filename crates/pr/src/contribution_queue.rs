@@ -2,7 +2,7 @@
 use super::super::{Contribution, contribution, matches_pr_number, positive_id, same_text};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_snapshot::{
-    Contribution, contribution, matches_pr_number, positive_id, same_text,
+    Contribution, contribution, matches_pr_number, positive_id, same_text, valid_sha_text,
 };
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -501,12 +501,7 @@ fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
     Ok(roster)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 35aac6905ec2fc61b4c323767b19b8f6ac19e4e2920f96a26512ad12d26f1c1d Borrow the JSON SHA for valid_sha_text.
-fn valid_sha(value: &Value) -> bool {
-    value.as_str().is_some_and(crate::snapshot::sha)
-}
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 89dd922fbe11f4ea283e40f2d4da342564530f15125b861e05c5a016746640c3 Project queue_rejections onto ordered JSON reason codes.
+// verus-boundary 1b76d2a983d1b0059be3d54584eddae64217c34485509b248f649c72a9f35eb6 Read merge and head strings for valid_sha_text and project queue_rejections onto ordered JSON reason codes.
 fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
     let mut reasons = Vec::new();
     let mut add = |code| reasons.push(json!({"code":code}));
@@ -515,8 +510,8 @@ fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
         pr["draft"].as_bool(),
         pr["mergeable"].as_bool(),
         pr["mergeable_state"] == "dirty",
-        valid_sha(&pr["merge_commit_sha"]),
-        valid_sha(&pr["head"]["sha"]),
+        pr["merge_commit_sha"].as_str().is_some_and(valid_sha_text),
+        pr["head"]["sha"].as_str().is_some_and(valid_sha_text),
         &pr["base"]["repo"]["id"] == repo_id,
         positive(&pr["head"]["repo"]["id"]),
     );

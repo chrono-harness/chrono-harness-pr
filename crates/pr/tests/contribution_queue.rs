@@ -252,6 +252,7 @@ fn run(changes: impl Fn(&str, usize, &mut Value), focused: bool) -> (i32, Value,
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 enum Through {
+    Pull,
     Policy,
     Checks,
     ChangedPolicy,
@@ -283,9 +284,12 @@ fn run_responses(
     if !focused {
         paths.push(&pulls);
     }
-    paths.extend([pr.as_str(), &protect, &rules]);
-    if !matches!(through, Through::Policy) {
-        paths.extend([checks.as_str(), &status, &checks]);
+    paths.push(&pr);
+    if !matches!(through, Through::Pull) {
+        paths.extend([protect.as_str(), &rules]);
+        if !matches!(through, Through::Policy) {
+            paths.extend([checks.as_str(), &status, &checks]);
+        }
     }
     if !focused {
         paths.push(&issues);
@@ -478,6 +482,31 @@ fn queue_never_consumes_valid_json_from_a_failed_command() {
         );
         assert_eq!(result["prs"], json!({"ready":[],"waiting":[]}));
         assert_eq!(result["issues"]["triage"], json!([]));
+    }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn invalid_commit_fields_stop_before_policy_and_keep_distinct_reasons() {
+    for (pointer, reason) in [
+        ("/merge_commit_sha", "merge_candidate_unknown"),
+        ("/head/sha", "pr_identity_unknown"),
+    ] {
+        let (exit, report, _) = run_responses(
+            |path, _, pr| {
+                if path.ends_with("/pulls/7") {
+                    *pr.pointer_mut(pointer).unwrap() = json!("A".repeat(40));
+                }
+            },
+            true,
+            Through::Pull,
+            |_| None,
+        );
+        assert_eq!(exit, 0, "{report}");
+        assert_eq!(report["prs"]["ready"], json!([]));
+        let waiting = report["prs"]["waiting"].as_array().unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0]["reasons"], json!([{"code":reason}]));
     }
 }
 
