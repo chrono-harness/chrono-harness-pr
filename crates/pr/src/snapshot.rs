@@ -116,12 +116,6 @@ pub(crate) fn repository(value: &Value, expected: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3bb933c8c7cf00668d87063315433878fc98249eb6ae7bcd794b9c4733ee5eeb Pass borrowed text to valid_sha_text.
-pub(crate) fn sha(value: &str) -> bool {
-    verified_snapshot::valid_sha_text(value)
-}
-
-#[cfg(not(verus_keep_ghost))]
 pub(crate) type Snapshot = verified_snapshot::PrSnapshot<Value>;
 
 #[cfg(not(verus_keep_ghost))]
@@ -169,7 +163,7 @@ fn workflow_reference(item: &Value) -> Result<verified_snapshot::WorkflowRef<'_>
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3ef16fbd899fbe8a1b02ffb6e83b542e1be741e852dac8258ed83d582a63be61 Project Actions counts, arrays and IDs into collect_actions with the shared GitHub reader.
+// verus-boundary 7adeca299cacf25b3c7c717b608cf6b8e77c5acf69a139649486376711481812 Project GitHub counts, arrays and IDs into collect_actions. A non-object page also supplies no list.
 fn action_rows(
     key: &str,
     query: impl Fn(usize) -> Query,
@@ -180,7 +174,10 @@ fn action_rows(
         |fetch, page| {
             let mut reply = fetch(query(page))?;
             let count = reply["total_count"].as_u64();
-            let rows = reply[key].as_array_mut().map(std::mem::take);
+            let rows = reply
+                .get_mut(key)
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take);
             Ok((fetch, count, rows))
         },
         |row: &Value| row["id"].as_u64(),

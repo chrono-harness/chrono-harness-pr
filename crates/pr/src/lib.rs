@@ -140,7 +140,7 @@ struct Args {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
-    // verus-boundary 25d4e05709d9dcb2bde5acbb26d56abd74a568721c098e0b3005b24703bef4b0 Decode OS strings and spellings for parse_action, check_switch, check_value, cli_interval, initial_id, watch_run_options, cli_head and message_options.
+    // verus-boundary cd8e60eaf0e6d026b2a39e2f5c8015a26cee4a1ff62a0060ef471a3733dbfa1e Decode OS strings for parse_action, check_switch, check_value, cli_interval, initial_id, watch_run_options, cli_head, valid_sha_text and message_options.
     fn parse(raw: &[OsString]) -> Result<Self, String> {
         let raw = raw
             .iter()
@@ -253,7 +253,7 @@ impl Args {
             &action,
             result.resolve_head,
             result.values.contains_key("--head-sha"),
-        )? && !snapshot::sha(result.get("--head-sha")?)
+        )? && !verified_snapshot::valid_sha_text(result.get("--head-sha")?)
         {
             return Err("--head-sha must be 40 lowercase hex digits".into());
         }
@@ -1210,7 +1210,7 @@ impl<'a> Client<'a> {
         })
     }
 
-    // verus-boundary 0996e4feb0840ad152d33d851bc9479c6f7c9d687ba04a24f7d20118882f0cc5 Pass the original list and typed field readers to select_open, materialize_open and open_readback. Supply live covers_checks and the pinned queue operation to queue_on_open.
+    // verus-boundary b47a868fd058de042090b6f37fb3accdacace44c9b9d3615dd1b0b333c954d90 Validate the remote OID with valid_sha_text. Pass the original list and typed field readers to select_open, materialize_open and open_readback. Supply live covers_checks and the pinned queue operation to queue_on_open.
     fn open(&mut self, args: &Args) -> Result<(), String> {
         let head_arg = args.get("--head")?;
         let (owner, branch) = open_head(head_arg)?;
@@ -1222,7 +1222,7 @@ impl<'a> Client<'a> {
         snapshot::repository(&raw, &head_repository)?;
         let observed =
             verified_snapshot::field(&raw, "/data/repository/ref/target/oid", snapshot::text_at)?;
-        if !snapshot::sha(observed) {
+        if !verified_snapshot::valid_sha_text(observed) {
             return Err("invalid remote branch SHA".into());
         }
         let head = verified_snapshot::open_expected_head(
