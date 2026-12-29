@@ -512,6 +512,39 @@ fn invalid_commit_fields_stop_before_policy_and_keep_distinct_reasons() {
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
+fn all_initial_reasons_keep_their_order_and_stop_before_policy_reads() {
+    for (state, reason) in [("dirty", "conflict"), ("unknown", "mergeability_unknown")] {
+        let (exit, report, _) = run_responses(
+            |path, _, pr| {
+                if path.ends_with("/pulls/7") {
+                    pr["state"] = json!("closed");
+                    pr["draft"] = Value::Null;
+                    pr["mergeable"] = Value::Null;
+                    pr["mergeable_state"] = json!(state);
+                    pr["merge_commit_sha"] = Value::Null;
+                    pr["head"]["sha"] = Value::Null;
+                }
+            },
+            true,
+            Through::Pull,
+            |_| None,
+        );
+        assert_eq!(exit, 0, "{report}");
+        assert_eq!(report["prs"]["ready"], json!([]));
+        let waiting = report["prs"]["waiting"].as_array().unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(
+            waiting[0]["reasons"],
+            json!([
+                {"code":"not_open"}, {"code":"draft"}, {"code":reason},
+                {"code":"merge_candidate_unknown"}, {"code":"pr_identity_unknown"}
+            ])
+        );
+    }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
 fn a_different_positive_fork_id_alone_revokes_readiness() {
     let (exit, report, calls) = run(
         |path, seen, pr| {
@@ -836,6 +869,13 @@ fn all_protection_entries_and_rules_participate_before_ci() {
     invalid["parameters"]["required_status_checks"][1]["integration_id"] = json!(7);
     for (context, app, strict, rules, expected) in [
         (
+            json!("tests-fixture"),
+            15368,
+            json!(true),
+            json!([]),
+            json!([{"code":"unsupported_strict_policy"}]),
+        ),
+        (
             json!(""),
             15368,
             json!(false),
@@ -919,6 +959,51 @@ fn bound_check_ignores_other_apps_and_older_or_unrelated_statuses() {
     assert_eq!(row["number"], 7);
     assert_eq!(row["policy"]["active_rules_count"], 1);
     assert_eq!(row["ci"]["checks"][0]["check_run_id"], 50);
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn each_required_check_needs_a_completed_success_on_the_selected_run() {
+    for (status, expected, count) in [
+        (None, "required_check_missing", 1),
+        (Some("in_progress"), "required_check_not_successful", 2),
+        (Some("completed"), "required_check_not_successful", 2),
+    ] {
+        let (code, report, _) = run_responses(
+            |path, _, body| {
+                if path.ends_with("/check-runs") {
+                    let mut current = body["check_runs"][0].clone();
+                    match status {
+                        None => body["check_runs"][0]["name"] = json!("unrelated"),
+                        Some("completed") => {
+                            // The old success cannot supply the newer run's verdict.
+                            current["id"] = json!(60);
+                            current["conclusion"] = json!("failure");
+                            body["check_runs"].as_array_mut().unwrap().push(current);
+                            body["total_count"] = json!(3);
+                        }
+                        Some(state) => body["check_runs"][0]["status"] = json!(state),
+                    }
+                }
+            },
+            true,
+            Through::Checks,
+            |_| None,
+        );
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["prs"]["ready"], json!([]));
+        let row = &report["prs"]["waiting"][0];
+        assert_eq!(
+            row["reasons"],
+            json!([{"code":expected, "context":"current"}])
+        );
+        assert_eq!(row["ci"]["checks"].as_array().unwrap().len(), count);
+        if status == Some("completed") {
+            let selected = &row["ci"]["checks"][0];
+            assert_eq!(selected["check_run_id"], 60);
+            assert_eq!(selected["conclusion"], "failure");
+        }
+    }
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]

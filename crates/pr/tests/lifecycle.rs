@@ -4587,6 +4587,13 @@ mod pr_event {
             assert_eq!(result["outcome"], "unknown");
             assert_eq!(result["error"], "missing Actions merge evidence");
         }
+        // Only an actual list permits fallback to the otherwise valid PR link.
+        sole["referenced_workflows"] = Value::Null;
+        let host = Host::new(vec![api(observation(false)), runs(vec![sole.clone()])]);
+        let (exit, result) = host.status();
+        assert_eq!((exit, host.calls().len()), (2, 2));
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(result["error"], "missing Actions merge evidence");
         sole["referenced_workflows"] = json!([]);
         let host = Host::new(vec![api(observation(false)), runs(vec![sole])]);
         assert_eq!((host.status().0, host.calls().len()), (0, 2));

@@ -45,6 +45,34 @@ pub fn queue_rejections(open: bool, draft: Option<bool>, mergeable: Option<bool>
     }
 }
 
+impl QueueRejections {
+    /// The first read publishes the ordered codes. The second read needs only
+    /// their count to decide whether a previously eligible PR is still eligible.
+    fn codes(self) -> (codes: Vec<&'static str>)
+        ensures
+            codes@ == ({
+                let c = Seq::<&str>::empty();
+                let c = if self.closed { c.push("not_open") } else { c };
+                let c = if self.draft { c.push("draft") } else { c };
+                let c = if self.conflict { c.push("conflict") }
+                    else if self.unknown { c.push("mergeability_unknown") } else { c };
+                let c = if self.candidate { c.push("merge_candidate_unknown") } else { c };
+                if self.identity { c.push("pr_identity_unknown") } else { c }
+            }),
+            codes.len() == 0 <==> !(self.closed || self.draft || self.conflict || self.unknown
+                || self.candidate || self.identity),
+    {
+        let mut codes = Vec::new();
+        if self.closed { codes.push("not_open"); }
+        if self.draft { codes.push("draft"); }
+        if self.conflict { codes.push("conflict"); }
+        else if self.unknown { codes.push("mergeability_unknown"); }
+        if self.candidate { codes.push("merge_candidate_unknown"); }
+        if self.identity { codes.push("pr_identity_unknown"); }
+        codes
+    }
+}
+
 fn can_list_owners(active: bool, member: bool, admin: bool) -> (permitted: bool)
     ensures permitted == (active && (member || admin)),
 { active && (member || admin) }
@@ -501,11 +529,9 @@ fn owners(api: &GitHub, org: &str) -> Result<BTreeSet<String>> {
     Ok(roster)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1b76d2a983d1b0059be3d54584eddae64217c34485509b248f649c72a9f35eb6 Read merge and head strings for valid_sha_text and project queue_rejections onto ordered JSON reason codes.
-fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
-    let mut reasons = Vec::new();
-    let mut add = |code| reasons.push(json!({"code":code}));
-    let rejected = queue_rejections(
+// verus-boundary 65081fa5c314a228a4d7203cdca362228bd8289dc2f66d80e113b00fff9b2d2c Read JSON fields for valid_sha_text, queue_rejections and its ordered codes.
+fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<&'static str> {
+    queue_rejections(
         pr["state"] == "open",
         pr["draft"].as_bool(),
         pr["mergeable"].as_bool(),
@@ -514,25 +540,8 @@ fn pr_reasons(pr: &Value, repo_id: &Value) -> Vec<Value> {
         pr["head"]["sha"].as_str().is_some_and(valid_sha_text),
         &pr["base"]["repo"]["id"] == repo_id,
         positive(&pr["head"]["repo"]["id"]),
-    );
-    if rejected.closed {
-        add("not_open");
-    }
-    if rejected.draft {
-        add("draft");
-    }
-    if rejected.conflict {
-        add("conflict");
-    } else if rejected.unknown {
-        add("mergeability_unknown");
-    }
-    if rejected.candidate {
-        add("merge_candidate_unknown");
-    }
-    if rejected.identity {
-        add("pr_identity_unknown");
-    }
-    reasons
+    )
+    .codes()
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 86ae7db4d008aefcda7ef20262e14224f85910c3e5e3ebffec25335644ffb3f6 Create the timestamped JSON envelope used by both CLI outcomes.
@@ -542,7 +551,7 @@ fn snapshot(repo: &str, number: Option<i64>) -> Value {
         "prs":{"ready":[],"waiting":[]},"issues":{"triage":[]},"excluded_owners":{"prs":0,"issues":0}})
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c4773cecba05500cd3933e8c2447720e633fbf404016e29d5316027b18730f64 Read GitHub pages, cache branch policies and project scan_target, pull_detail, review_stage, issue_route and place_refreshed. Serialize the numbered rows from ordered_rows.
+// verus-boundary f26b215d47a4aeb3462ec8ac605f66f463fe05e0bad45900316d93ed1e9680bf Serialize initial reason codes. Read GitHub pages, cache branch policies and project scan_target, pull_detail, review_stage, issue_route and place_refreshed. Serialize the numbered rows from ordered_rows.
 fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
     let (org, project) = repo.split_once('/').unwrap_or(("", ""));
     use crate::verified_snapshot::{NameKind, github_name};
@@ -617,7 +626,11 @@ fn scan(api: &GitHub, repo: &str, number: Option<i64>) -> Result<Value> {
         let mut row = json!({"url":format!("https://github.com/{repo}/pull/{id}"),"author":observed,"title":pr.get("title").cloned().unwrap_or(json!("")),
             "head_sha":head,"observed_merge_sha":pr["merge_commit_sha"],"base_ref":branch,"base_sha":pr["base"]["sha"],
             "observed_at":now(),"policy":null,"ci":null,"reasons":[]});
-        let reasons = review_stage(pr_reasons(&pr, repo_id), || -> Result<_> {
+        let initial = pr_reasons(&pr, repo_id)
+            .into_iter()
+            .map(|code| json!({"code":code}))
+            .collect();
+        let reasons = review_stage(initial, || -> Result<_> {
             if !policies.contains_key(branch) {
                 policies.insert(branch.to_owned(), evidence::policy(api, &root, branch)?);
             }
