@@ -869,6 +869,13 @@ fn all_protection_entries_and_rules_participate_before_ci() {
     invalid["parameters"]["required_status_checks"][1]["integration_id"] = json!(7);
     for (context, app, strict, rules, expected) in [
         (
+            json!("tests-fixture"),
+            15368,
+            json!(true),
+            json!([]),
+            json!([{"code":"unsupported_strict_policy"}]),
+        ),
+        (
             json!(""),
             15368,
             json!(false),
@@ -952,6 +959,39 @@ fn bound_check_ignores_other_apps_and_older_or_unrelated_statuses() {
     assert_eq!(row["number"], 7);
     assert_eq!(row["policy"]["active_rules_count"], 1);
     assert_eq!(row["ci"]["checks"][0]["check_run_id"], 50);
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
+fn an_absent_check_and_an_unfinished_one_each_block_review_on_their_own() {
+    for (missing, expected, count) in [
+        (true, "required_check_missing", 1),
+        (false, "required_check_not_successful", 2),
+    ] {
+        let (code, report, _) = run_responses(
+            |path, _, body| {
+                if path.ends_with("/check-runs") {
+                    let current = &mut body["check_runs"][0];
+                    if missing {
+                        current["name"] = json!("unrelated");
+                    } else {
+                        current["status"] = json!("in_progress");
+                    }
+                }
+            },
+            true,
+            Through::Checks,
+            |_| None,
+        );
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["prs"]["ready"], json!([]));
+        let row = &report["prs"]["waiting"][0];
+        assert_eq!(
+            row["reasons"],
+            json!([{"code":expected, "context":"current"}])
+        );
+        assert_eq!(row["ci"]["checks"].as_array().unwrap().len(), count);
+    }
 }
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]

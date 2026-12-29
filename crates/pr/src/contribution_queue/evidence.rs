@@ -137,6 +137,29 @@ pub(crate) fn policy_failures(rules: usize, supported: bool, rules_supported: bo
             == (supported && strict == Some(false) && (rules == 0 || rules_supported)),
 { (rules != 0 && (!supported || !rules_supported), strict != Some(false), !supported) }
 
+/// An empty list permits the subsequent CI read.
+fn policy_codes(rules: usize, supported: bool, rules_supported: bool, strict: Option<bool>)
+    -> (codes: Vec<&'static str>)
+    ensures
+        codes@ == ({
+            let c = Seq::<&str>::empty();
+            let c = if rules > 0 && !(supported && rules_supported) {
+                c.push("unsupported_rulesets")
+            } else { c };
+            let c = if strict != Some(false) { c.push("unsupported_strict_policy") } else { c };
+            if !supported { c.push("unsupported_required_checks") } else { c }
+        }),
+        codes.len() == 0 <==> supported && strict == Some(false) && (rules == 0 || rules_supported),
+{
+    let (rules_failed, strict_failed, checks_failed) =
+        policy_failures(rules, supported, rules_supported, strict);
+    let mut codes = Vec::new();
+    if rules_failed { codes.push("unsupported_rulesets"); }
+    if strict_failed { codes.push("unsupported_strict_policy"); }
+    if checks_failed { codes.push("unsupported_required_checks"); }
+    codes
+}
+
 /// The queue models only an exact, nonempty set of protected Actions checks.
 pub fn queue_checks_supported(nonempty: bool, actions_bound: bool, same_contexts: bool, unique: bool) -> (accepted: bool)
     ensures accepted == (nonempty && actions_bound && same_contexts && unique),
@@ -154,6 +177,33 @@ pub fn queue_check_passed(completed: bool, success: bool) -> (accepted: bool)
     ensures accepted == (completed && success),
 {
     completed && success
+}
+
+/// Only a selected run can supply evidence. Keep its index even when it fails.
+fn check_result<F: FnOnce(usize) -> (bool, bool)>(choice: CheckSelection, read: F)
+    -> (out: (Option<usize>, Option<&'static str>))
+    requires choice matches CheckSelection::Latest(k) ==> read.requires((k,)),
+    ensures match choice {
+        CheckSelection::Missing => out == (None::<usize>, Some("required_check_missing")),
+        CheckSelection::Mismatch => out == (None::<usize>, Some("required_check_source_mismatch")),
+        CheckSelection::Latest(k) => out.0 == Some(k) && exists|state:(bool,bool)|
+            #[trigger] read.ensures((k,), state) && out.1 == if state.0 && state.1 {
+                None
+            } else { Some("required_check_not_successful") },
+    },
+{
+    match choice {
+        CheckSelection::Missing => (None, Some("required_check_missing")),
+        CheckSelection::Mismatch => (None, Some("required_check_source_mismatch")),
+        CheckSelection::Latest(k) => {
+            let state = read(k);
+            assert(read.ensures((k,), state));
+            let code = if queue_check_passed(state.0, state.1) {
+                None
+            } else { Some("required_check_not_successful") };
+            (Some(k), code)
+        },
+    }
 }
 
 /// A changed reread is additional evidence, even after earlier failures.
@@ -195,7 +245,7 @@ fn contexts(checks: &[Value]) -> Option<Vec<&str>> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3ee4ad48deb3471a0a90382bf9f887644f64029460313bb3ea879c382d5ac571 Read protection and rules, compare context sets and sorted names, and project policy_failures.
+// verus-boundary 9c98ff29c9ecfc6ae2eb9c84b8abd007cc6c85b9b5ef04baf0ceb51e7c1c9eff Supply observed rule and context sets to policy_codes and serialize the ordered reasons.
 pub(super) fn policy(api: &GitHub, root: &str, branch: &str) -> Result<Value> {
     let branch = encoded(branch);
     let protection = api.get(&format!("{root}/branches/{branch}/protection"), &[])?;
@@ -225,7 +275,6 @@ pub(super) fn policy(api: &GitHub, root: &str, branch: &str) -> Result<Value> {
         declared.is_some(),
         declared == observed,
     );
-    let mut reasons = Vec::new();
     let mut expected = names.unwrap_or_default();
     if !rules.is_empty() {
         expected.sort_unstable();
@@ -249,21 +298,15 @@ pub(super) fn policy(api: &GitHub, root: &str, branch: &str) -> Result<Value> {
             rule_names.as_ref() == Some(&expected),
         )
     });
-    let (unsupported, strict, invalid_checks) = policy_failures(
+    let reasons: Vec<_> = policy_codes(
         rules.len(),
         supported,
         rules_supported,
         required["strict"].as_bool(),
-    );
-    if unsupported {
-        reasons.push(json!({"code":"unsupported_rulesets"}));
-    }
-    if strict {
-        reasons.push(json!({"code":"unsupported_strict_policy"}));
-    }
-    if invalid_checks {
-        reasons.push(json!({"code":"unsupported_required_checks"}));
-    }
+    )
+    .into_iter()
+    .map(|code| json!({"code":code}))
+    .collect();
     let fp = fingerprint(&json!({"protection":protection,"active_rules":rules}));
     Ok(
         json!({"fingerprint":fp,"strict":required["strict"],"required_checks":entries,"active_rules_count":rules.len(),"reasons":reasons}),
@@ -271,7 +314,7 @@ pub(super) fn policy(api: &GitHub, root: &str, branch: &str) -> Result<Value> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f389a27e5f3e75942902eaff614024c52945a387c7d9a6a71e42c95ed05a7fe1 Decode runs and statuses for select_check and status_conflict, compare the reread and serialize evidence.
+// verus-boundary 18a9598c0745908c1ea0a567267c1307213e451e0e5319ae6a31b1f3d2aad030 Decode runs for select_check and check_result, project status_conflict and pass the reread to finish_ci.
 pub(super) fn ci(
     api: &GitHub,
     root: &str,
@@ -288,7 +331,7 @@ pub(super) fn ci(
         .ok_or_else(Error::response)?;
     for requirement in required {
         let context = text(&requirement["context"])?;
-        let matching: Vec<_> = checks
+        let (matching, observations): (Vec<_>, Vec<_>) = checks
             .iter()
             .filter(|item| {
                 required_run(
@@ -297,29 +340,22 @@ pub(super) fn ci(
                     requirement["app_id"].as_u64(),
                 )
             })
-            .collect();
-        let observations = matching
-            .iter()
-            .map(|item| (item["id"].as_u64().unwrap_or(0), item["head_sha"] == head))
-            .collect::<Vec<_>>();
-        let latest = match select_check(&observations) {
-            CheckSelection::Missing => {
-                reasons.push(json!({"code":"required_check_missing","context":context}));
-                continue;
-            }
-            CheckSelection::Mismatch => {
-                reasons.push(json!({"code":"required_check_source_mismatch","context":context}));
-                continue;
-            }
-            CheckSelection::Latest(index) => matching[index],
-        };
-        evidence.push(json!({"context":context,"app_id":requirement["app_id"],"check_run_id":latest["id"],"status":latest["status"],"conclusion":latest["conclusion"]}));
-        if !queue_check_passed(
-            latest["status"] == "completed",
-            latest["conclusion"] == "success",
-        ) {
-            reasons.push(json!({"code":"required_check_not_successful","context":context}));
-        }
+            .map(|item| {
+                (
+                    item,
+                    (item["id"].as_u64().unwrap_or(0), item["head_sha"] == head),
+                )
+            })
+            .unzip();
+        let (selected, failure) = check_result(select_check(&observations), |index| {
+            let row = matching[index];
+            (row["status"] == "completed", row["conclusion"] == "success")
+        });
+        evidence.extend(selected.map(|index| {
+            let latest = matching[index];
+            json!({"context":context,"app_id":requirement["app_id"],"check_run_id":latest["id"],"status":latest["status"],"conclusion":latest["conclusion"]})
+        }));
+        reasons.extend(failure.map(|code| json!({"code":code,"context":context})));
     }
     let statuses = api.pages(
         &format!("{root}/commits/{head}/status"),
@@ -333,10 +369,11 @@ pub(super) fn ci(
             .filter(|s| s["context"] == context)
             .map(|s| (s, (s["id"].as_u64().unwrap_or(0), s["state"] == "success")))
             .unzip();
-        if let Some(index) = status_conflict(&observations).map_err(|()| Error::response())? {
+        let conflict = status_conflict(&observations).map_err(|()| Error::response())?;
+        reasons.extend(conflict.map(|index| {
             let latest = matching[index];
-            reasons.push(json!({"code":"required_status_not_successful","context":context,"status_id":latest["id"],"state":latest["state"]}));
-        }
+            json!({"code":"required_status_not_successful","context":context,"status_id":latest["id"],"state":latest["state"]})
+        }));
     }
     let stable = api.pages(&path, Some("check_runs"), &[("filter", "all")])? == checks;
     finish_ci(stable, &mut reasons, || json!({"code":"ci_changed"}));
