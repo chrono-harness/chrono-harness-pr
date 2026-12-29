@@ -140,7 +140,7 @@ struct Args {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Args {
-    // verus-boundary cd8e60eaf0e6d026b2a39e2f5c8015a26cee4a1ff62a0060ef471a3733dbfa1e Decode OS strings for parse_action, check_switch, check_value, cli_interval, initial_id, watch_run_options, cli_head, valid_sha_text and message_options.
+    // verus-boundary c426fea740e4c7ea4e2d0c8ea6e9191fbaf2752f3a002e5f7fed4c0110e6ab1c Decode OS strings for parse_action, receipt_switch, check_switch, check_value, cli_interval, initial_id, watch_run_options, cli_head, valid_sha_text and message_options.
     fn parse(raw: &[OsString]) -> Result<Self, String> {
         let raw = raw
             .iter()
@@ -172,9 +172,6 @@ impl Args {
                 "--draft" => Some((Switch::Open, &mut result.draft)),
                 "--auto-merge" => Some((Switch::Open, &mut result.auto_merge)),
                 "--watch-receipt" => Some((Switch::Open, &mut result.watch_receipt)),
-                "--protected-receipt" | "--legacy-receipt" => {
-                    Some((Switch::Receipt, &mut result.protected_receipt))
-                }
                 "--until-terminal" => Some((Switch::Terminal, &mut result.until_terminal)),
                 "--no-deadline" => Some((Switch::NoDeadline, &mut result.no_deadline)),
                 _ => None,
@@ -189,9 +186,17 @@ impl Args {
             if let Some((key, field)) = switch {
                 verified_snapshot::check_switch(&action, key, *field).map_err(diagnostic)?;
                 *field = true;
-                if flag == "--legacy-receipt" {
-                    result.legacy_receipt = true;
-                }
+                index += 1;
+                continue;
+            }
+            if verified_snapshot::receipt_switch(
+                &action,
+                flag,
+                &mut result.protected_receipt,
+                &mut result.legacy_receipt,
+            )
+            .map_err(diagnostic)?
+            {
                 index += 1;
                 continue;
             }

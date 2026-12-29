@@ -512,6 +512,39 @@ fn invalid_commit_fields_stop_before_policy_and_keep_distinct_reasons() {
 
 #[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
 #[test]
+fn all_initial_reasons_keep_their_order_and_stop_before_policy_reads() {
+    for (state, reason) in [("dirty", "conflict"), ("unknown", "mergeability_unknown")] {
+        let (exit, report, _) = run_responses(
+            |path, _, pr| {
+                if path.ends_with("/pulls/7") {
+                    pr["state"] = json!("closed");
+                    pr["draft"] = Value::Null;
+                    pr["mergeable"] = Value::Null;
+                    pr["mergeable_state"] = json!(state);
+                    pr["merge_commit_sha"] = Value::Null;
+                    pr["head"]["sha"] = Value::Null;
+                }
+            },
+            true,
+            Through::Pull,
+            |_| None,
+        );
+        assert_eq!(exit, 0, "{report}");
+        assert_eq!(report["prs"]["ready"], json!([]));
+        let waiting = report["prs"]["waiting"].as_array().unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(
+            waiting[0]["reasons"],
+            json!([
+                {"code":"not_open"}, {"code":"draft"}, {"code":reason},
+                {"code":"merge_candidate_unknown"}, {"code":"pr_identity_unknown"}
+            ])
+        );
+    }
+}
+
+#[cfg(all(feature = "test-gh", not(verus_keep_ghost)))]
+#[test]
 fn a_different_positive_fork_id_alone_revokes_readiness() {
     let (exit, report, calls) = run(
         |path, seen, pr| {

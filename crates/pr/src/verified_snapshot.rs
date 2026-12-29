@@ -9160,9 +9160,30 @@ pub(crate) fn parse_action(command: &str) -> (result: Result<ClientAction, &'sta
 }
 
 // The OS adapter decodes spellings and supplies the current field or map entry.
-pub(crate) enum Switch { Open, Conflict, Receipt, Terminal, NoDeadline }
+pub(crate) enum Switch { Open, Conflict, Terminal, NoDeadline }
 pub(crate) enum ValueKey { Common, Open, Base, Pr, Run, Repository, Timeout, ApiTimeout, Interval, Unknown }
 pub(crate) enum OptionError { Unknown, Receipt, Duplicate, Missing, Invalid }
+
+/// Both receipt spellings select the protected wait. Only the legacy spelling
+/// changes which completed checks count as green. An error leaves both bits alone.
+pub(crate) fn receipt_switch(action: &ClientAction, flag: &str, active: &mut bool, legacy: &mut bool)
+    -> (out: Result<bool, OptionError>)
+    ensures
+        out == if flag@ != "--protected-receipt"@ && flag@ != "--legacy-receipt"@ { Ok(false) }
+            else if *action != ClientAction::Snapshot(false) { Err(OptionError::Unknown) }
+            else if *old(active) { Err(OptionError::Receipt) }
+            else { Ok(true) },
+        *final(active) == (*old(active) || out == Ok(true)),
+        *final(legacy) == if out == Ok(true) { flag@ == "--legacy-receipt"@ } else { *old(legacy) },
+{
+    let legacy_flag = same_text(flag, "--legacy-receipt");
+    if !legacy_flag && !same_text(flag, "--protected-receipt") { return Ok(false); }
+    if !matches!(action, ClientAction::Snapshot(false)) { return Err(OptionError::Unknown); }
+    if *active { return Err(OptionError::Receipt); }
+    *active = true;
+    *legacy = legacy_flag;
+    Ok(true)
+}
 
 pub(crate) fn check_switch(action: &ClientAction, key: Switch, set: bool)
     -> (result: Result<(), OptionError>)
@@ -9170,26 +9191,23 @@ pub(crate) fn check_switch(action: &ClientAction, key: Switch, set: bool)
         let allowed = match *action {
             ClientAction::Open => key == Switch::Open || key == Switch::Conflict,
             ClientAction::Snapshot(true) => key == Switch::Conflict,
-            ClientAction::Snapshot(false) => key == Switch::Conflict || key == Switch::Receipt
-                || key == Switch::Terminal,
+            ClientAction::Snapshot(false) => key == Switch::Conflict || key == Switch::Terminal,
             ClientAction::MergeWatch => key == Switch::NoDeadline,
             ClientAction::RunWatch => false,
         };
         result == if !allowed { Err(OptionError::Unknown) }
             else if !set { Ok(()) }
-            else if key == Switch::Receipt { Err(OptionError::Receipt) }
             else { Err(OptionError::Duplicate) }
     }),
 {
     let allowed = match key {
         Switch::Open => matches!(action, ClientAction::Open),
         Switch::Conflict => matches!(action, ClientAction::Open | ClientAction::Snapshot(_)),
-        Switch::Receipt | Switch::Terminal => matches!(action, ClientAction::Snapshot(false)),
+        Switch::Terminal => matches!(action, ClientAction::Snapshot(false)),
         Switch::NoDeadline => matches!(action, ClientAction::MergeWatch),
     };
     if !allowed { Err(OptionError::Unknown) }
     else if !set { Ok(()) }
-    else if matches!(key, Switch::Receipt) { Err(OptionError::Receipt) }
     else { Err(OptionError::Duplicate) }
 }
 
