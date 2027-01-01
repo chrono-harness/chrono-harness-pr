@@ -7636,13 +7636,24 @@ fn worker_selects_the_exercised_linked_scratch_adapter() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    assert!(linked_scratch_binding(&directory, &program, no_args, &digest));
-    assert!(!linked_scratch_binding(&directory, &program, false, &digest));
-    assert!(!linked_scratch_binding(
-        &directory, &program, no_args, &String::new()
+    assert!(linked_scratch_binding(
+        &directory, &program, no_args, &digest
     ));
-    assert!(!linked_scratch_binding(&program, &program, no_args, &digest));
-    assert!(!linked_scratch_binding(&directory, &directory, no_args, &digest));
+    assert!(!linked_scratch_binding(
+        &directory, &program, false, &digest
+    ));
+    assert!(!linked_scratch_binding(
+        &directory,
+        &program,
+        no_args,
+        &String::new()
+    ));
+    assert!(!linked_scratch_binding(
+        &program, &program, no_args, &digest
+    ));
+    assert!(!linked_scratch_binding(
+        &directory, &directory, no_args, &digest
+    ));
 }
 
 // The packaged old/new command replay records this exact pair on both registered runners.
