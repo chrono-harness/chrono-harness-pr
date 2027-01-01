@@ -108,7 +108,13 @@
       "language": "sh",
       "path": ".chrono-harness/maintain-linked.sh",
       "test_script": "linked-scratch-tests",
-      "actions": {}
+      "actions": {
+        "syntax": {
+          "operation": "validate.linked-scratch",
+          "tool": "sh",
+          "argv": ["-n", ".chrono-harness/maintain-linked.sh"]
+        }
+      }
     },
     {
       "id": "linked-scratch-tests",

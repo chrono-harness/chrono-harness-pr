@@ -2831,7 +2831,7 @@
   ],
   "execution_plans": {
     "test:linked-scratch-tests": {
-      "operations": ["test.linked-scratch"],
+      "operations": ["validate.linked-scratch", "test.linked-scratch"],
       "timeout_seconds": 30,
       "output_limit_bytes": 65536
     },
