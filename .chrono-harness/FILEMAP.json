@@ -2378,6 +2378,11 @@
   "project_edges": [
     {
       "kind": "test-execution",
+      "from": "script:linked-scratch",
+      "to": "test:linked-scratch-tests"
+    },
+    {
+      "kind": "test-execution",
       "from": "tool:sh",
       "to": "test:linked-scratch-tests"
     },
