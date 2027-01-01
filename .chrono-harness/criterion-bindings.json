@@ -210,5 +210,12 @@
   {"requirement":"pr/contribution-queue","criterion":"53a8d5b786a05e0b7a8b0701016d557e8294439e","kind":"source","path":"crates/pr/src/contribution_queue.rs","owner":"pr"},
   {"requirement":"pr/contribution-queue","criterion":"53a8d5b786a05e0b7a8b0701016d557e8294439e","kind":"source","path":"crates/pr/src/contribution_queue/transport.rs","owner":"pr"},
   {"requirement":"pr/contribution-queue","criterion":"53a8d5b786a05e0b7a8b0701016d557e8294439e","kind":"test","path":"crates/pr/tests/contribution_queue.rs","owner":"pr-tests"},
-  {"requirement":"pr/contribution-queue","criterion":"53a8d5b786a05e0b7a8b0701016d557e8294439e","kind":"rule","rule":"collaboration.github-contribution","repository":"chrono-harness/chrono-harness-instructions","sha256":"246965611c9294ebc7a49fcabce81cbffaa304071a6eae1bcc00bc4ed80ade69"}
+  {"requirement":"pr/contribution-queue","criterion":"53a8d5b786a05e0b7a8b0701016d557e8294439e","kind":"rule","rule":"collaboration.github-contribution","repository":"chrono-harness/chrono-harness-instructions","sha256":"246965611c9294ebc7a49fcabce81cbffaa304071a6eae1bcc00bc4ed80ade69"},
+
+  {"requirement":"pr/linked-native-scratch","criterion":"06c7c0773e8c6048d003d6aafbea90009b3aaf3c","kind":"source","path":".chrono-harness/maintain-linked.sh","owner":"linked-scratch"},
+  {"requirement":"pr/linked-native-scratch","criterion":"06c7c0773e8c6048d003d6aafbea90009b3aaf3c","kind":"source","path":".chrono-harness/worktree.json","owner":"host"},
+  {"requirement":"pr/linked-native-scratch","criterion":"06c7c0773e8c6048d003d6aafbea90009b3aaf3c","kind":"proof","path":"crates/pr/tests/verified_snapshot.rs","owner":"pr-tests"},
+  {"requirement":"pr/linked-native-scratch","criterion":"06c7c0773e8c6048d003d6aafbea90009b3aaf3c","kind":"test","path":"crates/pr/tests/verified_snapshot.rs","owner":"pr-tests"},
+  {"requirement":"pr/linked-native-scratch","criterion":"06c7c0773e8c6048d003d6aafbea90009b3aaf3c","kind":"test","path":".chrono-harness/ci/tests/maintain-linked.sh","owner":"linked-scratch-tests"},
+  {"requirement":"pr/linked-native-scratch","criterion":"06c7c0773e8c6048d003d6aafbea90009b3aaf3c","kind":"document","path":".chrono-harness/USAGE.md","owner":"host"}
 ]

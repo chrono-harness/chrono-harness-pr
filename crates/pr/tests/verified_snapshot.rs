@@ -7601,6 +7601,59 @@ verus! {
 fn shipped_check_launchers() -> &'static str {
     concat!(include_str!("../../../check.sh"), "\0", include_str!("../../../.chrono-harness/native-check.sh"))
 }
+
+// Bind the independently tested sh adapter to the exact producer dispatch.
+// serde_json and sha2 supply the configuration fields and SHA-256 observation.
+fn linked_scratch_binding(directory: &String, program: &String, no_args: bool,
+    digest: &String) -> (ok: bool)
+    ensures ok == (directory@ == "target/native-checks"@
+               && program@ == ".chrono-harness/maintain-linked.sh"@
+               && no_args
+               && digest@ == "7ec799a3178be0d8fae49e60a25c99a4f32a5e7650e76a75278cc3c68de42a44"@)
+{
+    *directory == "target/native-checks".to_string()
+        && *program == ".chrono-harness/maintain-linked.sh".to_string()
+        && no_args
+        && *digest == "7ec799a3178be0d8fae49e60a25c99a4f32a5e7650e76a75278cc3c68de42a44".to_string()
+}
+
+fn linked_scratch_adapter() -> &'static str {
+    include_str!("../../../.chrono-harness/maintain-linked.sh")
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn worker_selects_the_exercised_linked_scratch_adapter() {
+    use sha2::{Digest, Sha256};
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../.chrono-harness/worktree.json")).unwrap();
+    let op = &config["linked_scratch_maintenance"];
+    let directory = op["directory"].as_str().unwrap().to_owned();
+    let program = op["program"].as_str().unwrap().to_owned();
+    let no_args = op["args"].as_array().unwrap().is_empty();
+    let digest = Sha256::digest(linked_scratch_adapter().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert!(linked_scratch_binding(
+        &directory, &program, no_args, &digest
+    ));
+    assert!(!linked_scratch_binding(
+        &directory, &program, false, &digest
+    ));
+    assert!(!linked_scratch_binding(
+        &directory,
+        &program,
+        no_args,
+        &String::new()
+    ));
+    assert!(!linked_scratch_binding(
+        &program, &program, no_args, &digest
+    ));
+    assert!(!linked_scratch_binding(
+        &directory, &directory, no_args, &digest
+    ));
 }
 
 // The packaged old/new command replay records this exact pair on both registered runners.

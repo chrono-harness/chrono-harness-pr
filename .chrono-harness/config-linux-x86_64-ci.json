@@ -317,6 +317,12 @@
         ]
       },
       {
+        "id": "check-linked-scratch",
+        "consumer": "test:linked-scratch-tests",
+        "kind": "shell-test",
+        "inputs": ["tool:sh"]
+      },
+      {
         "id": "build-and-test-pr",
         "consumer": "test:pr-tests",
         "kind": "native-build-and-test",
@@ -488,6 +494,12 @@
       ]
     },
     {
+      "id": "sh",
+      "program": "/bin/sh",
+      "resolution": "PATH-once",
+      "version_argv": []
+    },
+    {
       "id": "bash",
       "program": "/bin/bash",
       "resolution": "PATH-once",
@@ -614,7 +626,8 @@
     "units": {
       "pr": {
         "tests": [
-          "test:pr-tests"
+          "test:pr-tests",
+          "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/pr/check.json"
       },
