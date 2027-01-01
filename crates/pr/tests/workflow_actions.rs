@@ -10,7 +10,10 @@ verus! {
 fn deployed_roadmap_script() -> (text: &'static str) { include_str!("../../../.github/roadmap.cjs") }
 fn deployed_roadmap() -> (text: &'static str) { include_str!("../../../.github/workflows/issue-roadmap.yml") }
 fn deployed_installer() -> (text: &'static str) { concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json")) }
-fn deployed_ci_installer() -> (text: &'static str) { include_str!("../../../.chrono-harness/ci/component.json") }
+fn deployed_ci_installer() -> (text: &'static str) { concat!(include_str!("../../../.chrono-harness/ci/install.sh"), "\0", include_str!("../../../.chrono-harness/ci/component.json")) }
+fn deployed_retention_setup() -> (text: &'static str) { include_str!("../../../.chrono-harness/setup-check-retention.sh") }
+fn deployed_maintenance_setup() -> (text: &'static str) { include_str!("../../../.chrono-harness/setup-maintenance.sh") }
+fn deployed_actions_lock() -> (text: &'static str) { include_str!("../../../.github/workflows/actions.lock") }
 fn deployed_release() -> (text: &'static str) { include_str!("../../../.github/workflows/release.yml") }
 
 spec fn is_hex(c: u8) -> bool { (48 <= c <= 57) || (97 <= c <= 102) }
@@ -46,8 +49,7 @@ mod native {
     use serde_yaml::Value;
 
     fn check_job(workflow: &Value, path: &str, name: &str, expected: &[&str]) {
-        let lock: Value =
-            serde_yaml::from_str(include_str!("../../../.github/workflows/actions.lock")).unwrap();
+        let lock: Value = serde_yaml::from_str(deployed_actions_lock()).unwrap();
         let registered = lock["workflows"][path].as_sequence().unwrap();
         let steps = workflow["jobs"][name]["steps"].as_sequence().unwrap();
         let actions: Vec<_> = steps.iter().filter_map(|step| step.get("uses")).collect();
@@ -145,7 +147,8 @@ mod native {
 
     #[test]
     fn hosted_bootstrap_requests_its_pinned_assets_with_a_fresh_redirect() {
-        let install: serde_json::Value = serde_json::from_str(deployed_ci_installer()).unwrap();
+        let (_, request) = deployed_ci_installer().split_once('\0').unwrap();
+        let install: serde_json::Value = serde_json::from_str(request).unwrap();
         assert_eq!(install["recipe"], ".config/mise/conf.d/chrono-harness.toml");
         assert!(install.get("filter").is_none());
         assert_eq!(install["system_binutils"]["version"], "2.42-4ubuntu2.11");
@@ -192,6 +195,21 @@ mod native {
         assert_eq!(
             digest(deployed_installer()),
             "fb121ee7c8885afd87e4b2aa261a02756d5d41950cf2a6f8a9a408a9eb4d9dc0"
+        );
+        // Match the CI entry and request observed together in #249.
+        assert_eq!(
+            digest(deployed_ci_installer()),
+            "81ca6b999dae4819110c72d53ec24a525391617c3616849d193856be5b21fb2b"
+        );
+        // #254 replayed the retention entry at the #256 landed tree.
+        assert_eq!(
+            digest(deployed_retention_setup()),
+            "da66d348dea9dafeaf924c4e7cfa482c94a6c3483de8a9c318d7551f5d2d7fc2"
+        );
+        // Use the same template identity as Diagnostics at 9171586863c9.
+        assert_eq!(
+            digest(deployed_maintenance_setup()),
+            "9f9266980667e120b253d2a2c1328ea5d6344d5c654d3d071902adb49255141d"
         );
         assert_eq!(
             digest(deployed_roadmap_script()),

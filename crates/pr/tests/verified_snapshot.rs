@@ -705,6 +705,43 @@ mod extension_calls {
                     .unwrap();
             if let Some(value) = build {
                 config["build"] = value;
+            } else {
+                // #221 replayed the builder on both hosts. #447 ran test_plan.py
+                // from the f72d57c7 source package with these four Python inputs.
+                for (path, source, expected) in [
+                    (
+                        launcher,
+                        super::shipped_source_builder(),
+                        "d96bbf96adea305356d6d4649001530adf5c118aec960c8466840c4f54c1b12e",
+                    ),
+                    (
+                        ".github/release/plan.py",
+                        super::shipped_release_plan(),
+                        "e3f20bef2c6c28711192d681017a3fa8afe99c00030d100055fcf13b84b21d56",
+                    ),
+                    (
+                        ".github/release/publish.py",
+                        super::shipped_release_publish(),
+                        "2148d85601337f75cec2d3d25d8118a494655036bdf4597a17341c6dd745ea80",
+                    ),
+                    (
+                        ".github/release/release_command.py",
+                        super::shipped_release_command(),
+                        "a8c82ee9e7a785dc15f8ed7a304dfb0dc818d191fdde73cd61eb7daeab13678c",
+                    ),
+                    (
+                        ".github/release/test_plan.py",
+                        super::shipped_release_test_plan(),
+                        "439440ee1c3c6430d711fca4e2d862ad5a6c41d9b9a836bae0528408b1287f6a",
+                    ),
+                ] {
+                    assert_eq!(super::launcher_digest(source), expected, "{path}");
+                    assert_eq!(
+                        std::fs::read_to_string(root.join(path)).unwrap(),
+                        source,
+                        "{path}"
+                    );
+                }
             }
             let case = Case {
                 config,
@@ -7598,6 +7635,26 @@ fn rust_snapshot_input_validation_covers_provider_boundaries() {
 }
 
 verus! {
+fn shipped_source_builder() -> (source: &'static str) {
+    include_str!("../../../.chrono-harness/build-release.sh")
+}
+
+fn shipped_release_plan() -> (source: &'static str) {
+    include_str!("../../../.github/release/plan.py")
+}
+
+fn shipped_release_publish() -> (source: &'static str) {
+    include_str!("../../../.github/release/publish.py")
+}
+
+fn shipped_release_command() -> (source: &'static str) {
+    include_str!("../../../.github/release/release_command.py")
+}
+
+fn shipped_release_test_plan() -> (source: &'static str) {
+    include_str!("../../../.github/release/test_plan.py")
+}
+
 fn shipped_check_launchers() -> &'static str {
     concat!(include_str!("../../../check.sh"), "\0", include_str!("../../../.chrono-harness/native-check.sh"))
 }
@@ -7656,16 +7713,22 @@ fn worker_selects_the_exercised_linked_scratch_adapter() {
     ));
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn launcher_digest(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    Sha256::digest(source.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 // The packaged old/new command replay records this exact pair on both registered runners.
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn deployed_check_launchers_match_the_replayed_pair() {
-    use sha2::{Digest, Sha256};
     assert_eq!(
-        Sha256::digest(shipped_check_launchers().as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
+        launcher_digest(shipped_check_launchers()),
         "0fecdc395a18b7609cd73911e66e673917b6053469fdef719fa1060a3404b3d5"
     );
 }
