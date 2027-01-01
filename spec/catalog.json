@@ -268,6 +268,21 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/177"
       ]
+    },
+    {
+      "id": "pr/linked-native-scratch",
+      "title": "Reclaim native scratch in handed-off worktrees",
+      "behavior": "Schedule native scratch maintenance for linked worktrees through the primary checkout's Worktree service. Leave eligibility and removal to Worktree and Host Bootstrap.",
+      "acceptance": [
+        "Use the coordinator's verified Host Bootstrap on macOS arm64 and Linux x86_64. Pass the leased target, inherited descriptors and 86400-second diagnostic window. Preserve producer output and exit status. Reject invalid targets or producer selection without invoking maintenance."
+      ],
+      "requires": [
+        "worktree/maintenance-round",
+        "host-bootstrap/native-scratch"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/448"
+      ]
     }
   ],
   "deliveries": [

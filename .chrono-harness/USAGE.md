@@ -59,6 +59,8 @@ In the primary checkout, `mise run harness-setup` installs the [pinned worker](m
 
 For recovery, read the original commit, index and working tree references in the receipt. See the [worktree recovery guide](https://github.com/chrono-harness/chrono-harness-worktree/blob/v0.1.36/README.md#到期工作树在哪一轮进入清理).
 
+On macOS arm64 and Linux x86_64 install Worktree 0.5.0 or newer before enabling `linked_scratch_maintenance` in [worktree.json](worktree.json). After handoff, the worker holds exclusive leases and runs the [primary checkout's adapter](maintain-linked.sh). It verifies Host Bootstrap against that checkout's selected checksum and passes the lock descriptors to the producer in the linked checkout. Host Bootstrap checks ownership, leases and 86,400 seconds since the last write before reclaiming directories in `target/native-checks`. Save needed diagnostics within that window. Read the linked maintenance results in the worker receipt. This operation leaves report originals to their own retention policy and is independent of `mise run harness-maintain-checks`. Remove the registration before reverting to an older worker.
+
 CI and linked checkouts skip installation. Run `CHRONO_WORKTREE_TIMER=off mise run harness-setup` to skip installation for this invocation only. To disable an installed service, run the following command from the primary checkout.
 
 ```sh

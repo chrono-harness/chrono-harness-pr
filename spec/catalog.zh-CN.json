@@ -268,6 +268,21 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-pr/issues/177"
       ]
+    },
+    {
+      "id": "pr/linked-native-scratch",
+      "title": "回收已交接工作树中的原生检查临时目录",
+      "behavior": "主检出的 Worktree 服务定时维护关联工作树的原生检查临时目录。Worktree 和 Host Bootstrap 负责判断资格和执行回收。",
+      "acceptance": [
+        "在 macOS arm64 和 Linux x86_64 使用协调者已核验的 Host Bootstrap，传递持有租约的目标、继承的描述符及 86400 秒诊断窗口。保留生产者的输出和退出状态。目标或生产者选择无效时拒绝调用维护。"
+      ],
+      "requires": [
+        "worktree/maintenance-round",
+        "host-bootstrap/native-scratch"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-pr/issues/448"
+      ]
     }
   ],
   "deliveries": [

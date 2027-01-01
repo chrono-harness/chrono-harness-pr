@@ -4,7 +4,9 @@
   "owners": [
     "host",
     "pr",
-    "pr-tests"
+    "pr-tests",
+    "linked-scratch",
+    "linked-scratch-tests"
   ],
   "projects": [
     {
@@ -100,5 +102,26 @@
       }
     }
   ],
-  "scripts": []
+  "scripts": [
+    {
+      "id": "linked-scratch",
+      "language": "sh",
+      "path": ".chrono-harness/maintain-linked.sh",
+      "test_script": "linked-scratch-tests",
+      "actions": {}
+    },
+    {
+      "id": "linked-scratch-tests",
+      "language": "sh",
+      "path": ".chrono-harness/ci/tests/maintain-linked.sh",
+      "tests_for": "linked-scratch",
+      "actions": {
+        "execute": {
+          "operation": "test.linked-scratch",
+          "tool": "sh",
+          "argv": [".chrono-harness/ci/tests/maintain-linked.sh"]
+        }
+      }
+    }
+  ]
 }
