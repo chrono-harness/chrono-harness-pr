@@ -8245,6 +8245,18 @@ fn shipped_release_test_plan() -> (source: &'static str) {
     include_str!("../../../.github/release/test_plan.py")
 }
 
+fn shipped_offline_archive() -> &'static [u8] {
+    include_bytes!("contribution_queue_contract/contract.py")
+}
+
+fn shipped_offline_entry() -> &'static str {
+    include_str!("contribution_queue_contract/launcher/__main__.py")
+}
+
+fn shipped_offline_build_script() -> &'static str {
+    include_str!("contribution_queue_contract/launcher/build.rs")
+}
+
 fn shipped_check_launchers() -> &'static str {
     concat!(include_str!("../../../check.sh"), "\0", include_str!("../../../.chrono-harness/native-check.sh"))
 }
@@ -8304,13 +8316,57 @@ fn worker_selects_the_exercised_linked_scratch_adapter() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn launcher_digest(source: &str) -> String {
+fn launcher_digest(source: impl AsRef<[u8]>) -> String {
     use sha2::{Digest, Sha256};
 
-    Sha256::digest(source.as_bytes())
+    Sha256::digest(source)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn assert_offline_input(path: &str, source: &[u8], expected: &str) {
+    let suite =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contribution_queue_contract");
+    assert_eq!(launcher_digest(source), expected, "{path}: replayed input");
+    let deployed = std::fs::read(suite.join(path)).unwrap();
+    assert!(
+        deployed == source,
+        "{path}: deployed bytes differ from compiled input"
+    );
+}
+
+// #454 ran this archive on both hosts. The entry digest is from its __main__.py member.
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn offline_archive_matches_the_dual_platform_replay() {
+    assert_offline_input(
+        "contract.py",
+        shipped_offline_archive(),
+        "d33a5d8baecd282e2c1ed5a6f7be1df1cea6f5c8ee99f38bcb44840c65e60aa6",
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn offline_entry_matches_the_replayed_archive_member() {
+    assert_offline_input(
+        "launcher/__main__.py",
+        shipped_offline_entry().as_bytes(),
+        "fb259c863e231c0fbee4586481f785fc1f1ea7e52b9534e4753c6f1fd4fdf5ad",
+    );
+}
+
+// #437 recorded this input in the Cargo dep-info for the macOS ABI replay.
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn offline_build_script_matches_the_macos_abi_replay() {
+    assert_offline_input(
+        "launcher/build.rs",
+        shipped_offline_build_script().as_bytes(),
+        "3b5ffaa2ad13f9e123361072e282733b8ab5398e48d24575e9c7ae8d769494a7",
+    );
 }
 
 // The packaged old/new command replay records this exact pair on both registered runners.
