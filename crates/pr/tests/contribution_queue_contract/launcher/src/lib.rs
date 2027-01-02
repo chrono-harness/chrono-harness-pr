@@ -1,14 +1,24 @@
-mod policy;
-mod trace;
+#![allow(unexpected_cfgs)]
+
+pub(crate) mod policy;
+pub(crate) mod trace;
+#[cfg(not(verus_keep_ghost))]
 use policy::{
     AssertionArgument, CommandArgument, Exception, MockArgument, Platform, Receipt, StderrChannel,
 };
+#[cfg(not(verus_keep_ghost))]
 use pyo3::{
     exceptions::{PyUnicodeDecodeError, PyValueError},
     prelude::*,
     types::{PyDict, PyList},
 };
+#[cfg(not(verus_keep_ghost))]
 use trace::Located;
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
 type Obj<'py> = Bound<'py, PyAny>;
 
 const MAC: (&str, &str) = (
@@ -20,6 +30,56 @@ const LINUX: (&str, &str) = (
     "922904543af3e7cc2f84be0e8f90623d015896751e126833bd24486ee90824bd",
 );
 
+verus! {
+
+/// Stage creation and entry must succeed before execution. Once entered, the
+/// original cleanup runs after either execution outcome.
+pub(crate) fn use_stage<T, D, O, E, C, P, X, F>(
+    prepared: Result<T, E>, enter: P, execute: X, cleanup: F,
+) -> (result: Result<O, E>)
+    where P: FnOnce(&T) -> Result<D, E>, X: FnOnce(D) -> Result<O, E>,
+          F: FnOnce(&T) -> Result<C, E>,
+    requires
+        prepared is Ok ==> enter.requires((&prepared->Ok_0,)),
+        forall|stage: T, directory: D| prepared == Ok(stage)
+            && #[trigger] enter.ensures((&stage,), Ok(directory)) ==> execute.requires((directory,)),
+        forall|stage: T, directory: D, out: Result<O, E>| prepared == Ok(stage)
+            && #[trigger] enter.ensures((&stage,), Ok(directory))
+            && #[trigger] execute.ensures((directory,), out) ==> cleanup.requires((&stage,)),
+    ensures match prepared {
+        Err(error) => result == Err(error),
+        Ok(stage) => exists|entered: Result<D, E>| #[trigger] enter.ensures((&stage,), entered)
+            && match entered {
+                Err(error) => result == Err(error),
+                Ok(directory) => exists|out: Result<O, E>| #[trigger] execute.ensures((directory,), out)
+                    && exists|cleaned: Result<C, E>| #[trigger] cleanup.ensures((&stage,), cleaned)
+                        && match cleaned { Ok(_) => result == out, Err(error) => result == Err(error) },
+            },
+    },
+{
+    let stage = match prepared {
+        Ok(stage) => stage,
+        Err(error) => return Err(error),
+    };
+    let entered = enter(&stage);
+    assert(enter.ensures((&stage,), entered));
+    let directory = match entered {
+        Ok(directory) => directory,
+        Err(error) => return Err(error),
+    };
+    let ghost original = directory;
+    let out = execute(directory);
+    assert(execute.ensures((original,), out));
+    policy::finish_with_cleanup(out,
+        || -> (cleaned: Result<C, E>)
+            ensures cleanup.ensures((&stage,), cleaned),
+        { cleanup(&stage) },
+    )
+}
+
+} // verus!
+
+#[cfg(not(verus_keep_ghost))]
 fn options<'py>(py: Python<'py>, options: &[(&str, &Obj<'py>)]) -> PyResult<Bound<'py, PyDict>> {
     let kwargs = PyDict::new(py);
     for (key, value) in options {
@@ -28,6 +88,7 @@ fn options<'py>(py: Python<'py>, options: &[(&str, &Obj<'py>)]) -> PyResult<Boun
     Ok(kwargs)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn as_error(py: Python<'_>, failure: &Obj<'_>) -> PyResult<PyErr> {
     let builtins = py.import("builtins")?;
     let kind = failure.get_item("exception").at(py, trace::KIND)?;
@@ -85,6 +146,7 @@ fn as_error(py: Python<'_>, failure: &Obj<'_>) -> PyResult<PyErr> {
     Ok(PyErr::from_value(exc))
 }
 
+#[cfg(not(verus_keep_ghost))]
 struct Context<'py> {
     py: Python<'py>,
     argv: Bound<'py, PyList>,
@@ -94,6 +156,7 @@ struct Context<'py> {
     fixture: Obj<'py>,
     product: Option<Obj<'py>>,
 }
+#[cfg(not(verus_keep_ghost))]
 impl<'py> Context<'py> {
     fn new(py: Python<'py>, doc: &Obj<'py>) -> PyResult<Self> {
         let argv = py.import("sys")?.getattr("argv")?.cast_into::<PyList>()?;
@@ -274,6 +337,7 @@ impl<'py> Context<'py> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[pyfunction]
 fn main(py: Python<'_>, doc: &Obj<'_>) -> PyResult<i64> {
     let context = Context::new(py, doc)?;
@@ -284,10 +348,15 @@ fn main(py: Python<'_>, doc: &Obj<'_>) -> PyResult<i64> {
         .import("tempfile")?
         .getattr("TemporaryDirectory")?
         .call((), Some(&kwargs))
-        .at(py, trace::STAGE)?;
-    let out = context.execute(&stage.call_method0("__enter__")?, &payload);
-    policy::finish_with_cleanup(out, || stage.call_method0("cleanup"))
+        .at(py, trace::STAGE);
+    use_stage(
+        stage,
+        |stage: &Obj<'_>| stage.call_method0("__enter__"),
+        |directory| context.execute(&directory, &payload),
+        |stage: &Obj<'_>| stage.call_method0("cleanup"),
+    )
 }
+#[cfg(not(verus_keep_ghost))]
 #[pymodule]
 fn chrono_pr_offline(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(main, module)?)?;

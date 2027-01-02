@@ -1970,8 +1970,10 @@ fn preview_reads_and_assertion_order() {
 }
 
 #[cfg(verus_keep_ghost)]
-#[path = "contribution_queue_contract/launcher/src/policy.rs"]
-mod offline_launcher_policy;
+#[path = "contribution_queue_contract/launcher/src/lib.rs"]
+mod offline_launcher;
+#[cfg(verus_keep_ghost)]
+use offline_launcher::policy as offline_launcher_policy;
 
 #[cfg(verus_keep_ghost)]
 #[path = "contribution_queue_contract/contract.rs"]
@@ -2349,6 +2351,176 @@ fn json_reconstruction_distinguishes_decoder_and_case_failures() {
     let first_error = stderr_raise(failed,
         |_: &'static str| -> Result<bool, u8> requires false, { Ok(true) });
     assert(case_error == Err(23u8) && first_error == Err(19u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_layout_preserves_lines_and_byte_columns() {
+    use offline_launcher::trace::{expression_span, layout};
+
+    let block_ending: &[u8] = &[b')', b':'];
+    let expression_ending: &[u8] = &[b')'];
+    let archive = layout(66, 4, block_ending);
+    let case = layout(86, 20, expression_ending);
+    let json = layout(32, 12, expression_ending);
+    assert(archive matches Some(s) && s.blanks == 64 && s.blocks == 0 && s.colon);
+    assert(case matches Some(s) && s.blanks == 80 && s.blocks == 4 && !s.colon);
+    assert(json matches Some(s) && s.blanks == 28 && s.blocks == 2 && !s.colon);
+    let indent = layout(67, 3, b"x");
+    let short = layout(2, 8, b"x");
+    assert(indent is None && short is None);
+    let span = expression_span(Some(12), 31);
+    let missing = expression_span(None, 31);
+    let overflow = expression_span(Some(usize::MAX), 1);
+    assert(span == Some((12usize, 43usize)) && missing == Some((0usize, 31usize)));
+    assert(overflow is None);
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_scan_consumes_the_previous_offset_and_stops_on_error() {
+    use offline_launcher::trace::{completed_scan, scan_link, scan_positions, scan_prefix};
+
+    let next = |cursor: u8, previous: i32| -> (step: Result<Option<(u8, i32)>, u8>)
+        ensures step == match (cursor, previous) {
+            (0, 0) => Ok(Some((1u8, 7i32))),
+            (1, 7) => Ok(Some((2u8, 19i32))),
+            (2, 19) => Ok(None),
+            _ => Err(23u8),
+        },
+    {
+        match (cursor, previous) {
+            (0, 0) => Ok(Some((1, 7))),
+            (1, 7) => Ok(Some((2, 19))),
+            (2, 19) => Ok(None),
+            _ => Err(23),
+        }
+    };
+    let normal = scan_positions(0u8, next);
+    let failed = scan_positions(1u8, next);
+    proof {
+        let states = choose|states: Seq<(u8, i32)>| #[trigger] completed_scan(0u8, states, next, normal);
+        assert(scan_prefix(0u8, states, next));
+        assert(states[0] == (0u8, 0i32));
+        if states.len() > 1 {
+            assert(scan_link(states, next, 0));
+            assert(states[1] == (1u8, 7i32));
+        }
+        if states.len() > 2 {
+            assert(scan_link(states, next, 1));
+            assert(states[2] == (2u8, 19i32));
+        }
+        if states.len() > 3 {
+            assert(scan_link(states, next, 2));
+            assert(false);
+        }
+        assert(states.last() == states[states.len() - 1]);
+        assert(states.len() == 3);
+        assert(normal == Ok(19));
+        let stopped = choose|states: Seq<(u8, i32)>| #[trigger] completed_scan(1u8, states, next, failed);
+        assert(scan_prefix(1u8, stopped, next));
+        assert(stopped[0] == (1u8, 0i32));
+        if stopped.len() > 1 {
+            assert(scan_link(stopped, next, 0));
+            assert(false);
+        }
+        assert(stopped.len() == 1 && stopped.last() == (1u8, 0i32));
+        assert(failed == Err(23u8));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_display_stops_at_the_first_failed_operation() {
+    use offline_launcher::trace::attach_display;
+    let no_positions = || -> Result<i32, u8> requires false, { Err(17) };
+    let no_cache = || -> Result<(), u8> requires false, { Err(19) };
+    let old = attach_display(
+        10, no_positions,
+        |offset: i32| -> (out: Result<(), u8>) requires offset == 0, ensures out == Ok(()), { Ok(()) },
+        no_cache,
+    );
+    assert(old == Ok(()));
+    let positions = || -> (out: Result<i32, u8>) ensures out == Ok(37), { Ok(37) };
+    let failed = attach_display(
+        13, positions,
+        |offset: i32| -> (out: Result<(), u8>) requires offset == 37, ensures out == Err(41u8), { Err(41) },
+        no_cache,
+    );
+    assert(failed == Err(41u8));
+    let cached = attach_display(
+        13, positions,
+        |offset: i32| -> (out: Result<(), u8>) requires offset == 37, ensures out == Ok(()), { Ok(()) },
+        || -> (out: Result<(), u8>) ensures out == Err(43u8), { Err(43) },
+    );
+    assert(cached == Err(43u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_cache_updates_the_selected_lines_and_preserves_write_error() {
+    use offline_launcher::trace::update_linecache;
+
+    let source = "        payload = bundle.read(asset)";
+    let read = |entry: u8, index: usize| -> (out: Result<u8, u8>)
+        requires entry == 17, index == 2,
+        ensures out == Ok(23u8),
+    { Ok(23) };
+    let rebuild = |size: usize, index: usize, text: &'static str| -> (out: Result<u8, u8>)
+        requires size == 96, index == 95, text == "    sys.exit(main())\n",
+        ensures out == Ok(29u8),
+    { Ok(29) };
+    let write = |lines: u8, index: usize, text: &str| -> (out: Result<u8, u8>)
+        requires index == 66, text == source,
+        ensures out == if lines == 23 { Ok(37u8) } else if lines == 29 { Ok(41u8) } else { Err(43u8) },
+    { if lines == 23 { Ok(37) } else if lines == 29 { Ok(41) } else { Err(43) } };
+    let reused = update_linecache(
+        Ok(17u8), 67, source, read,
+        |_: usize, _: usize, _: &'static str| -> Result<u8, u8> requires false, { Err(47) },
+        write,
+        |lines: u8| -> (out: Result<(), u8>) requires lines == 37, ensures out == Ok(()), { Ok(()) },
+    );
+    let rebuilt = update_linecache(
+        Err(53u8), 67, source,
+        |_: u8, _: usize| -> Result<u8, u8> requires false, { Err(59) },
+        rebuild, write,
+        |lines: u8| -> (out: Result<(), u8>) requires lines == 41, ensures out == Ok(()), { Ok(()) },
+    );
+    let failed = update_linecache(
+        Ok(17u8), 67, source, read, rebuild,
+        |_: u8, _: usize, _: &str| -> (out: Result<u8, u8>) ensures out == Err(61u8), { Err(61) },
+        |_: u8| -> Result<(), u8> requires false, { Err(67) },
+    );
+    assert(reused == Ok(()) && rebuilt == Ok(()) && failed == Err(61u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_stage_entry_gates_execution_and_cleanup() {
+    use offline_launcher::use_stage;
+
+    let creation = use_stage(
+        Err::<u8, u8>(17),
+        |_: &u8| -> Result<u8, u8> requires false, { Err(19) },
+        |_: u8| -> Result<i64, u8> requires false, { Err(23) },
+        |_: &u8| -> Result<(), u8> requires false, { Err(29) },
+    );
+    let entry = use_stage(
+        Ok(31u8),
+        |stage: &u8| -> (out: Result<u8, u8>) requires *stage == 31, ensures out == Err(37u8), { Err(37) },
+        |_: u8| -> Result<i64, u8> requires false, { Err(41) },
+        |_: &u8| -> Result<(), u8> requires false, { Err(43) },
+    );
+    assert(creation == Err(17u8) && entry == Err(37u8));
+    let enter = |stage: &u8| -> (out: Result<u8, u8>)
+        requires *stage == 31, ensures out == Ok(47u8),
+    { Ok(47) };
+    let failed = use_stage(
+        Ok(31u8), enter,
+        |directory: u8| -> (out: Result<i64, u8>) requires directory == 47, ensures out == Err(53u8), { Err(53) },
+        |stage: &u8| -> (out: Result<(), u8>) requires *stage == 31, ensures out == Err(59u8), { Err(59) },
+    );
+    let recovered = use_stage(
+        Ok(31u8), enter,
+        |directory: u8| -> (out: Result<i64, u8>) requires directory == 47, ensures out == Ok(61), { Ok(61) },
+        |stage: &u8| -> (out: Result<(), u8>) requires *stage == 31, ensures out == Ok(()), { Ok(()) },
+    );
+    assert(failed == Err(59u8) && recovered == Ok(61));
 }
 
 #[cfg(verus_keep_ghost)]
