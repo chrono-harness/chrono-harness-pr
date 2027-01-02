@@ -1,6 +1,7 @@
 //! Preserve the public CPython traceback at the Python-to-Rust boundary.
 //! Code locations are constructed solely as traceback metadata. The interpreter
 //! never evaluates the recorded expressions.
+use crate::policy;
 use pyo3::{ffi, prelude::*};
 use std::ffi::c_void;
 
@@ -23,11 +24,7 @@ impl Site {
         let sys = py.import("sys")?;
         let main = sys.getattr("modules")?.get_item("__main__")?;
         let filename = main.getattr("__file__")?;
-        let function = if self.line < 40 {
-            "exception_from"
-        } else {
-            "main"
-        };
+        let function = policy::traceback_frame(self.line);
         let indent = self.source.len() - self.source.trim_start().len();
         let blocks = indent / 4 - 1;
         let mut snippet = "\n".repeat(self.line as usize - 2 - blocks);
@@ -58,9 +55,11 @@ impl Site {
             )?
         };
         let minor: u8 = sys.getattr("version_info")?.getattr("minor")?.extract()?;
+        let (read_positions, update_linecache) = policy::traceback_features(minor);
         let mut offset = 0;
-        if minor >= 11 {
+        if read_positions {
             let col = self.source.find(self.expression).unwrap_or(0);
+            let span = (col, col + self.expression.len());
             for step in py
                 .import("dis")?
                 .call_method1("get_instructions", (&code,))?
@@ -68,16 +67,21 @@ impl Site {
             {
                 let step = step?;
                 let position = step.getattr("positions")?;
-                if position.getattr("lineno")?.extract::<Option<u32>>()? != Some(self.line) {
-                    continue;
-                }
-                let begin = position.getattr("col_offset")?.extract::<Option<usize>>()?;
-                let end = position
-                    .getattr("end_col_offset")?
-                    .extract::<Option<usize>>()?;
-                if begin == Some(col) && end == Some(col + self.expression.len()) {
-                    offset = step.getattr("offset")?.extract::<i32>()?;
-                }
+                let instruction_line = position.getattr("lineno")?.extract::<Option<u32>>()?;
+                offset = policy::traceback_offset(
+                    offset,
+                    self.line,
+                    instruction_line,
+                    span,
+                    || {
+                        let begin = position.getattr("col_offset")?.extract::<Option<usize>>()?;
+                        let end = position
+                            .getattr("end_col_offset")?
+                            .extract::<Option<usize>>()?;
+                        Ok((begin, end))
+                    },
+                    || step.getattr("offset")?.extract::<i32>(),
+                )?;
             }
         }
         let tb = py.import("types")?.getattr("TracebackType")?.call1((
@@ -87,7 +91,7 @@ impl Site {
             self.line,
         ))?;
         error.value(py).setattr("__traceback__", tb)?;
-        if minor >= 13 {
+        if update_linecache {
             let cache = py.import("linecache")?.getattr("cache")?;
             let lines = if let Ok(old) = cache.get_item(&filename) {
                 old.get_item(2)?
@@ -110,10 +114,9 @@ pub trait Located<T> {
 impl<T> Located<T> for PyResult<T> {
     fn at(self, py: Python<'_>, site: Site) -> PyResult<T> {
         self.map_err(|e| {
-            if let Err(metadata) = site.attach(py, &e) {
-                return metadata;
-            }
-            PyErr::from_value(e.value(py).clone().into_any())
+            policy::traceback_error(site.attach(py, &e), || {
+                PyErr::from_value(e.value(py).clone().into_any())
+            })
         })
     }
 }
