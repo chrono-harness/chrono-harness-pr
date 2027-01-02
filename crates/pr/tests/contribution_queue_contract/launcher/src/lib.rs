@@ -216,7 +216,7 @@ impl<'py> Context<'py> {
             Platform::Unsupported => {
                 return self
                     .parser
-                    .call_method1("exit", (1, "no offline verifier for this platform\n"))
+                    .call_method1("exit", (1, "no offline verifier for this platform\n"));
             }
         };
         let archive = py
