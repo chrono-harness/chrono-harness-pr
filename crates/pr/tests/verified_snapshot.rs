@@ -1970,8 +1970,10 @@ fn preview_reads_and_assertion_order() {
 }
 
 #[cfg(verus_keep_ghost)]
-#[path = "contribution_queue_contract/launcher/src/policy.rs"]
-mod offline_launcher_policy;
+#[path = "contribution_queue_contract/launcher/src/lib.rs"]
+mod offline_launcher;
+#[cfg(verus_keep_ghost)]
+use offline_launcher::policy as offline_launcher_policy;
 
 #[cfg(verus_keep_ghost)]
 #[path = "contribution_queue_contract/contract.rs"]
@@ -2013,6 +2015,594 @@ use vstd::vpanic as panic;
 mod publication;
 
 verus! {
+
+#[cfg(verus_keep_ghost)]
+fn launcher_passes_the_ordered_arguments_and_stderr_channel_to_run() {
+    use offline_launcher_policy::{CommandArgument, MockArgument, StderrChannel, argument_result, launch_command};
+    use CommandArgument::{Text, Value};
+
+    // The stand-in list rejects an object in the wrong slot. The mock adapter
+    // substitutes for the interpreter's append of the receipt and argv suffix.
+    let append = |list: u8, argument: CommandArgument<u8>| -> (next: Result<u8, u8>)
+        ensures next == match (list, argument) {
+            (0, Value(41)) => Ok(1u8),
+            (1, Text(text)) if text@ == "verify-contribution-queue"@ => Ok(2u8),
+            (2, Text(text)) if text@ == "--python-errors"@ => Ok(3u8),
+            (3, Text(text)) if text@ == "--historical"@ => Ok(4u8),
+            (4, Value(57)) => Ok(5u8),
+            (5, Value(81)) => Ok(6u8),
+            (2, Text(text)) if text@ == "--mock-gh"@ => Ok(7u8),
+            _ => Err(90u8),
+        },
+    {
+        match (list, argument) {
+            (0, Value(41)) => Ok(1),
+            (1, Text(text)) if text.to_string() == "verify-contribution-queue".to_string() => Ok(2),
+            (2, Text(text)) if text.to_string() == "--python-errors".to_string() => Ok(3),
+            (3, Text(text)) if text.to_string() == "--historical".to_string() => Ok(4),
+            (4, Value(57)) => Ok(5),
+            (5, Value(81)) => Ok(6),
+            (2, Text(text)) if text.to_string() == "--mock-gh".to_string() => Ok(7),
+            _ => Err(90),
+        }
+    };
+    let path = |name: &'static str| -> (path: Result<u8, u8>)
+        requires name@ == "exception.json"@,
+        ensures path == Ok::<u8, u8>(43u8),
+    { Ok(43) };
+    proof { reveal_with_fuel(argument_result, 5); }
+    let normal = launch_command(
+        0u8, 41u8, 57u8, Some(81u8), append, path,
+        |_: u8, _: MockArgument<'_, u8>| -> Result<u8, u8> requires false, { Err(91) },
+        |list: u8, channel: StderrChannel| -> (out: Result<u8, u8>)
+            ensures out == if list == 6 && channel is Capture { Ok(17u8) } else { Err(92u8) },
+        { if list == 6 && matches!(channel, StderrChannel::Capture) { Ok(17) } else { Err(92) } },
+    );
+    assert(normal == Ok((17u8, 43u8, StderrChannel::Capture)));
+
+    let mock = launch_command(
+        0u8, 41u8, 57u8, None, append, path,
+        |list: u8, argument: MockArgument<'_, u8>| -> (next: Result<u8, u8>)
+            ensures next == match argument {
+                MockArgument::Receipt(path) if list == 7 && *path == 43 => Ok(8u8),
+                MockArgument::ForwardFrom(2) if list == 8 => Ok(9u8),
+                _ => Err(93u8),
+            },
+        {
+            match argument {
+                MockArgument::Receipt(path) if list == 7 && *path == 43 => Ok(8),
+                MockArgument::ForwardFrom(2) if list == 8 => Ok(9),
+                _ => Err(93),
+            }
+        },
+        |list: u8, channel: StderrChannel| -> (out: Result<u8, u8>)
+            ensures out == if list == 9 && channel is Inherit { Ok(19u8) } else { Err(94u8) },
+        { if list == 9 && matches!(channel, StderrChannel::Inherit) { Ok(19) } else { Err(94) } },
+    );
+    assert(mock == Ok((19u8, 43u8, StderrChannel::Inherit)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_keeps_the_first_argument_path_or_mock_tail_error() {
+    use offline_launcher_policy::{CommandArgument, MockArgument, StderrChannel, argument_result, launch_command};
+
+    let append = |list: u8, argument: CommandArgument<u8>| -> (next: Result<u8, u8>)
+        ensures next == match argument {
+            CommandArgument::Value(57) => Err(31u8),
+            CommandArgument::Value(81) => Err(32u8),
+            _ => Ok(list),
+        },
+    {
+        match argument {
+            CommandArgument::Value(57) => Err(31),
+            CommandArgument::Value(81) => Err(32),
+            _ => Ok(list),
+        }
+    };
+    let path = |_: &'static str| -> (path: Result<u8, u8>)
+        ensures path == Ok::<u8, u8>(43u8),
+    { Ok(43) };
+    let run = |_: u8, _: StderrChannel| -> (out: Result<u8, u8>)
+        ensures out == Err::<u8, u8>(61u8),
+    { Err(61) };
+    proof { reveal_with_fuel(argument_result, 5); }
+    let arguments = launch_command(
+        0u8, 41u8, 57u8, Some(81u8), append, path,
+        |_: u8, _: MockArgument<'_, u8>| -> Result<u8, u8> requires false, { Err(91) },
+        run,
+    );
+    assert(arguments == Err(31u8));
+
+    let missing_path = launch_command(
+        0u8, 41u8, 57u8, Some(81u8), append,
+        |_: &'static str| -> (path: Result<u8, u8>)
+            ensures path == Err::<u8, u8>(63u8),
+        { Err(63) },
+        |_: u8, _: MockArgument<'_, u8>| -> Result<u8, u8> requires false, { Err(91) },
+        run,
+    );
+    assert(missing_path == Err(63u8));
+
+    let bad_receipt = launch_command(
+        0u8, 41u8, 57u8, None, append, path,
+        |_: u8, argument: MockArgument<'_, u8>| -> (next: Result<u8, u8>)
+            requires argument is Receipt,
+            ensures next == Err::<u8, u8>(65u8),
+        { Err(65) },
+        run,
+    );
+    assert(bad_receipt == Err(65u8));
+
+    let bad_tail = launch_command(
+        0u8, 41u8, 57u8, None, append, path,
+        |list: u8, argument: MockArgument<'_, u8>| -> (next: Result<u8, u8>)
+            ensures next == if argument is Receipt { Ok(list) } else { Err(67u8) },
+        { if matches!(argument, MockArgument::Receipt(_)) { Ok(list) } else { Err(67) } },
+        run,
+    );
+    assert(bad_tail == Err(67u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_receipt_queries_only_mock_after_stderr_succeeds() {
+    use offline_launcher_policy::{Receipt, receipt};
+
+    let skip_exists = || -> Result<bool, u8> requires false, { Err(23u8) };
+    let captured = receipt(false, Ok(true), skip_exists);
+    let empty = receipt(false, Ok(false), skip_exists);
+    let normal_failure = receipt(false, Err(17u8), skip_exists);
+    let mock_failure = receipt(true, Err(19u8), skip_exists);
+    assert(captured == Ok(Receipt::Stderr) && empty == Ok(Receipt::None));
+    assert(normal_failure == Err(17u8) && mock_failure == Err(19u8));
+
+    let file = receipt(
+        true,
+        Ok(false),
+        || -> (result: Result<bool, u8>) ensures result == Ok::<bool, u8>(true), { Ok(true) },
+    );
+    let missing = || -> (result: Result<bool, u8>)
+        ensures result == Ok::<bool, u8>(false),
+    { Ok(false) };
+    let no_file = receipt(true, Ok(false), missing);
+    // A synthetic nonempty observation must not change the mock receipt source.
+    let mock_with_stderr = receipt(true, Ok(true), missing);
+    let lookup_failure = receipt(
+        true,
+        Ok(false),
+        || -> (result: Result<bool, u8>) ensures result == Err::<bool, u8>(23u8), { Err(23u8) },
+    );
+    assert(file == Ok(Receipt::File) && no_file == Ok(Receipt::None));
+    assert(mock_with_stderr == Ok(Receipt::None) && lookup_failure == Err(23u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn stderr_decode_preserves_values_and_only_recovers_plain_errors() {
+    use offline_launcher_policy::{stderr_decode_result, stderr_exception};
+
+    let decoded = stderr_decode_result(Ok(7u8), |_: &u8| -> bool requires false, { false });
+    let plain = stderr_decode_result(
+        Err::<u8, u8>(17u8),
+        |error: &u8| -> (is_plain: bool)
+            requires *error == 17u8,
+            ensures is_plain,
+        { true },
+    );
+    let unexpected = stderr_decode_result(
+        Err::<u8, u8>(19u8),
+        |error: &u8| -> (is_plain: bool)
+            requires *error == 19u8,
+            ensures !is_plain,
+        { false },
+    );
+    assert(decoded == Ok(Some(7u8)));
+    assert(plain == Ok(None) && unexpected == Err(19u8));
+
+    let dictionary = match &plain {
+        Ok(Some(value)) => Some(value),
+        _ => None,
+    };
+    let passthrough = stderr_exception(
+        dictionary,
+        |_: &u8, _: &'static str| -> Result<bool, u8> requires false, { Ok(true) },
+    );
+    assert(passthrough == Ok(None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn cleanup_failure_wins_and_cleanup_success_keeps_the_saved_result() {
+    use offline_launcher_policy::finish_with_cleanup;
+
+    let cleanup_ok = || -> (result: Result<u16, u8>)
+        ensures result == Ok::<u16, u8>(29u16),
+    { Ok(29u16) };
+    let cleanup_error = || -> (result: Result<u16, u8>)
+        ensures result == Err::<u16, u8>(23u8),
+    { Err(23u8) };
+
+    let both_fail = finish_with_cleanup(Err::<u8, u8>(17u8), cleanup_error);
+    let operation_fails = finish_with_cleanup(Err::<u8, u8>(17u8), cleanup_ok);
+    let cleanup_fails = finish_with_cleanup(Ok(7u8), cleanup_error);
+    let both_succeed = finish_with_cleanup(Ok(7u8), cleanup_ok);
+    assert(both_fail == Err(23u8) && operation_fails == Err(17u8));
+    assert(cleanup_fails == Err(23u8) && both_succeed == Ok(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn stderr_reconstructs_only_a_dictionary_with_an_exception_key() {
+    use offline_launcher_policy::stderr_exception;
+
+    let non_dictionary = stderr_exception(
+        None,
+        |_: &u8, _: &'static str| -> Result<bool, u8> requires false, { Ok(true) },
+    );
+    let read = |dictionary: &u8, key: &'static str| -> (found: Result<bool, u8>)
+        requires key == "exception",
+        ensures found == Ok::<bool, u8>(*dictionary == 1u8),
+    { Ok(*dictionary == 1u8) };
+    let ordinary = stderr_exception(Some(&0u8), read);
+    let structured = stderr_exception(Some(&1u8), read);
+    let failed = stderr_exception(
+        Some(&2u8),
+        |_: &u8, key: &'static str| -> (found: Result<bool, u8>)
+            requires key == "exception",
+            ensures found == Err::<bool, u8>(17u8),
+        { Err(17u8) },
+    );
+    assert(non_dictionary == Ok(None) && ordinary == Ok(None));
+    assert(structured == Ok(Some(&1u8)) && failed == Err(17u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn assertion_list_bypasses_both_detail_and_truthiness() {
+    use offline_launcher_policy::{AssertionArgument, assertion_argument};
+
+    let list = assertion_argument(
+        true,
+        |_: &'static str| -> Result<u8, u8> requires false, { Err(11u8) },
+        || -> Result<bool, u8> requires false, { Err(12u8) },
+    );
+    assert(list == Ok(AssertionArgument::List));
+}
+
+#[cfg(verus_keep_ghost)]
+fn assertion_detail_has_precedence_over_tuple_truthiness() {
+    use offline_launcher_policy::{AssertionArgument, assertion_argument};
+
+    let bad_detail = assertion_argument(
+        false,
+        |key: &'static str| -> (result: Result<u8, u8>)
+            requires key == "detail",
+            ensures result == Err::<u8, u8>(11u8),
+        { Err(11u8) },
+        || -> Result<bool, u8> requires false, { Err(12u8) },
+    );
+    let detail = |key: &'static str| -> (result: Result<u8, u8>)
+        requires key == "detail",
+        ensures result == Ok::<u8, u8>(7u8),
+    { Ok(7u8) };
+    let raw = assertion_argument(false, detail,
+        || -> (result: Result<bool, u8>) ensures result == Ok::<bool, u8>(false), { Ok(false) });
+    let converted = assertion_argument(false, detail,
+        || -> (result: Result<bool, u8>) ensures result == Ok::<bool, u8>(true), { Ok(true) });
+    let bad_flag = assertion_argument(false, detail,
+        || -> (result: Result<bool, u8>) ensures result == Err::<bool, u8>(12u8), { Err(12u8) });
+    assert(bad_detail == Err(11u8) && bad_flag == Err(12u8));
+    assert(raw == Ok(AssertionArgument::Detail(7u8)));
+    assert(converted == Ok(AssertionArgument::TupleDetail(7u8)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn stderr_preserves_reconstruction_failure_before_checking_case() {
+    use offline_launcher_policy::{Raise, stderr_raise};
+
+    let failed = stderr_raise(Err(17u8),
+        |_: &'static str| -> Result<bool, u8> requires false, { Ok(true) });
+    let plain = stderr_raise(Ok(7u8),
+        |key: &'static str| -> (result: Result<bool, u8>)
+            requires key == "case", ensures result == Ok::<bool, u8>(false),
+        { Ok(false) });
+    let chained = stderr_raise(Ok(7u8),
+        |key: &'static str| -> (result: Result<bool, u8>)
+            requires key == "case", ensures result == Ok::<bool, u8>(true),
+        { Ok(true) });
+    let bad_case = stderr_raise(Ok(7u8),
+        |key: &'static str| -> (result: Result<bool, u8>)
+            requires key == "case", ensures result == Err::<bool, u8>(19u8),
+        { Err(19u8) });
+    assert(failed == Err(17u8) && bad_case == Err(19u8));
+    assert(plain == Ok((7u8, Raise::Plain)) && chained == Ok((7u8, Raise::Chained)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn json_reconstruction_distinguishes_decoder_and_case_failures() {
+    use offline_launcher_policy::{json_exception, stderr_raise};
+
+    let decoded = json_exception(Ok(()), |_: &u8| -> bool requires false, { false });
+    let value_error = json_exception(
+        Err::<(), u8>(17u8),
+        |error: &u8| -> (is_value_error: bool)
+            requires *error == 17u8,
+            ensures is_value_error,
+        { true },
+    );
+    let other_error = json_exception(
+        Err::<(), u8>(19u8),
+        |error: &u8| -> (is_value_error: bool)
+            requires *error == 19u8,
+            ensures !is_value_error,
+        { false },
+    );
+    assert(decoded == Ok(None));
+    assert(value_error == Ok(Some(17u8)) && other_error == Err(19u8));
+
+    let rebuilt = match value_error {
+        Ok(Some(error)) => Ok(error),
+        _ => Err(0u8),
+    };
+    let failed = match other_error {
+        Err(error) => Err(error),
+        _ => Ok(0u8),
+    };
+    let case_error = stderr_raise(rebuilt,
+        |key: &'static str| -> (result: Result<bool, u8>)
+            requires key == "case",
+            ensures result == Err::<bool, u8>(23u8),
+        { Err(23u8) });
+    let first_error = stderr_raise(failed,
+        |_: &'static str| -> Result<bool, u8> requires false, { Ok(true) });
+    assert(case_error == Err(23u8) && first_error == Err(19u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_layout_preserves_lines_and_byte_columns() {
+    use offline_launcher::trace::{expression_span, layout};
+
+    let block_ending: &[u8] = &[b')', b':'];
+    let expression_ending: &[u8] = &[b')'];
+    let archive = layout(66, 4, block_ending);
+    let case = layout(86, 20, expression_ending);
+    let json = layout(32, 12, expression_ending);
+    assert(archive matches Some(s) && s.blanks == 64 && s.blocks == 0 && s.colon);
+    assert(case matches Some(s) && s.blanks == 80 && s.blocks == 4 && !s.colon);
+    assert(json matches Some(s) && s.blanks == 28 && s.blocks == 2 && !s.colon);
+    let indent = layout(67, 3, b"x");
+    let short = layout(2, 8, b"x");
+    assert(indent is None && short is None);
+    let span = expression_span(Some(12), 31);
+    let missing = expression_span(None, 31);
+    let overflow = expression_span(Some(usize::MAX), 1);
+    assert(span == Some((12usize, 43usize)) && missing == Some((0usize, 31usize)));
+    assert(overflow is None);
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_scan_consumes_the_previous_offset_and_stops_on_error() {
+    use offline_launcher::trace::{completed_scan, scan_link, scan_positions, scan_prefix};
+
+    let next = |cursor: u8, previous: i32| -> (step: Result<Option<(u8, i32)>, u8>)
+        ensures step == match (cursor, previous) {
+            (0, 0) => Ok(Some((1u8, 7i32))),
+            (1, 7) => Ok(Some((2u8, 19i32))),
+            (2, 19) => Ok(None),
+            _ => Err(23u8),
+        },
+    {
+        match (cursor, previous) {
+            (0, 0) => Ok(Some((1, 7))),
+            (1, 7) => Ok(Some((2, 19))),
+            (2, 19) => Ok(None),
+            _ => Err(23),
+        }
+    };
+    let normal = scan_positions(0u8, next);
+    let failed = scan_positions(1u8, next);
+    proof {
+        let states = choose|states: Seq<(u8, i32)>| #[trigger] completed_scan(0u8, states, next, normal);
+        assert(scan_prefix(0u8, states, next));
+        assert(states[0] == (0u8, 0i32));
+        if states.len() > 1 {
+            assert(scan_link(states, next, 0));
+            assert(states[1] == (1u8, 7i32));
+        }
+        if states.len() > 2 {
+            assert(scan_link(states, next, 1));
+            assert(states[2] == (2u8, 19i32));
+        }
+        if states.len() > 3 {
+            assert(scan_link(states, next, 2));
+            assert(false);
+        }
+        assert(states.last() == states[states.len() - 1]);
+        assert(states.len() == 3);
+        assert(normal == Ok(19));
+        let stopped = choose|states: Seq<(u8, i32)>| #[trigger] completed_scan(1u8, states, next, failed);
+        assert(scan_prefix(1u8, stopped, next));
+        assert(stopped[0] == (1u8, 0i32));
+        if stopped.len() > 1 {
+            assert(scan_link(stopped, next, 0));
+            assert(false);
+        }
+        assert(stopped.len() == 1 && stopped.last() == (1u8, 0i32));
+        assert(failed == Err(23u8));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_display_stops_at_the_first_failed_operation() {
+    use offline_launcher::trace::attach_display;
+    let no_positions = || -> Result<i32, u8> requires false, { Err(17) };
+    let no_cache = || -> Result<(), u8> requires false, { Err(19) };
+    let old = attach_display(
+        10, no_positions,
+        |offset: i32| -> (out: Result<(), u8>) requires offset == 0, ensures out == Ok(()), { Ok(()) },
+        no_cache,
+    );
+    assert(old == Ok(()));
+    let positions = || -> (out: Result<i32, u8>) ensures out == Ok(37), { Ok(37) };
+    let failed = attach_display(
+        13, positions,
+        |offset: i32| -> (out: Result<(), u8>) requires offset == 37, ensures out == Err(41u8), { Err(41) },
+        no_cache,
+    );
+    assert(failed == Err(41u8));
+    let cached = attach_display(
+        13, positions,
+        |offset: i32| -> (out: Result<(), u8>) requires offset == 37, ensures out == Ok(()), { Ok(()) },
+        || -> (out: Result<(), u8>) ensures out == Err(43u8), { Err(43) },
+    );
+    assert(cached == Err(43u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_trace_cache_updates_the_selected_lines_and_preserves_write_error() {
+    use offline_launcher::trace::update_linecache;
+
+    let source = "        payload = bundle.read(asset)";
+    let read = |entry: u8, index: usize| -> (out: Result<u8, u8>)
+        requires entry == 17, index == 2,
+        ensures out == Ok(23u8),
+    { Ok(23) };
+    let rebuild = |size: usize, index: usize, text: &'static str| -> (out: Result<u8, u8>)
+        requires size == 96, index == 95, text == "    sys.exit(main())\n",
+        ensures out == Ok(29u8),
+    { Ok(29) };
+    let write = |lines: u8, index: usize, text: &str| -> (out: Result<u8, u8>)
+        requires index == 66, text == source,
+        ensures out == if lines == 23 { Ok(37u8) } else if lines == 29 { Ok(41u8) } else { Err(43u8) },
+    { if lines == 23 { Ok(37) } else if lines == 29 { Ok(41) } else { Err(43) } };
+    let reused = update_linecache(
+        Ok(17u8), 67, source, read,
+        |_: usize, _: usize, _: &'static str| -> Result<u8, u8> requires false, { Err(47) },
+        write,
+        |lines: u8| -> (out: Result<(), u8>) requires lines == 37, ensures out == Ok(()), { Ok(()) },
+    );
+    let rebuilt = update_linecache(
+        Err(53u8), 67, source,
+        |_: u8, _: usize| -> Result<u8, u8> requires false, { Err(59) },
+        rebuild, write,
+        |lines: u8| -> (out: Result<(), u8>) requires lines == 41, ensures out == Ok(()), { Ok(()) },
+    );
+    let failed = update_linecache(
+        Ok(17u8), 67, source, read, rebuild,
+        |_: u8, _: usize, _: &str| -> (out: Result<u8, u8>) ensures out == Err(61u8), { Err(61) },
+        |_: u8| -> Result<(), u8> requires false, { Err(67) },
+    );
+    assert(reused == Ok(()) && rebuilt == Ok(()) && failed == Err(61u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn launcher_stage_entry_gates_execution_and_cleanup() {
+    use offline_launcher::use_stage;
+
+    let creation = use_stage(
+        Err::<u8, u8>(17),
+        |_: &u8| -> Result<u8, u8> requires false, { Err(19) },
+        |_: u8| -> Result<i64, u8> requires false, { Err(23) },
+        |_: &u8| -> Result<(), u8> requires false, { Err(29) },
+    );
+    let entry = use_stage(
+        Ok(31u8),
+        |stage: &u8| -> (out: Result<u8, u8>) requires *stage == 31, ensures out == Err(37u8), { Err(37) },
+        |_: u8| -> Result<i64, u8> requires false, { Err(41) },
+        |_: &u8| -> Result<(), u8> requires false, { Err(43) },
+    );
+    assert(creation == Err(17u8) && entry == Err(37u8));
+    let enter = |stage: &u8| -> (out: Result<u8, u8>)
+        requires *stage == 31, ensures out == Ok(47u8),
+    { Ok(47) };
+    let failed = use_stage(
+        Ok(31u8), enter,
+        |directory: u8| -> (out: Result<i64, u8>) requires directory == 47, ensures out == Err(53u8), { Err(53) },
+        |stage: &u8| -> (out: Result<(), u8>) requires *stage == 31, ensures out == Err(59u8), { Err(59) },
+    );
+    let recovered = use_stage(
+        Ok(31u8), enter,
+        |directory: u8| -> (out: Result<i64, u8>) requires directory == 47, ensures out == Ok(61), { Ok(61) },
+        |stage: &u8| -> (out: Result<(), u8>) requires *stage == 31, ensures out == Ok(()), { Ok(()) },
+    );
+    assert(failed == Err(59u8) && recovered == Ok(61));
+}
+
+#[cfg(verus_keep_ghost)]
+fn traceback_frames_and_interpreter_versions_use_the_public_boundaries() {
+    use offline_launcher_policy::{traceback_features, traceback_frame};
+
+    let exception = traceback_frame(39);
+    let main = traceback_frame(40);
+    let before_positions = traceback_features(10);
+    let positions = traceback_features(11);
+    let before_cache = traceback_features(12);
+    let cached = traceback_features(13);
+    assert(exception == "exception_from" && main == "main");
+    assert(before_positions == (false, false) && positions == (true, false));
+    assert(before_cache == (true, false) && cached == (true, true));
+}
+
+#[cfg(verus_keep_ghost)]
+fn traceback_skips_columns_on_other_lines_and_offsets_on_other_spans(
+    line: Option<u32>,
+    begin: Option<usize>,
+    end: Option<usize>,
+)
+    requires line != Some(40u32) || (begin, end) != (Some(8usize), Some(12usize)),
+{
+    use offline_launcher_policy::traceback_offset;
+
+    let result = traceback_offset(
+        17, 40, line, (8, 12),
+        || -> (result: Result<(Option<usize>, Option<usize>), u8>)
+            requires line == Some(40u32),
+            ensures result == Ok((begin, end)),
+        { Ok((begin, end)) },
+        || -> Result<i32, u8> requires false, { Ok(91) },
+    );
+    assert(result == Ok(17));
+}
+
+#[cfg(verus_keep_ghost)]
+fn traceback_keeps_the_last_match_and_returns_the_first_read_error() {
+    use offline_launcher_policy::traceback_offset;
+
+    let matching = || -> (result: Result<(Option<usize>, Option<usize>), u8>)
+        ensures result == Ok((Some(8usize), Some(12usize))),
+    { Ok((Some(8usize), Some(12usize))) };
+    let first = traceback_offset(
+        5, 40, Some(40), (8, 12), matching,
+        || -> (result: Result<i32, u8>) ensures result == Ok(17), { Ok(17) },
+    );
+    assert(first == Ok(17));
+    let previous = match first {
+        Ok(previous) => previous,
+        Err(_) => { assert(false); return; },
+    };
+    let last = traceback_offset(
+        previous, 40, Some(40), (8, 12), matching,
+        || -> (result: Result<i32, u8>) ensures result == Ok(29), { Ok(29) },
+    );
+    let bad_column = traceback_offset(
+        previous, 40, Some(40), (8, 12),
+        || -> (result: Result<(Option<usize>, Option<usize>), u8>)
+            ensures result == Err(21u8),
+        { Err(21u8) },
+        || -> Result<i32, u8> requires false, { Ok(91) },
+    );
+    let bad_offset = traceback_offset(
+        previous, 40, Some(40), (8, 12), matching,
+        || -> (result: Result<i32, u8>) ensures result == Err(22u8), { Err(22u8) },
+    );
+    assert(last == Ok(29));
+    assert(bad_column == Err(21u8) && bad_offset == Err(22u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn traceback_metadata_failure_precedes_reissuing_the_original_error() {
+    use offline_launcher_policy::traceback_error;
+
+    let failed = traceback_error(Err(21u8), || -> u8 requires false, { 17u8 });
+    let original = traceback_error(Ok(()),
+        || -> (error: u8) ensures error == 17u8, { 17u8 });
+    assert(failed == 21u8 && original == 17u8);
+}
 
 #[cfg(verus_keep_ghost)]
 fn plain_queue_requires_coverage_before_submitting_the_pin() {

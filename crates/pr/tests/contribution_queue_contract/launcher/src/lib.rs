@@ -1,12 +1,24 @@
-mod policy;
-mod trace;
-use policy::{Exception, Platform, Receipt};
+#![allow(unexpected_cfgs)]
+
+pub(crate) mod policy;
+pub(crate) mod trace;
+#[cfg(not(verus_keep_ghost))]
+use policy::{
+    AssertionArgument, CommandArgument, Exception, MockArgument, Platform, Receipt, StderrChannel,
+};
+#[cfg(not(verus_keep_ghost))]
 use pyo3::{
     exceptions::{PyUnicodeDecodeError, PyValueError},
     prelude::*,
     types::{PyDict, PyList},
 };
+#[cfg(not(verus_keep_ghost))]
 use trace::Located;
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
 type Obj<'py> = Bound<'py, PyAny>;
 
 const MAC: (&str, &str) = (
@@ -18,6 +30,56 @@ const LINUX: (&str, &str) = (
     "922904543af3e7cc2f84be0e8f90623d015896751e126833bd24486ee90824bd",
 );
 
+verus! {
+
+/// Stage creation and entry must succeed before execution. Once entered, the
+/// original cleanup runs after either execution outcome.
+pub(crate) fn use_stage<T, D, O, E, C, P, X, F>(
+    prepared: Result<T, E>, enter: P, execute: X, cleanup: F,
+) -> (result: Result<O, E>)
+    where P: FnOnce(&T) -> Result<D, E>, X: FnOnce(D) -> Result<O, E>,
+          F: FnOnce(&T) -> Result<C, E>,
+    requires
+        prepared is Ok ==> enter.requires((&prepared->Ok_0,)),
+        forall|stage: T, directory: D| prepared == Ok(stage)
+            && #[trigger] enter.ensures((&stage,), Ok(directory)) ==> execute.requires((directory,)),
+        forall|stage: T, directory: D, out: Result<O, E>| prepared == Ok(stage)
+            && #[trigger] enter.ensures((&stage,), Ok(directory))
+            && #[trigger] execute.ensures((directory,), out) ==> cleanup.requires((&stage,)),
+    ensures match prepared {
+        Err(error) => result == Err(error),
+        Ok(stage) => exists|entered: Result<D, E>| #[trigger] enter.ensures((&stage,), entered)
+            && match entered {
+                Err(error) => result == Err(error),
+                Ok(directory) => exists|out: Result<O, E>| #[trigger] execute.ensures((directory,), out)
+                    && exists|cleaned: Result<C, E>| #[trigger] cleanup.ensures((&stage,), cleaned)
+                        && match cleaned { Ok(_) => result == out, Err(error) => result == Err(error) },
+            },
+    },
+{
+    let stage = match prepared {
+        Ok(stage) => stage,
+        Err(error) => return Err(error),
+    };
+    let entered = enter(&stage);
+    assert(enter.ensures((&stage,), entered));
+    let directory = match entered {
+        Ok(directory) => directory,
+        Err(error) => return Err(error),
+    };
+    let ghost original = directory;
+    let out = execute(directory);
+    assert(execute.ensures((original,), out));
+    policy::finish_with_cleanup(out,
+        || -> (cleaned: Result<C, E>)
+            ensures cleanup.ensures((&stage,), cleaned),
+        { cleanup(&stage) },
+    )
+}
+
+} // verus!
+
+#[cfg(not(verus_keep_ghost))]
 fn options<'py>(py: Python<'py>, options: &[(&str, &Obj<'py>)]) -> PyResult<Bound<'py, PyDict>> {
     let kwargs = PyDict::new(py);
     for (key, value) in options {
@@ -26,6 +88,7 @@ fn options<'py>(py: Python<'py>, options: &[(&str, &Obj<'py>)]) -> PyResult<Boun
     Ok(kwargs)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn as_error(py: Python<'_>, failure: &Obj<'_>) -> PyResult<PyErr> {
     let builtins = py.import("builtins")?;
     let kind = failure.get_item("exception").at(py, trace::KIND)?;
@@ -33,15 +96,17 @@ fn as_error(py: Python<'_>, failure: &Obj<'_>) -> PyResult<PyErr> {
     let exc = match policy::exception(&kind) {
         Exception::Assertion => {
             let tuple = failure.call_method1("get", ("tuple",))?;
-            let value = if tuple.is_instance_of::<PyList>() {
-                builtins.getattr("tuple")?.call1((tuple,))?
-            } else {
-                let detail = failure.get_item("detail").at(py, trace::DETAIL)?;
-                if tuple.is_truthy()? {
+            let argument = policy::assertion_argument(
+                tuple.is_instance_of::<PyList>(),
+                |key| failure.get_item(key).at(py, trace::DETAIL),
+                || tuple.is_truthy(),
+            )?;
+            let value = match argument {
+                AssertionArgument::List => builtins.getattr("tuple")?.call1((tuple,))?,
+                AssertionArgument::TupleDetail(detail) => {
                     builtins.getattr("tuple")?.call1((detail,))?
-                } else {
-                    detail
                 }
+                AssertionArgument::Detail(detail) => detail,
             };
             builtins.getattr("AssertionError")?.call1((value,))?
         }
@@ -55,18 +120,18 @@ fn as_error(py: Python<'_>, failure: &Obj<'_>) -> PyResult<PyErr> {
             ))?
         }
         Exception::Json => {
-            match py
+            let decoded = py
                 .import("json")?
                 .call_method1(
                     "loads",
                     (failure.get_item("document").at(py, trace::DOCUMENT)?,),
                 )
-                .at(py, trace::JSON)
+                .at(py, trace::JSON);
+            if let Some(error) =
+                policy::json_exception(decoded, |error| error.is_instance_of::<PyValueError>(py))?
             {
-                Err(e) if e.is_instance_of::<PyValueError>(py) => return Ok(e),
-                Err(e) => return Err(e),
-                Ok(_) => (),
-            };
+                return Ok(error);
+            }
             builtins.getattr("RuntimeError")?.call1((failure.str()?,))?
         }
         Exception::Key => builtins
@@ -81,6 +146,7 @@ fn as_error(py: Python<'_>, failure: &Obj<'_>) -> PyResult<PyErr> {
     Ok(PyErr::from_value(exc))
 }
 
+#[cfg(not(verus_keep_ghost))]
 struct Context<'py> {
     py: Python<'py>,
     argv: Bound<'py, PyList>,
@@ -90,12 +156,10 @@ struct Context<'py> {
     fixture: Obj<'py>,
     product: Option<Obj<'py>>,
 }
+#[cfg(not(verus_keep_ghost))]
 impl<'py> Context<'py> {
     fn new(py: Python<'py>, doc: &Obj<'py>) -> PyResult<Self> {
-        let argv = py
-            .import("sys")?
-            .getattr("argv")?
-            .cast_into::<PyList>()?;
+        let argv = py.import("sys")?.getattr("argv")?.cast_into::<PyList>()?;
         let path = py.import("pathlib")?.getattr("Path")?;
         let entry = path.call1((argv.get_item(0)?,))?;
         let kwargs = options(
@@ -152,7 +216,7 @@ impl<'py> Context<'py> {
             Platform::Unsupported => {
                 return self
                     .parser
-                    .call_method1("exit", (1, "no offline verifier for this platform\n"))
+                    .call_method1("exit", (1, "no offline verifier for this platform\n"));
             }
         };
         let archive = py
@@ -161,8 +225,7 @@ impl<'py> Context<'py> {
             .call1((&self.archive,))
             .at(py, trace::ARCHIVE)?;
         let payload = archive.call_method1("read", (name,)).at(py, trace::MEMBER);
-        archive.call_method0("close")?;
-        let payload = payload?;
+        let payload = policy::finish_with_cleanup(payload, || archive.call_method0("close"))?;
         let hash: String = py
             .import("hashlib")?
             .call_method1("sha256", (&payload,))?
@@ -187,39 +250,50 @@ impl<'py> Context<'py> {
         verifier
             .call_method1("chmod", (0o700,))
             .at(py, trace::CHMOD)?;
-        let mock = self.product.is_none();
-        let cmd = PyList::empty(py);
-        cmd.append(verifier)?;
-        cmd.append("verify-contribution-queue")?;
-        let receipt = directory.call_method1("joinpath", ("exception.json",))?;
-        if let Some(product) = &self.product {
-            cmd.append("--python-errors")?;
-            cmd.append("--historical")?;
-            cmd.append(&self.fixture)?;
-            cmd.append(product)?;
-        } else {
-            cmd.append("--mock-gh")?;
-            cmd.append(&receipt)?;
-            for item in self.argv.iter().skip(2) {
-                cmd.append(item)?;
-            }
-        }
-        let subprocess = py.import("subprocess")?;
-        let kwargs = PyDict::new(py);
-        if mock {
-            kwargs.set_item("stderr", py.None())?;
-        } else {
-            kwargs.set_item("stderr", subprocess.getattr("PIPE")?)?;
-        }
-        let result = subprocess
-            .call_method("run", (cmd,), Some(&kwargs))
-            .at(py, trace::RUN)?;
+        let (result, receipt, channel) = policy::launch_command(
+            PyList::empty(py),
+            &verifier,
+            &self.fixture,
+            self.product.as_ref(),
+            |cmd, argument| {
+                match argument {
+                    CommandArgument::Text(text) => cmd.append(text)?,
+                    CommandArgument::Value(value) => cmd.append(value)?,
+                }
+                Ok(cmd)
+            },
+            |name| directory.call_method1("joinpath", (name,)),
+            |cmd, argument| {
+                match argument {
+                    MockArgument::Receipt(receipt) => cmd.append(receipt)?,
+                    MockArgument::ForwardFrom(first) => {
+                        for item in self.argv.iter().skip(first) {
+                            cmd.append(item)?;
+                        }
+                    }
+                }
+                Ok(cmd)
+            },
+            |cmd, channel| {
+                let subprocess = py.import("subprocess")?;
+                let kwargs = PyDict::new(py);
+                match channel {
+                    StderrChannel::Capture => {
+                        kwargs.set_item("stderr", subprocess.getattr("PIPE")?)?
+                    }
+                    StderrChannel::Inherit => kwargs.set_item("stderr", py.None())?,
+                }
+                subprocess
+                    .call_method("run", (cmd,), Some(&kwargs))
+                    .at(py, trace::RUN)
+            },
+        )?;
         let stderr = result.getattr("stderr")?;
         match policy::receipt(
-            mock,
-            stderr.is_truthy()?,
-            mock && receipt.call_method0("exists")?.is_truthy()?,
-        ) {
+            matches!(channel, StderrChannel::Inherit),
+            stderr.is_truthy(),
+            || receipt.call_method0("exists")?.is_truthy(),
+        )? {
             Receipt::File => {
                 let failure = py
                     .import("json")?
@@ -229,30 +303,28 @@ impl<'py> Context<'py> {
                     .at(py, trace::MOCK_RAISE);
             }
             Receipt::Stderr => {
-                let failure = match py.import("json")?.call_method1("loads", (&stderr,)) {
-                    Ok(value) => Some(value),
-                    Err(e)
-                        if e.is_instance_of::<PyValueError>(py)
-                            || e.is_instance_of::<PyUnicodeDecodeError>(py) =>
-                    {
-                        None
+                let decoded = py.import("json")?.call_method1("loads", (&stderr,));
+                let failure = policy::stderr_decode_result(decoded, |error| {
+                    error.is_instance_of::<PyValueError>(py)
+                        || error.is_instance_of::<PyUnicodeDecodeError>(py)
+                })?;
+                let dictionary = failure.as_ref().filter(|v| v.is_instance_of::<PyDict>());
+                if let Some(failure) =
+                    policy::stderr_exception(dictionary, |value, key| value.contains(key))?
+                {
+                    let rebuilt = as_error(py, failure).at(py, trace::ERROR);
+                    let (error, raise) =
+                        policy::stderr_raise(rebuilt, |key| failure.contains(key))?;
+                    if let policy::Raise::Chained = raise {
+                        let err = py
+                            .import("builtins")?
+                            .getattr("AssertionError")?
+                            .call1((failure.get_item("case")?,))?;
+                        let err = PyErr::from_value(err);
+                        err.set_cause(py, Some(error));
+                        return Err(err).at(py, trace::CASE);
                     }
-                    Err(e) => return Err(e),
-                };
-                if let Some(failure) = failure.filter(|v| v.is_instance_of::<PyDict>()) {
-                    if failure.contains("exception")? {
-                        let error = as_error(py, &failure).at(py, trace::ERROR)?;
-                        if let policy::Raise::Chained = policy::raise(failure.contains("case")?) {
-                            let err = py
-                                .import("builtins")?
-                                .getattr("AssertionError")?
-                                .call1((failure.get_item("case")?,))?;
-                            let err = PyErr::from_value(err);
-                            err.set_cause(py, Some(error));
-                            return Err(err).at(py, trace::CASE);
-                        }
-                        return Err(error).at(py, trace::PLAIN);
-                    }
+                    return Err(error).at(py, trace::PLAIN);
                 }
                 py.import("sys")?
                     .getattr("stderr")?
@@ -265,6 +337,7 @@ impl<'py> Context<'py> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[pyfunction]
 fn main(py: Python<'_>, doc: &Obj<'_>) -> PyResult<i64> {
     let context = Context::new(py, doc)?;
@@ -275,11 +348,15 @@ fn main(py: Python<'_>, doc: &Obj<'_>) -> PyResult<i64> {
         .import("tempfile")?
         .getattr("TemporaryDirectory")?
         .call((), Some(&kwargs))
-        .at(py, trace::STAGE)?;
-    let out = context.execute(&stage.call_method0("__enter__")?, &payload);
-    stage.call_method0("cleanup")?;
-    out
+        .at(py, trace::STAGE);
+    use_stage(
+        stage,
+        |stage: &Obj<'_>| stage.call_method0("__enter__"),
+        |directory| context.execute(&directory, &payload),
+        |stage: &Obj<'_>| stage.call_method0("cleanup"),
+    )
 }
+#[cfg(not(verus_keep_ghost))]
 #[pymodule]
 fn chrono_pr_offline(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(main, module)?)?;
